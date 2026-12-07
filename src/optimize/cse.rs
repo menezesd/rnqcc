@@ -7,15 +7,22 @@ use super::instr_utils::for_each_instr_defined_var;
 // CFG-aware local CSE for CopyFromOffset
 // ============================================================
 
-pub(super) fn cse_copy_from_offset(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> {
+pub(super) fn cse_copy_from_offset(
+    instructions: Vec<TackyInstr>,
+    types: &indexmap::IndexMap<String, CType>,
+) -> Vec<TackyInstr> {
     let mut cfg = crate::cfg::Cfg::build(instructions);
     for block in &mut cfg.blocks {
-        block.instructions = cse_copy_from_offset_block(std::mem::take(&mut block.instructions));
+        block.instructions =
+            cse_copy_from_offset_block(std::mem::take(&mut block.instructions), types);
     }
     cfg.into_instructions()
 }
 
-fn cse_copy_from_offset_block(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> {
+fn cse_copy_from_offset_block(
+    instructions: Vec<TackyInstr>,
+    types: &indexmap::IndexMap<String, CType>,
+) -> Vec<TackyInstr> {
     // Track (src_name, offset) → first output variable
     let mut seen: HashMap<(String, i64), String> = HashMap::new();
     let mut seen_by_source: HashMap<String, HashSet<(String, i64)>> = HashMap::new();
@@ -51,6 +58,8 @@ fn cse_copy_from_offset_block(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> 
             | TackyInstr::BuiltinLongjmp { .. }
             | TackyInstr::VaStart { .. } => {
                 seen.clear();
+                seen_by_source.clear();
+                seen_by_holder.clear();
             }
             _ => {}
         }
@@ -65,6 +74,14 @@ fn cse_copy_from_offset_block(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> 
                 if let Some(prev_dst) = seen.get(&key) {
                     // Duplicate CopyFromOffset — replace with Copy from previous output
                     if let TackyVal::Var(d) = &dst {
+                        if types.get(d).is_none() || types.get(d) != types.get(prev_dst) {
+                            rewritten.push(TackyInstr::CopyFromOffset {
+                                src_name,
+                                offset,
+                                dst,
+                            });
+                            continue;
+                        }
                         rewritten.push(TackyInstr::Copy {
                             src: TackyVal::Var(prev_dst.clone()),
                             dst: TackyVal::Var(d.clone()),
@@ -270,6 +287,21 @@ pub(super) fn common_subexpression_elimination(
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
 ) -> bool {
+    // An expression occurring only once cannot replace another instruction.
+    // Avoid carrying such facts through large control-flow graphs.
+    let mut seen = HashSet::new();
+    let mut repeated = HashSet::new();
+    for instr in cfg.blocks.iter().flat_map(|block| &block.instructions) {
+        if let Some((key, _)) = cse_expr_key(instr, types, aliased_vars, static_vars) {
+            if !seen.insert(key.clone()) {
+                repeated.insert(key);
+            }
+        }
+    }
+    drop(seen);
+    if repeated.is_empty() {
+        return false;
+    }
     let mut block_out: Vec<AvailableExprs> = vec![HashMap::new(); cfg.blocks.len()];
 
     let mut worklist: VecDeque<usize> = (0..cfg.blocks.len()).collect();
@@ -283,6 +315,7 @@ pub(super) fn common_subexpression_elimination(
             types,
             aliased_vars,
             static_vars,
+            &repeated,
         );
         if block_out[block_id] != new_out {
             block_out[block_id] = new_out;
@@ -323,6 +356,7 @@ pub(super) fn common_subexpression_elimination(
                     types,
                     aliased_vars,
                     static_vars,
+                    &repeated,
                 );
                 rewritten.push(replacement);
                 changed = true;
@@ -333,6 +367,7 @@ pub(super) fn common_subexpression_elimination(
                     types,
                     aliased_vars,
                     static_vars,
+                    &repeated,
                 );
                 rewritten.push(instr);
             }
@@ -390,9 +425,17 @@ fn transfer_available_exprs(
     types: &indexmap::IndexMap<String, CType>,
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
+    repeated: &HashSet<CseExprKey>,
 ) -> AvailableExprs {
     for instr in instructions {
-        transfer_available_expr_instr(instr, &mut available, types, aliased_vars, static_vars);
+        transfer_available_expr_instr(
+            instr,
+            &mut available,
+            types,
+            aliased_vars,
+            static_vars,
+            repeated,
+        );
     }
     available
 }
@@ -403,6 +446,7 @@ fn transfer_available_expr_instr(
     types: &indexmap::IndexMap<String, CType>,
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
+    repeated: &HashSet<CseExprKey>,
 ) {
     if is_cse_barrier(instr) {
         available.clear();
@@ -416,7 +460,7 @@ fn transfer_available_expr_instr(
     });
 
     if let Some((key, dst)) = cse_expr_key(instr, types, aliased_vars, static_vars) {
-        if !cse_expr_uses_var(&key, &dst) {
+        if repeated.contains(&key) && !cse_expr_uses_var(&key, &dst) {
             available.insert(key, dst);
         }
     }

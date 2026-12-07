@@ -280,6 +280,27 @@ pub fn copy_propagation(
     aliased_vars: &HashSet<String>,
     types: &IndexMap<String, CType>,
 ) {
+    // Compiler temporaries referenced in only one block need no reaching-copy
+    // facts after that block.  Keeping them makes long switch statements carry
+    // an ever-growing set of dead facts through every case comparison.
+    let mut temp_use_blocks: HashMap<String, Option<usize>> = HashMap::new();
+    for block in &cfg.blocks {
+        for instr in &block.instructions {
+            crate::optimize::for_each_instr_source_var(instr, |name| {
+                if name.starts_with("__rnqcc_tmp.") {
+                    temp_use_blocks
+                        .entry(name.to_string())
+                        .and_modify(|owner| {
+                            if *owner != Some(block.id) {
+                                *owner = None;
+                            }
+                        })
+                        .or_insert(Some(block.id));
+                }
+            });
+        }
+    }
+
     // Initialize block facts conservatively. Growing from empty may miss some
     // available copies in exotic unreachable cycles, but never invents copies.
     let mut block_out: Vec<HashSet<CopyInstr>> = vec![HashSet::new(); cfg.blocks.len()];
@@ -294,7 +315,13 @@ pub fn copy_propagation(
         let incoming = meet_copies(&cfg.blocks[block_id], &block_out);
 
         // Transfer function
-        let new_out = transfer_copies_out(&cfg.blocks[block_id], incoming, aliased_vars, types);
+        let new_out = transfer_copies_out(
+            &cfg.blocks[block_id],
+            incoming,
+            aliased_vars,
+            types,
+            &temp_use_blocks,
+        );
 
         if block_out[block_id] != new_out {
             block_out[block_id] = new_out;
@@ -365,12 +392,23 @@ fn transfer_copies_out(
     initial: HashSet<CopyInstr>,
     aliased: &HashSet<String>,
     types: &IndexMap<String, CType>,
+    temp_use_blocks: &HashMap<String, Option<usize>>,
 ) -> HashSet<CopyInstr> {
     let mut current = initial;
 
     for instr in &block.instructions {
         transfer_copy_instr(instr, &mut current, aliased, types);
     }
+    current.retain(|copy| {
+        if !copy.dst.starts_with("__rnqcc_tmp.") || aliased.contains(&copy.dst) {
+            return true;
+        }
+        match temp_use_blocks.get(&copy.dst) {
+            None => false,
+            Some(Some(owner)) => *owner != block.id,
+            Some(None) => true,
+        }
+    });
 
     current
 }
@@ -1518,6 +1556,26 @@ mod tests {
         assert_eq!(cfg.blocks.len(), 3);
         assert_eq!(cfg.blocks[0].successors, vec![NodeId::Block(2)]);
         assert!(cfg.blocks[1].predecessors.is_empty());
+    }
+
+    #[test]
+    fn copy_propagation_preserves_temporary_across_intermediate_blocks() {
+        let mut cfg = Cfg::build(vec![
+            TackyInstr::Copy {
+                src: TackyVal::Constant(42),
+                dst: v("__rnqcc_tmp.0"),
+            },
+            TackyInstr::Jump("middle".to_string()),
+            TackyInstr::Label("middle".to_string()),
+            TackyInstr::Jump("end".to_string()),
+            TackyInstr::Label("end".to_string()),
+            TackyInstr::Return(v("__rnqcc_tmp.0")),
+        ]);
+        let types = typed_vars(&[("__rnqcc_tmp.0", CType::Int)]);
+        copy_propagation(&mut cfg, &HashSet::new(), &types);
+        assert!(cfg
+            .to_instructions()
+            .contains(&TackyInstr::Return(TackyVal::Constant(42))));
     }
 
     #[test]

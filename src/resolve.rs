@@ -15,10 +15,6 @@ impl IntegerConstantValue {
     fn new(value: i128, ctype: CType) -> Self {
         Self { value, ctype }
     }
-
-    fn is_unsigned(self) -> bool {
-        !self.ctype.is_signed()
-    }
 }
 
 #[derive(Clone)]
@@ -72,6 +68,7 @@ impl FunctionSignature {
                     CType::Bool
                     | CType::Char
                     | CType::SChar
+                    | CType::UnsignedPlainChar
                     | CType::UChar
                     | CType::Short
                     | CType::UShort,
@@ -850,6 +847,13 @@ impl Resolver {
             self.declare_var(&vd.name)?
         };
         let init = vd.init.map(|e| self.resolve_exp(e)).transpose()?;
+        let cleanup = match vd.cleanup {
+            Some(name) => match self.resolve_exp(Exp::Var(name))? {
+                Exp::Var(resolved) => Some(resolved),
+                _ => None,
+            },
+            None => None,
+        };
         let dynamic_size = vd
             .dynamic_size
             .map(|e| self.resolve_exp(*e).map(Box::new))
@@ -871,6 +875,7 @@ impl Resolver {
             storage_class: vd.storage_class,
             alignment: vd.alignment,
             alias: vd.alias,
+            cleanup,
         })
     }
 
@@ -1211,6 +1216,74 @@ fn statement_guarantees_return(
         Statement::Label(_, body)
         | Statement::Case { body, .. }
         | Statement::Default { body, .. } => statement_guarantees_return(body, functions),
+        // A loop with no condition (or a constant true one) that is never
+        // broken out of can only be left through a return.
+        Statement::While {
+            condition,
+            body,
+            label,
+        } => {
+            eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
+                && !statement_breaks_to(body, label)
+        }
+        Statement::For {
+            condition,
+            body,
+            label,
+            ..
+        } => {
+            condition.as_ref().is_none_or(|condition| {
+                eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
+            }) && !statement_breaks_to(body, label)
+        }
+        Statement::DoWhile {
+            body,
+            condition,
+            label,
+        } => {
+            eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
+                && !statement_breaks_to(body, label)
+        }
+        // A switch with a default whose final statement returns, and that is
+        // never broken out of, cannot fall off its end.
+        Statement::Switch {
+            body, label, cases, ..
+        } => {
+            cases.iter().any(|case| case.value.is_none())
+                && !statement_breaks_to(body, label)
+                && match body.as_ref() {
+                    Statement::Block(block) => block.last().is_some_and(|item| match item {
+                        BlockItem::Statement(stmt) => statement_guarantees_return(stmt, functions),
+                        _ => false,
+                    }),
+                    other => statement_guarantees_return(other, functions),
+                }
+        }
+        _ => false,
+    }
+}
+
+/// True when `stmt` contains a `break` that targets the statement named `label`.
+fn statement_breaks_to(stmt: &Statement, label: &str) -> bool {
+    match stmt {
+        Statement::Break(target) => target == label,
+        Statement::If(_, then_stmt, else_stmt) => {
+            statement_breaks_to(then_stmt, label)
+                || else_stmt
+                    .as_ref()
+                    .is_some_and(|else_stmt| statement_breaks_to(else_stmt, label))
+        }
+        Statement::Block(block) => block.iter().any(|item| match item {
+            BlockItem::Statement(stmt) => statement_breaks_to(stmt, label),
+            _ => false,
+        }),
+        Statement::While { body, .. }
+        | Statement::DoWhile { body, .. }
+        | Statement::For { body, .. }
+        | Statement::Switch { body, .. }
+        | Statement::Label(_, body)
+        | Statement::Case { body, .. }
+        | Statement::Default { body, .. } => statement_breaks_to(body, label),
         _ => false,
     }
 }
@@ -1229,14 +1302,20 @@ fn switch_case_value_from_integer_constant(value: IntegerConstantValue) -> Switc
 fn integer_constant_target_unsigned(ctype: CType) -> bool {
     matches!(
         ctype,
-        CType::Bool | CType::UChar | CType::UShort | CType::UInt | CType::ULong | CType::UInt128
+        CType::Bool
+            | CType::UnsignedPlainChar
+            | CType::UChar
+            | CType::UShort
+            | CType::UInt
+            | CType::ULong
+            | CType::UInt128
     )
 }
 
 fn cast_integer_constant(value: IntegerConstantValue, target: CType) -> IntegerConstantValue {
     let converted = match target {
         CType::Char | CType::SChar => value.value as i8 as i128,
-        CType::UChar => value.value as u8 as i128,
+        CType::UnsignedPlainChar | CType::UChar => value.value as u8 as i128,
         CType::Short => value.value as i16 as i128,
         CType::UShort => value.value as u16 as i128,
         CType::Bool => (value.value != 0) as i128,
@@ -1297,6 +1376,36 @@ fn binary_constant_result_type(op: &BinaryOp, operand_type: CType) -> CType {
         | BinaryOp::LessEqual
         | BinaryOp::GreaterEqual => CType::Int,
         _ => operand_type,
+    }
+}
+
+fn integer_constant_expression_type(exp: &Exp) -> Option<CType> {
+    match exp {
+        Exp::Constant(_) => Some(CType::Int),
+        Exp::LongConstant(_) => Some(CType::Long),
+        Exp::UIntConstant(_) => Some(CType::UInt),
+        Exp::ULongConstant(_) => Some(CType::ULong),
+        Exp::Int128Constant(_) => Some(CType::Int128),
+        Exp::UInt128Constant(_) => Some(CType::UInt128),
+        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::ULong),
+        Exp::Cast(ctype, full, _) => Some(full.as_ref().map_or(*ctype, FullType::to_ctype)),
+        Exp::Unary(UnaryOp::Negate | UnaryOp::Complement, inner) => {
+            Some(integer_constant_expression_type(inner)?.promote())
+        }
+        Exp::Unary(UnaryOp::LogicalNot, _) => Some(CType::Int),
+        Exp::Binary(op, left, right) => {
+            let left = integer_constant_expression_type(left)?;
+            let right = integer_constant_expression_type(right)?;
+            Some(binary_constant_result_type(
+                op,
+                binary_constant_operand_type(op, left, right),
+            ))
+        }
+        Exp::Conditional(_, then_exp, else_exp) => Some(CType::common(
+            integer_constant_expression_type(then_exp)?,
+            integer_constant_expression_type(else_exp)?,
+        )),
+        _ => None,
     }
 }
 
@@ -1485,23 +1594,20 @@ fn eval_integer_constant_value_with_type_context(
                 struct_defs,
             )
             .or_else(|| eval_integer_constant_value(cond))?;
-            if cond.value != 0 {
-                eval_integer_constant_value_with_type_context(
-                    then_exp,
-                    var_full_types,
-                    struct_members,
-                    struct_defs,
-                )
-                .or_else(|| eval_integer_constant_value(then_exp))
-            } else {
-                eval_integer_constant_value_with_type_context(
-                    else_exp,
-                    var_full_types,
-                    struct_members,
-                    struct_defs,
-                )
-                .or_else(|| eval_integer_constant_value(else_exp))
-            }
+            let selected = if cond.value != 0 { then_exp } else { else_exp };
+            let value = eval_integer_constant_value_with_type_context(
+                selected,
+                var_full_types,
+                struct_members,
+                struct_defs,
+            )
+            .or_else(|| eval_integer_constant_value(selected))?;
+            Some(match integer_constant_expression_type(exp) {
+                Some(ctype) if !ctype.is_floating() && !ctype.is_pointer() => {
+                    cast_integer_constant(value, ctype)
+                }
+                _ => value,
+            })
         }
         _ => eval_integer_constant_value(exp),
     }
@@ -1572,7 +1678,7 @@ fn eval_integer_constant_value(exp: &Exp) -> Option<IntegerConstantValue> {
             }
             let right = eval_integer_constant_value(right)?;
             let operand_type = binary_constant_operand_type(op, left.ctype, right.ctype);
-            if !operand_type.is_signed() || left.is_unsigned() || right.is_unsigned() {
+            if !operand_type.is_signed() {
                 let left_u = unsigned_integer_constant_value(left, operand_type);
                 let right_u = unsigned_integer_constant_value(right, operand_type);
                 let value = match op {
@@ -1664,11 +1770,18 @@ fn eval_integer_constant_value(exp: &Exp) -> Option<IntegerConstantValue> {
             ))
         }
         Exp::Conditional(cond, then_exp, else_exp) => {
-            if eval_integer_constant_value(cond)?.value != 0 {
-                eval_integer_constant_value(then_exp)
+            let selected = if eval_integer_constant_value(cond)?.value != 0 {
+                then_exp
             } else {
-                eval_integer_constant_value(else_exp)
-            }
+                else_exp
+            };
+            let value = eval_integer_constant_value(selected)?;
+            Some(match integer_constant_expression_type(exp) {
+                Some(ctype) if !ctype.is_floating() && !ctype.is_pointer() => {
+                    cast_integer_constant(value, ctype)
+                }
+                _ => value,
+            })
         }
         _ => None,
     }
@@ -1741,6 +1854,7 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                         storage_class: vd.storage_class,
                         alignment: vd.alignment,
                         alias: vd.alias,
+                        cleanup: None,
                     })
                 }
                 Declaration::StructDecl(sd) => {
@@ -2010,6 +2124,25 @@ mod tests {
                 function: "f".to_string()
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_loops_and_exhaustive_switches_satisfy_missing_return_analysis() -> Result<(), String>
+    {
+        let warnings = warnings_for(
+            "int a(int x) { for (;;) { if (x) return 1; x++; } }\n\
+             int b(int x) { while (1) { if (x) return 1; x++; } }\n\
+             int c(int x) { switch (x) { case 1: return 1; default: return 2; } }\n",
+        )?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let warnings = warnings_for(
+            "int a(int x) { for (;;) { if (x) break; x++; } }\n\
+             int b(int x) { switch (x) { case 1: return 1; } }\n\
+             int c(int x) { switch (x) { case 1: break; default: return 2; } }\n",
+        )?;
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         Ok(())
     }
 

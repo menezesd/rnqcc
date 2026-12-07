@@ -188,6 +188,17 @@ pub struct Parser {
     pending_transparent_union: bool,
     /// GNU alias attribute collected for the next object declaration.
     pending_alias: Option<String>,
+    /// GNU cleanup attribute collected for the next object declaration.
+    pending_cleanup: Option<String>,
+    /// GNU constructor/destructor attribute (true = destructor) for the next function.
+    pending_init_function: Option<bool>,
+    /// True when a GNU `weak` attribute applies to the next declaration.
+    pending_weak: bool,
+    /// Old-style (K&R) `float` parameters, which arrive promoted to `double`.
+    pending_kr_float_params: Vec<String>,
+    /// True while parsing a C23 `constexpr` declaration.
+    pending_constexpr: bool,
+    init_function_names: std::collections::HashSet<String>,
     /// True when declaration specifiers include inline.
     pending_inline: bool,
     /// True when the most recently parsed type specifier was an enum.
@@ -292,7 +303,9 @@ impl Parser {
             "__builtin_va_list".to_string(),
             TypedefInfo {
                 base_type: CType::Pointer,
-                full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::Char))),
+                full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::plain_char_for(
+                    target,
+                )))),
                 struct_tag: None,
                 is_enum: false,
                 vla_size: None,
@@ -303,7 +316,9 @@ impl Parser {
             "__gnuc_va_list".to_string(),
             TypedefInfo {
                 base_type: CType::Pointer,
-                full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::Char))),
+                full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::plain_char_for(
+                    target,
+                )))),
                 struct_tag: None,
                 is_enum: false,
                 vla_size: None,
@@ -361,6 +376,12 @@ impl Parser {
             pending_deprecated_param: None,
             pending_transparent_union: false,
             pending_alias: None,
+            pending_cleanup: None,
+            pending_init_function: None,
+            pending_weak: false,
+            pending_kr_float_params: Vec::new(),
+            pending_constexpr: false,
+            init_function_names: std::collections::HashSet::new(),
             pending_inline: false,
             last_type_was_enum: false,
             pending_vla_bound: None,
@@ -489,6 +510,9 @@ impl Parser {
                 | Some(Token::AttributeAlignedNoreturn(_))
                 | Some(Token::AttributeNoreturn)
                 | Some(Token::AttributeNoInstrumentFunction)
+                | Some(Token::AttributeCleanup(_))
+                | Some(Token::AttributeInitFunction(_))
+                | Some(Token::AttributeWeak)
                 | Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributePacked)
                 | Some(Token::AttributePackedAligned(_))
@@ -510,6 +534,15 @@ impl Parser {
             if let Some(Token::AttributeDeprecated(message)) = self.peek().cloned() {
                 self.pending_deprecated_param = Some(message);
             }
+            if let Some(Token::AttributeCleanup(target)) = self.peek().cloned() {
+                self.pending_cleanup = Some(target);
+            }
+            if let Some(Token::AttributeInitFunction(is_destructor)) = self.peek().cloned() {
+                self.pending_init_function = Some(is_destructor);
+            }
+            if self.at(&Token::AttributeWeak) {
+                self.pending_weak = true;
+            }
             self.advance()?;
         }
         Ok(())
@@ -524,6 +557,11 @@ impl Parser {
         sc: Option<StorageClass>,
         alignment: Option<std::num::NonZeroUsize>,
     ) -> ParseResult<VarDeclaration> {
+        let weak = std::mem::take(&mut self.pending_weak);
+        if weak && self.current_function_name.is_none() {
+            self.pending_declarations
+                .push(Self::weak_symbol_marker(&name));
+        }
         let array_dims = Self::extract_array_dims(full_type);
         let is_extern_void_symbol =
             ctype == CType::Void && sc.as_ref().is_some_and(StorageClass::is_extern);
@@ -540,6 +578,28 @@ impl Parser {
             None
         };
         let full_type = self.infer_unsized_array_type(full_type.clone(), init.as_ref())?;
+        if self.pending_constexpr && array_dims.is_none() {
+            if let Some(init) = init.as_ref() {
+                if matches!(
+                    ctype,
+                    CType::Char
+                        | CType::SChar
+                        | CType::UChar
+                        | CType::Short
+                        | CType::UShort
+                        | CType::Int
+                        | CType::UInt
+                        | CType::Long
+                        | CType::ULong
+                        | CType::Bool
+                ) && matches!(full_type, FullType::Scalar(_))
+                {
+                    if let Some(value) = self.eval_integer_constant_exp_with_layout(init) {
+                        self.add_enum_constant(name.clone(), value)?;
+                    }
+                }
+            }
+        }
         let object_size = full_type
             .checked_byte_size_with(&self.struct_defs)
             .ok_or_else(|| self.format_error("declared object size is too large"))?;
@@ -583,6 +643,7 @@ impl Parser {
                 storage_class: sc,
                 alignment,
                 alias: self.pending_alias.take(),
+                cleanup: self.pending_cleanup.take(),
             });
         }
         let dynamic_size = self.dynamic_size_expr_for_decl_type(&full_type);
@@ -610,6 +671,7 @@ impl Parser {
             storage_class: sc,
             alignment,
             alias: self.pending_alias.take(),
+            cleanup: self.pending_cleanup.take(),
         })
     }
 
@@ -644,6 +706,7 @@ impl Parser {
             storage_class: sc,
             alignment,
             alias: None,
+            cleanup: None,
         })
     }
 
@@ -1074,6 +1137,7 @@ impl Parser {
         matches!(
             ctype,
             CType::Bool
+                | CType::UnsignedPlainChar
                 | CType::UChar
                 | CType::UShort
                 | CType::UInt
@@ -1085,7 +1149,7 @@ impl Parser {
     fn cast_integer_constant(value: IntegerConstantValue, target: CType) -> IntegerConstantValue {
         let converted = match target {
             CType::Char | CType::SChar => value.value as i8 as i64,
-            CType::UChar => value.value as u8 as i64,
+            CType::UnsignedPlainChar | CType::UChar => value.value as u8 as i64,
             CType::Short => value.value as i16 as i64,
             CType::UShort => value.value as u16 as i64,
             CType::Bool => (value.value != 0) as i64,
@@ -1206,9 +1270,10 @@ impl Parser {
                 }
                 let right_value = self.eval_integer_constant_value_with_layout(right)?;
                 let op_type = self.binary_constant_operand_type(op, left, right);
-                let use_unsigned = op_type.is_some_and(|ctype| !ctype.is_signed())
-                    || left_value.is_unsigned
-                    || right_value.is_unsigned;
+                let use_unsigned = op_type
+                    .map_or(left_value.is_unsigned || right_value.is_unsigned, |ctype| {
+                        !ctype.is_signed()
+                    });
                 if use_unsigned {
                     let op_type = op_type.unwrap_or(CType::ULong);
                     let left = Self::unsigned_integer_constant_value(left_value, op_type);
@@ -1287,11 +1352,18 @@ impl Parser {
                 Some(IntegerConstantValue::signed(value))
             }
             Exp::Conditional(cond, then_exp, else_exp) => {
-                if self.eval_integer_constant_value_with_layout(cond)?.value != 0 {
-                    self.eval_integer_constant_value_with_layout(then_exp)
+                let selected = if self.eval_integer_constant_value_with_layout(cond)?.value != 0 {
+                    then_exp
                 } else {
-                    self.eval_integer_constant_value_with_layout(else_exp)
-                }
+                    else_exp
+                };
+                let value = self.eval_integer_constant_value_with_layout(selected)?;
+                Some(match self.typeof_expression(exp) {
+                    Ok(ft) if !ft.to_ctype().is_floating() && !ft.to_ctype().is_pointer() => {
+                        Self::cast_integer_constant(value, ft.to_ctype())
+                    }
+                    _ => value,
+                })
             }
             _ => Self::eval_integer_constant_exp_with_defs(exp, &self.struct_defs)
                 .map(IntegerConstantValue::signed),
@@ -1404,6 +1476,75 @@ impl Parser {
             | "__sync_fetch_and_xor" => Some(BinaryOp::BitwiseXor),
             _ => None,
         }
+    }
+
+    /// Rewrites clang's `__c11_atomic_*` builtins (emitted by the system
+    /// `<stdatomic.h>`) into the equivalent GNU `__atomic_*` forms.
+    fn c11_atomic_to_gnu(name: String, mut args: Vec<Exp>) -> (String, Vec<Exp>) {
+        let Some(rest) = name.strip_prefix("__c11_atomic_") else {
+            return (name, args);
+        };
+        let gnu = match rest {
+            "load" => "__atomic_load_n".to_string(),
+            "store" => "__atomic_store_n".to_string(),
+            "init" => {
+                args.push(Self::int_const(0));
+                "__atomic_store_n".to_string()
+            }
+            "exchange" => "__atomic_exchange_n".to_string(),
+            "compare_exchange_strong" | "compare_exchange_weak" => {
+                if args.len() == 5 {
+                    let weak = Self::int_const((rest == "compare_exchange_weak") as i64);
+                    args.insert(3, weak);
+                }
+                "__atomic_compare_exchange_n".to_string()
+            }
+            "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" | "fetch_nand"
+            | "thread_fence" | "signal_fence" => format!("__atomic_{}", rest),
+            _ => return (name, args),
+        };
+        (gnu, args)
+    }
+
+    /// Marker object telling the backends to mark `symbol` as weak.
+    fn weak_symbol_marker(symbol: &str) -> Declaration {
+        Declaration::VarDecl(VarDeclaration {
+            name: format!("__rnqcc_weak_{symbol}"),
+            var_type: CType::Int,
+            ptr_info: None,
+            array_dims: None,
+            decl_full_type: Some(FullType::Scalar(CType::Int)),
+            dynamic_size: None,
+            init: Some(Exp::Constant(0)),
+            storage_class: Some(StorageClass::Static),
+            alignment: None,
+            alias: None,
+            cleanup: None,
+        })
+    }
+
+    /// Synthesizes the marker object the backends place in the constructor or
+    /// destructor section for a GNU `constructor`/`destructor` function.
+    fn init_function_marker(function: &str, is_destructor: bool) -> Declaration {
+        let prefix = if is_destructor {
+            "__rnqcc_dtor_"
+        } else {
+            "__rnqcc_ctor_"
+        };
+        let ft = FullType::Pointer(Box::new(FullType::Scalar(CType::Void)));
+        Declaration::VarDecl(VarDeclaration {
+            name: format!("{prefix}{function}"),
+            var_type: CType::Pointer,
+            ptr_info: Some((CType::Void, 1)),
+            array_dims: None,
+            decl_full_type: Some(ft),
+            dynamic_size: None,
+            init: Some(Exp::Var(function.to_string())),
+            storage_class: Some(StorageClass::Static),
+            alignment: None,
+            alias: None,
+            cleanup: None,
+        })
     }
 
     fn atomic_fetch_returns_old(name: &str) -> bool {
@@ -1869,6 +2010,18 @@ impl Parser {
                     self.advance()?;
                     self.pending_alias = Some(target);
                 }
+                Some(Token::AttributeCleanup(target)) => {
+                    self.advance()?;
+                    self.pending_cleanup = Some(target);
+                }
+                Some(Token::AttributeInitFunction(is_destructor)) => {
+                    self.advance()?;
+                    self.pending_init_function = Some(is_destructor);
+                }
+                Some(Token::AttributeWeak) => {
+                    self.advance()?;
+                    self.pending_weak = true;
+                }
                 Some(Token::AttributePacked) => {
                     self.advance()?;
                 }
@@ -1908,7 +2061,9 @@ impl Parser {
         let pending_no_instrument_function = self.pending_no_instrument_function;
         let pending_transparent_union = self.pending_transparent_union;
         let pending_alias = self.pending_alias.clone();
+        let pending_cleanup = self.pending_cleanup.clone();
         let attrs = self.consume_declaration_attributes();
+        self.pending_cleanup = pending_cleanup;
         self.pending_no_instrument_function = pending_no_instrument_function;
         self.pending_transparent_union = pending_transparent_union;
         self.pending_alias = pending_alias;
@@ -2009,11 +2164,11 @@ impl Parser {
             Exp::ImaginaryIntConstant(_) => Ok(Self::complex_full_type(CType::Int)),
             Exp::ImaginaryDoubleConstant(_) => Ok(Self::complex_full_type(CType::Double)),
             Exp::StringLiteral(value) => Ok(FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Char)),
+                elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                 size: c_string_byte_len(value) + 1,
             }),
             Exp::WideStringLiteral(value) => Ok(FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Int)),
+                elem: Box::new(FullType::Scalar(CType::wchar_for(self.target))),
                 size: value.chars().count() + 1,
             }),
             Exp::Utf16StringLiteral(value) => Ok(FullType::Array {
@@ -2113,7 +2268,12 @@ impl Parser {
                 let then_type = self.typeof_expression(then_expr)?;
                 let else_type = self.typeof_expression(else_expr)?;
                 if then_type == else_type {
-                    return Ok(then_type);
+                    return Ok(match then_type {
+                        FullType::Scalar(ctype) if ctype.is_small_integer() => {
+                            FullType::Scalar(CType::Int)
+                        }
+                        other => other,
+                    });
                 }
                 Ok(FullType::Scalar(CType::common(
                     then_type.to_ctype(),
@@ -2210,6 +2370,7 @@ impl Parser {
                     storage_class: None,
                     alignment: None,
                     alias: None,
+                    cleanup: None,
                 };
                 let _ = self.add_value_type(name.clone(), FullType::Scalar(CType::Long));
                 self.pending_pre_block_items
@@ -2460,6 +2621,8 @@ impl Parser {
 
     fn parse_specifiers(&mut self) -> ParseResult<(Option<StorageClass>, CType)> {
         self.last_type_was_enum = false;
+        self.pending_constexpr = false;
+        self.pending_weak = false;
         let mut sc: Option<StorageClass> = None;
         let mut has_int = false;
         let mut has_long = false;
@@ -2483,6 +2646,15 @@ impl Parser {
                     continue;
                 }
                 Some(Token::Identifier(name)) if Self::is_gnu_qualifier_name(&name) => {
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::Identifier(name))
+                    if name == "constexpr"
+                        && !self.is_typedef_name(&name)
+                        && self.lookup_value_type(&name).is_none() =>
+                {
+                    self.pending_constexpr = true;
                     self.advance()?;
                     continue;
                 }
@@ -2533,6 +2705,21 @@ impl Parser {
                 }
                 Some(Token::AttributeNoInstrumentFunction) => {
                     self.pending_no_instrument_function = true;
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeCleanup(target)) => {
+                    self.pending_cleanup = Some(target);
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeInitFunction(is_destructor)) => {
+                    self.pending_init_function = Some(is_destructor);
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeWeak) => {
+                    self.pending_weak = true;
                     self.advance()?;
                     continue;
                 }
@@ -2828,7 +3015,7 @@ impl Parser {
         } else if has_char && has_signed {
             CType::SChar
         } else if has_char {
-            CType::Char
+            CType::plain_char_for(self.target)
         } else if has_unsigned && has_short {
             CType::UShort
         } else if has_short {
@@ -3176,7 +3363,7 @@ impl Parser {
         } else if has_char && has_signed {
             CType::SChar
         } else if has_char {
-            CType::Char
+            CType::plain_char_for(self.target)
         } else if has_unsigned && has_short {
             CType::UShort
         } else if has_short {
@@ -3247,6 +3434,9 @@ impl Parser {
             | Token::AttributeAlignedNoreturn(_)
             | Token::AttributeNoreturn
             | Token::AttributeNoInstrumentFunction
+            | Token::AttributeCleanup(_)
+            | Token::AttributeInitFunction(_)
+            | Token::AttributeWeak
             | Token::AttributeDeprecated(_)
             | Token::AttributeMode(_)
             | Token::AttributeVectorSize(_)

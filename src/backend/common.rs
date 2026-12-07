@@ -50,7 +50,9 @@ impl From<crate::types::CType> for AsmType {
     fn from(t: crate::types::CType) -> Self {
         use crate::types::CType;
         match t {
-            CType::Char | CType::SChar | CType::UChar | CType::Bool => AsmType::Byte,
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => {
+                AsmType::Byte
+            }
             CType::Short | CType::UShort => AsmType::Word,
             CType::Int | CType::UInt => AsmType::Longword,
             CType::Long | CType::ULong | CType::Pointer => AsmType::Quadword,
@@ -293,4 +295,61 @@ pub enum AsmInstr {
     X87StoreInt(AsmType, AsmOperand),
     X87UnaryNeg,
     X87Compare,
+}
+
+/// Returns the assembler section directive for the marker objects the parser
+/// synthesizes for GNU `constructor`/`destructor` functions.
+pub fn init_function_section(name: &str, target: &crate::target::Target) -> Option<&'static str> {
+    use crate::target::TargetOs;
+    let destructor = if name.starts_with("__rnqcc_ctor_") {
+        false
+    } else if name.starts_with("__rnqcc_dtor_") {
+        true
+    } else {
+        return None;
+    };
+    Some(match (target.os, destructor) {
+        (TargetOs::Linux, false) => "\t.section .init_array,\"aw\",@init_array",
+        (TargetOs::Linux, true) => "\t.section .fini_array,\"aw\",@fini_array",
+        (TargetOs::MacOs, false) => "\t.section __DATA,__mod_init_func,mod_init_funcs",
+        (TargetOs::MacOs, true) => "\t.section __DATA,__mod_term_func,mod_term_funcs",
+    })
+}
+
+/// Names of symbols defined by this translation unit (functions, data, aliases),
+/// excluding the synthetic marker objects.
+pub fn defined_symbols(program: &crate::types::AsmProgram) -> std::collections::HashSet<String> {
+    let mut defined = std::collections::HashSet::new();
+    for item in &program.top_level {
+        match item {
+            crate::types::AsmTopLevel::Function(function) => {
+                defined.insert(function.name.clone());
+            }
+            crate::types::AsmTopLevel::StaticVar(sv) if !sv.name.starts_with("__rnqcc_") => {
+                defined.insert(sv.name.clone());
+            }
+            crate::types::AsmTopLevel::Alias { name, .. } => {
+                defined.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    defined
+}
+
+/// Directive for a weak-symbol marker object (`__rnqcc_weak_<symbol>`), if
+/// `name` is one.
+pub fn weak_symbol_directive(
+    name: &str,
+    defined: &std::collections::HashSet<String>,
+    target: &crate::target::Target,
+) -> Option<String> {
+    use crate::target::TargetOs;
+    let symbol = name.strip_prefix("__rnqcc_weak_")?;
+    let label = target.show_symbol(symbol);
+    Some(match (target.os, defined.contains(symbol)) {
+        (TargetOs::Linux, _) => format!("\t.weak {label}\n"),
+        (TargetOs::MacOs, true) => format!("\t.weak_definition {label}\n"),
+        (TargetOs::MacOs, false) => format!("\t.weak_reference {label}\n"),
+    })
 }

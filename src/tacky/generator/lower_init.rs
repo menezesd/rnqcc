@@ -1723,7 +1723,7 @@ impl TackyGen {
                 let label = self.make_raw_string_constant(
                     wide_string_bytes_with_null(s),
                     FullType::Array {
-                        elem: Box::new(FullType::Scalar(CType::Int)),
+                        elem: Box::new(FullType::Scalar(CType::wchar_for(self.target))),
                         size: s.chars().count() + 1,
                     },
                     FullType::Scalar(CType::Int).alignment(),
@@ -1858,11 +1858,36 @@ impl TackyGen {
         target: CType,
     ) -> TackyResult<StaticScalarValue> {
         if target.is_floating() {
+            if let Some(exp) = init {
+                if matches!(
+                    eval_static_integer_expr_ctype(exp, &self.full_types),
+                    Some(CType::Int128 | CType::UInt128)
+                ) {
+                    let cast = Exp::Cast(target, None, Box::new(exp.clone()));
+                    return self.eval_static_constant_init(&Some(cast));
+                }
+            }
             return self.eval_static_constant_init(init);
         }
         let Some(exp) = init else {
             return Ok(StaticScalarValue::integer(0));
         };
+        if target == CType::Bool
+            && matches!(
+                eval_static_integer_expr_ctype(exp, &self.full_types),
+                Some(CType::Int128 | CType::UInt128)
+            )
+        {
+            let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                exp,
+                &self.struct_defs,
+                &self.full_types,
+                &self.static_const_values,
+                &self.static_wide_const_values,
+            )
+            .ok_or_else(|| "Static variable initializer must be a constant".to_string())?;
+            return Ok(static_wide_integer_as_narrow_constant(value, target).as_scalar_value());
+        }
         if let Some(value) = eval_static_integer_constant_exp_with_context_and_values(
             exp,
             &self.struct_defs,
@@ -2997,10 +3022,26 @@ impl TackyGen {
     }
 
     pub(super) fn emit_block(&mut self, block: Block) -> TackyResult<()> {
+        self.cleanup_scopes.push(Vec::new());
+        let result = self.emit_block_items(block);
+        let has_cleanups = self.cleanup_scopes.last().is_some_and(|s| !s.is_empty());
+        if result.is_ok() && has_cleanups {
+            let depth = self.cleanup_scopes.len() - 1;
+            self.emit_cleanup_calls(depth)?;
+        }
+        self.cleanup_scopes.pop();
+        result
+    }
+
+    fn emit_block_items(&mut self, block: Block) -> TackyResult<()> {
         for item in block {
             match item {
                 BlockItem::Declaration(Declaration::VarDecl(vd)) => {
+                    let cleanup = vd.cleanup.clone().map(|f| (f, vd.name.clone()));
                     self.emit_var_decl(vd)?;
+                    if let (Some(entry), Some(scope)) = (cleanup, self.cleanup_scopes.last_mut()) {
+                        scope.push(entry);
+                    }
                 }
                 BlockItem::Declaration(Declaration::FunDecl(fd)) => {
                     // Register function type for block-scope prototypes

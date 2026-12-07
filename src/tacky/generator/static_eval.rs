@@ -51,7 +51,7 @@ pub(super) fn convert_init_value(init_value: StaticScalarValue, target: CType) -
         let d = f64::from_bits(val as u64);
         return match target {
             CType::Char | CType::SChar => d as i8 as i64,
-            CType::UChar => d as u8 as i64,
+            CType::UnsignedPlainChar | CType::UChar => d as u8 as i64,
             CType::Short => d as i16 as i64,
             CType::UShort => d as u16 as i64,
             CType::Bool => (d != 0.0) as i64,
@@ -65,7 +65,7 @@ pub(super) fn convert_init_value(init_value: StaticScalarValue, target: CType) -
     }
     match target {
         CType::Char | CType::SChar => val as i8 as i64,
-        CType::UChar => val as u8 as i64,
+        CType::UnsignedPlainChar | CType::UChar => val as u8 as i64,
         CType::Short => val as i16 as i64,
         CType::UShort => val as u16 as i64,
         CType::Bool => (val != 0) as i64,
@@ -88,6 +88,16 @@ pub(super) fn static_init_value_to_f64(value: StaticScalarValue) -> f64 {
     }
 }
 
+fn static_init_value_to_f32(value: StaticScalarValue) -> f32 {
+    if value.source_is_double {
+        f64::from_bits(value.value as u64) as f32
+    } else if value.source_is_unsigned {
+        value.value as u64 as f32
+    } else {
+        value.value as f32
+    }
+}
+
 pub(super) fn neg_static_init_value(value: StaticScalarValue) -> StaticScalarValue {
     if value.source_is_double {
         StaticScalarValue::double_bits(-f64::from_bits(value.value as u64))
@@ -106,7 +116,7 @@ pub(super) fn make_static_init(val: i64, t: CType) -> StaticInit {
     } else {
         match t {
             CType::Char | CType::SChar => StaticInit::CharInit(val as i8),
-            CType::UChar => StaticInit::UCharInit(val as u8),
+            CType::UnsignedPlainChar | CType::UChar => StaticInit::UCharInit(val as u8),
             CType::Short => StaticInit::ShortInit(val as i16),
             CType::UShort => StaticInit::UShortInit(val as u16),
             CType::Bool => StaticInit::UCharInit((val != 0) as u8),
@@ -189,6 +199,9 @@ pub(super) fn eval_static_integer_expr_ctype(
         Exp::ULongConstant(_) => Some(CType::ULong),
         Exp::Int128Constant(_) => Some(CType::Int128),
         Exp::UInt128Constant(_) => Some(CType::UInt128),
+        Exp::DoubleConstant(_) => Some(CType::Double),
+        Exp::LongDoubleConstant(_) => Some(CType::LongDouble),
+        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::ULong),
         Exp::Cast(ctype, None, _) => Some(*ctype),
         Exp::Cast(_, Some(ft), _) => Some(ft.to_ctype()),
         Exp::Unary(UnaryOp::Negate | UnaryOp::Complement, inner) => {
@@ -258,6 +271,34 @@ pub(super) fn eval_static_integer_constant_exp_with_context(
     )
 }
 
+fn eval_static_floating_operand(
+    exp: &Exp,
+    target: CType,
+    struct_defs: &IndexMap<String, StructDef>,
+    full_types: &IndexMap<String, FullType>,
+    static_const_values: &IndexMap<String, StaticScalarValue>,
+) -> Option<StaticIntegerConstant> {
+    if matches!(
+        eval_static_integer_expr_ctype(exp, full_types),
+        Some(CType::Int128 | CType::UInt128)
+    ) {
+        let cast = Exp::Cast(target, None, Box::new(exp.clone()));
+        eval_static_integer_constant_exp_with_context_and_values(
+            &cast,
+            struct_defs,
+            full_types,
+            static_const_values,
+        )
+    } else {
+        eval_static_integer_constant_exp_with_context_and_values(
+            exp,
+            struct_defs,
+            full_types,
+            static_const_values,
+        )
+    }
+}
+
 pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
     exp: &Exp,
     struct_defs: &IndexMap<String, StructDef>,
@@ -306,6 +347,52 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             true,
         )),
         Exp::Cast(target, _, inner) => {
+            if target.is_floating()
+                && matches!(
+                    eval_static_integer_expr_ctype(inner, full_types),
+                    Some(CType::Int128 | CType::UInt128)
+                )
+            {
+                let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                    inner,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                    &IndexMap::new(),
+                )?;
+                let converted = if *target == CType::Float {
+                    if value.is_unsigned {
+                        value.value as u128 as f32 as f64
+                    } else {
+                        value.value as f32 as f64
+                    }
+                } else if value.is_unsigned {
+                    value.value as u128 as f64
+                } else {
+                    value.value as f64
+                };
+                return Some(static_integer_constant(
+                    converted.to_bits() as i64,
+                    true,
+                    *target == CType::Float,
+                ));
+            }
+            if !target.is_floating()
+                && !matches!(target, CType::Void | CType::Struct | CType::Pointer)
+                && matches!(
+                    eval_static_integer_expr_ctype(inner, full_types),
+                    Some(CType::Int128 | CType::UInt128)
+                )
+            {
+                let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                    inner,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                    &IndexMap::new(),
+                )?;
+                return Some(static_wide_integer_as_narrow_constant(value, *target));
+            }
             if let Exp::ArrayInit(elems) = inner.as_ref() {
                 let [value] = elems.as_slice() else {
                     return None;
@@ -324,17 +411,10 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                     static_const_values,
                 )?;
                 if target.is_floating() {
-                    let value = if constant.is_double {
-                        f64::from_bits(constant.value as u64)
-                    } else if constant.is_unsigned {
-                        constant.value as u64 as f64
-                    } else {
-                        constant.value as f64
-                    };
                     let value = if *target == CType::Float {
-                        value as f32 as f64
+                        static_init_value_to_f32(constant.as_scalar_value()) as f64
                     } else {
-                        value
+                        static_init_value_to_f64(constant.as_scalar_value())
                     };
                     Some(static_integer_constant(
                         value.to_bits() as i64,
@@ -346,13 +426,16 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                     let target_unsigned = matches!(
                         target,
                         CType::Bool
+                            | CType::UnsignedPlainChar
                             | CType::UChar
                             | CType::UShort
                             | CType::UInt
                             | CType::ULong
                             | CType::UInt128
                     );
-                    let raw = if target_unsigned {
+                    let raw = if *target == CType::Bool {
+                        (value != 0.0) as i64
+                    } else if target_unsigned {
                         value as u64 as i64
                     } else {
                         value as i64
@@ -362,6 +445,7 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                     let target_unsigned = matches!(
                         target,
                         CType::Bool
+                            | CType::UnsignedPlainChar
                             | CType::UChar
                             | CType::UShort
                             | CType::UInt
@@ -384,6 +468,20 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             }
         }
         Exp::Unary(op, inner) => {
+            if matches!(
+                eval_static_integer_expr_ctype(inner, full_types),
+                Some(CType::Int128 | CType::UInt128)
+            ) {
+                let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                    exp,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                    &IndexMap::new(),
+                )?;
+                let result_type = eval_static_integer_expr_ctype(exp, full_types)?;
+                return Some(static_wide_integer_as_narrow_constant(value, result_type));
+            }
             let constant = eval_static_integer_constant_exp_with_context_and_values(
                 inner,
                 struct_defs,
@@ -393,7 +491,11 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             match op {
                 UnaryOp::Negate if constant.is_double => {
                     let d = -f64::from_bits(constant.value as u64);
-                    Some(static_integer_constant(d.to_bits() as i64, true, false))
+                    Some(static_integer_constant(
+                        d.to_bits() as i64,
+                        true,
+                        constant.is_unsigned,
+                    ))
                 }
                 UnaryOp::Negate => Some(static_integer_constant(
                     constant.value.wrapping_neg(),
@@ -405,8 +507,8 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                     false,
                     constant.is_unsigned,
                 )),
-                UnaryOp::LogicalNot if !constant.is_double => Some(static_integer_constant(
-                    (constant.value == 0) as i64,
+                UnaryOp::LogicalNot => Some(static_integer_constant(
+                    (!static_integer_constant_is_true(constant)) as i64,
                     false,
                     false,
                 )),
@@ -416,29 +518,64 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
         Exp::Binary(op, left_exp, right_exp) => {
             let op_type =
                 eval_static_integer_binary_operand_ctype(op, left_exp, right_exp, full_types);
-            let left = eval_static_integer_constant_exp_with_context_and_values(
-                left_exp,
-                struct_defs,
-                full_types,
-                static_const_values,
-            )?;
+            if matches!(op_type, Some(CType::Int128 | CType::UInt128)) {
+                let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                    exp,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                    &IndexMap::new(),
+                )?;
+                let result_type = eval_static_integer_expr_ctype(exp, full_types)?;
+                return Some(static_wide_integer_as_narrow_constant(value, result_type));
+            }
+            let left = if let Some(ctype) = op_type.filter(|ctype| ctype.is_floating()) {
+                eval_static_floating_operand(
+                    left_exp,
+                    ctype,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?
+            } else {
+                eval_static_integer_constant_exp_with_context_and_values(
+                    left_exp,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?
+            };
             let left_true = static_integer_constant_is_true(left);
             if (matches!(op, BinaryOp::LogicalAnd) && !left_true)
                 || (matches!(op, BinaryOp::LogicalOr) && left_true)
             {
                 return Some(static_integer_constant(left_true as i64, false, false));
             }
-            let right = eval_static_integer_constant_exp_with_context_and_values(
-                right_exp,
-                struct_defs,
-                full_types,
-                static_const_values,
-            )?;
+            let right = if let Some(ctype) = op_type.filter(|ctype| ctype.is_floating()) {
+                eval_static_floating_operand(
+                    right_exp,
+                    ctype,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?
+            } else {
+                eval_static_integer_constant_exp_with_context_and_values(
+                    right_exp,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?
+            };
             if left.is_double || right.is_double {
                 let use_float = (left.is_unsigned || !left.is_double)
                     && (right.is_unsigned || !right.is_double);
                 let left_value = if left.is_double {
                     f64::from_bits(left.value as u64)
+                } else if left.is_unsigned && use_float {
+                    left.value as u64 as f32 as f64
+                } else if left.is_unsigned {
+                    left.value as u64 as f64
                 } else if use_float {
                     left.value as f32 as f64
                 } else {
@@ -446,6 +583,10 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                 };
                 let right_value = if right.is_double {
                     f64::from_bits(right.value as u64)
+                } else if right.is_unsigned && use_float {
+                    right.value as u64 as f32 as f64
+                } else if right.is_unsigned {
+                    right.value as u64 as f64
                 } else if use_float {
                     right.value as f32 as f64
                 } else {
@@ -543,9 +684,9 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                     _ => None,
                 };
             }
-            let is_unsigned = op_type.is_some_and(|ctype| !ctype.is_signed())
-                || left.is_unsigned
-                || right.is_unsigned;
+            let is_unsigned = op_type.map_or(left.is_unsigned || right.is_unsigned, |ctype| {
+                !ctype.is_signed()
+            });
             if is_unsigned {
                 let op_type = op_type.unwrap_or(CType::ULong);
                 let narrow = op_type.size() <= CType::UInt.size();
@@ -654,30 +795,66 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             ))
         }
         Exp::Conditional(cond, then_exp, else_exp) => {
-            let cond = eval_static_integer_constant_exp_with_context_and_values(
-                cond,
-                struct_defs,
-                full_types,
-                static_const_values,
-            )?;
-            if cond.is_double {
-                return None;
-            }
-            if cond.value != 0 {
-                eval_static_integer_constant_exp_with_context_and_values(
-                    then_exp,
+            let condition_is_true = if matches!(
+                eval_static_integer_expr_ctype(cond, full_types),
+                Some(CType::Int128 | CType::UInt128)
+            ) {
+                !eval_static_wide_integer_constant_exp_with_context_and_values(
+                    cond,
                     struct_defs,
                     full_types,
                     static_const_values,
+                    &IndexMap::new(),
+                )?
+                .is_zero()
+            } else {
+                static_integer_constant_is_true(
+                    eval_static_integer_constant_exp_with_context_and_values(
+                        cond,
+                        struct_defs,
+                        full_types,
+                        static_const_values,
+                    )?,
                 )
+            };
+            let selected = if condition_is_true {
+                then_exp
+            } else {
+                else_exp
+            };
+            let result_type = eval_static_integer_expr_ctype(exp, full_types);
+            let value = if let Some(ctype) = result_type.filter(|ctype| ctype.is_floating()) {
+                eval_static_floating_operand(
+                    selected,
+                    ctype,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?
             } else {
                 eval_static_integer_constant_exp_with_context_and_values(
-                    else_exp,
+                    selected,
                     struct_defs,
                     full_types,
                     static_const_values,
-                )
-            }
+                )?
+            };
+            Some(match result_type {
+                Some(ctype) if ctype.is_floating() => {
+                    let value = if ctype == CType::Float {
+                        static_init_value_to_f32(value.as_scalar_value()) as f64
+                    } else {
+                        static_init_value_to_f64(value.as_scalar_value())
+                    };
+                    static_integer_constant(value.to_bits() as i64, true, ctype == CType::Float)
+                }
+                Some(ctype) if !value.is_double && !ctype.is_pointer() => static_integer_constant(
+                    convert_init_value(value.as_scalar_value(), ctype),
+                    false,
+                    !ctype.is_signed(),
+                ),
+                _ => value,
+            })
         }
         _ => None,
     }
@@ -702,7 +879,7 @@ pub(super) fn cast_static_wide_integer(
             }) as i128
         }
         CType::Char | CType::SChar => signed_value as i8 as i128,
-        CType::UChar => signed_value as u8 as i128,
+        CType::UnsignedPlainChar | CType::UChar => signed_value as u8 as i128,
         CType::Short => signed_value as i16 as i128,
         CType::UShort => signed_value as u16 as i128,
         CType::Int => signed_value as i32 as i128,
@@ -722,6 +899,30 @@ pub(super) fn static_wide_integer_as_narrow_constant(
 ) -> StaticIntegerConstant {
     let converted = cast_static_wide_integer(value, target);
     static_integer_constant(converted.value as i64, false, !target.is_signed())
+}
+
+fn static_float_expr_uses_wide_integer(exp: &Exp, full_types: &IndexMap<String, FullType>) -> bool {
+    match exp {
+        Exp::Int128Constant(_) | Exp::UInt128Constant(_) => true,
+        Exp::Var(name) => full_types
+            .get(name)
+            .is_some_and(|ft| matches!(ft.to_ctype(), CType::Int128 | CType::UInt128)),
+        Exp::Cast(ctype, _, inner) => {
+            matches!(ctype, CType::Int128 | CType::UInt128)
+                || static_float_expr_uses_wide_integer(inner, full_types)
+        }
+        Exp::Unary(_, inner) => static_float_expr_uses_wide_integer(inner, full_types),
+        Exp::Binary(_, left, right) => {
+            static_float_expr_uses_wide_integer(left, full_types)
+                || static_float_expr_uses_wide_integer(right, full_types)
+        }
+        Exp::Conditional(cond, left, right) => {
+            static_float_expr_uses_wide_integer(cond, full_types)
+                || static_float_expr_uses_wide_integer(left, full_types)
+                || static_float_expr_uses_wide_integer(right, full_types)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
@@ -776,6 +977,27 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
             true,
         )),
         Exp::Cast(target, _, inner) => {
+            if !target.is_floating()
+                && eval_static_integer_expr_ctype(inner, full_types).is_some_and(CType::is_floating)
+                && !static_float_expr_uses_wide_integer(inner, full_types)
+            {
+                let value = eval_static_integer_constant_exp_with_context_and_values(
+                    inner,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?;
+                if !value.is_double {
+                    return None;
+                }
+                let float = f64::from_bits(value.value as u64);
+                let integer = if target.is_signed() {
+                    StaticWideIntegerConstant::new(float as i128, false)
+                } else {
+                    StaticWideIntegerConstant::new(float as u128 as i128, true)
+                };
+                return Some(cast_static_wide_integer(integer, *target));
+            }
             let value = if let Exp::ArrayInit(elems) = inner.as_ref() {
                 let [value] = elems.as_slice() else {
                     return None;
@@ -803,6 +1025,8 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
             }
         }
         Exp::Unary(op, inner) => {
+            let promoted_type =
+                eval_static_integer_expr_ctype(inner, full_types).map(CType::promote);
             let value = eval_static_wide_integer_constant_exp_with_context_and_values(
                 inner,
                 struct_defs,
@@ -810,7 +1034,7 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
                 static_const_values,
                 static_wide_const_values,
             )?;
-            match op {
+            let result = match op {
                 UnaryOp::Negate => {
                     if value.is_unsigned {
                         Some(StaticWideIntegerConstant::new(
@@ -833,7 +1057,14 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
                     false,
                 )),
                 _ => None,
-            }
+            }?;
+            Some(if matches!(op, UnaryOp::LogicalNot) {
+                result
+            } else if let Some(ctype) = promoted_type {
+                cast_static_wide_integer(result, ctype)
+            } else {
+                result
+            })
         }
         Exp::Binary(op, left_exp, right_exp) => {
             let op_type =
@@ -860,13 +1091,14 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
                 static_const_values,
                 static_wide_const_values,
             )?;
-            let unsigned = op_type.is_some_and(|ctype| !ctype.is_signed())
-                || left.is_unsigned
-                || right.is_unsigned;
+            let unsigned = op_type.map_or(left.is_unsigned || right.is_unsigned, |ctype| {
+                !ctype.is_signed()
+            });
             let result_unsigned = unsigned && !static_binary_op_yields_int(op);
             if unsigned {
-                let l = left.value as u128;
-                let r = right.value as u128;
+                let operand_type = op_type.unwrap_or(CType::UInt128);
+                let l = cast_static_wide_integer(left, operand_type).value as u128;
+                let r = cast_static_wide_integer(right, operand_type).value as u128;
                 let value = match op {
                     BinaryOp::Add => l.wrapping_add(r),
                     BinaryOp::Sub => l.wrapping_sub(r),
@@ -899,10 +1131,12 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
                     BinaryOp::LessEqual => (l <= r) as u128,
                     BinaryOp::GreaterEqual => (l >= r) as u128,
                 };
-                return Some(StaticWideIntegerConstant::new(
-                    value as i128,
-                    result_unsigned,
-                ));
+                let value = StaticWideIntegerConstant::new(value as i128, result_unsigned);
+                return Some(if static_binary_op_yields_int(op) {
+                    value
+                } else {
+                    cast_static_wide_integer(value, operand_type)
+                });
             }
             let l = left.value;
             let r = right.value;
@@ -953,23 +1187,20 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
                 static_const_values,
                 static_wide_const_values,
             )?;
-            if !cond.is_zero() {
-                eval_static_wide_integer_constant_exp_with_context_and_values(
-                    then_exp,
-                    struct_defs,
-                    full_types,
-                    static_const_values,
-                    static_wide_const_values,
-                )
-            } else {
-                eval_static_wide_integer_constant_exp_with_context_and_values(
-                    else_exp,
-                    struct_defs,
-                    full_types,
-                    static_const_values,
-                    static_wide_const_values,
-                )
-            }
+            let selected = if !cond.is_zero() { then_exp } else { else_exp };
+            let value = eval_static_wide_integer_constant_exp_with_context_and_values(
+                selected,
+                struct_defs,
+                full_types,
+                static_const_values,
+                static_wide_const_values,
+            )?;
+            Some(match eval_static_integer_expr_ctype(exp, full_types) {
+                Some(ctype) if !ctype.is_floating() && !ctype.is_pointer() => {
+                    cast_static_wide_integer(value, ctype)
+                }
+                _ => value,
+            })
         }
         _ => None,
     }

@@ -21,6 +21,12 @@ const CORE_BUILTIN_PROBES: &[&str] = &[
 
 const NUMERIC_BUILTIN_PROBES: &[&str] = &[
     "__builtin_inf",
+    "__builtin_nan",
+    "__builtin_nanf",
+    "__builtin_nanl",
+    "__builtin_nans",
+    "__builtin_nansf",
+    "__builtin_nansl",
     "__builtin_inff",
     "__builtin_infl",
     "__builtin_huge_val",

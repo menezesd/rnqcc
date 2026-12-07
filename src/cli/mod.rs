@@ -2,7 +2,7 @@ use clap::{Arg, ArgAction, Command};
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -261,6 +261,32 @@ pub fn write_text_output(path: &str, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn write_file_to_stdout(path: &str, append_newline: bool) -> Result<(), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("could not read {path}: {error}"))?;
+    let mut stdout = std::io::stdout().lock();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut last = None;
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("could not read {path}: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        stdout
+            .write_all(&buffer[..count])
+            .map_err(|error| format!("could not write output to stdout: {error}"))?;
+        last = Some(buffer[count - 1]);
+    }
+    if append_newline && last != Some(b'\n') {
+        stdout
+            .write_all(b"\n")
+            .map_err(|error| format!("could not write output to stdout: {error}"))?;
+    }
+    Ok(())
+}
+
 static OUTPUT_COPY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn create_output_copy_temp(dst: &str) -> Result<(PathBuf, std::fs::File), String> {
@@ -334,12 +360,54 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
+    run_command_with_stdin(program, args, None)
+}
+
+fn run_command_with_stdin<I, S>(
+    program: &str,
+    args: I,
+    stdin: Option<std::fs::File>,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    run_command_with_io(program, args, stdin, false)
+}
+
+fn run_command_with_io<I, S>(
+    program: &str,
+    args: I,
+    stdin: Option<std::fs::File>,
+    forward_stdout: bool,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     let args: Vec<OsString> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
         .collect();
-    let output = ProcessCommand::new(program)
-        .args(&args)
+    let mut command = ProcessCommand::new(program);
+    command.args(&args);
+    if let Some(stdin) = stdin {
+        command.stdin(std::process::Stdio::from(stdin));
+    }
+    let stdout_spool = if forward_stdout {
+        let path = temp_path_for("object-stdout", 0, "tmp")?;
+        let guard = rnqcc::tempfile::TempFile::new(&path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|err| format!("could not open temporary output {path}: {err}"))?;
+        command.stdout(std::process::Stdio::from(file));
+        Some((path, guard))
+    } else {
+        None
+    };
+    let output = command
         .output()
         .map_err(|err| format!("failed to run {}: {}", program, err))?;
     if !output.status.success() {
@@ -368,6 +436,9 @@ where
         std::io::stderr()
             .write_all(&output.stderr)
             .map_err(|err| format!("failed to write {} stderr: {}", program, err))?;
+    }
+    if let Some((path, _guard)) = stdout_spool {
+        write_file_to_stdout(&path, false)?;
     }
     Ok(())
 }
@@ -1114,15 +1185,38 @@ pub struct DriverArtifact {
 }
 
 pub fn quote_make_word(value: &str) -> String {
+    quote_make_path(value, true)
+}
+
+fn quote_make_prerequisite(value: &str) -> String {
+    quote_make_path(value, false)
+}
+
+fn quote_make_path(value: &str, target: bool) -> String {
     let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            ' ' | '\t' | '#' | '*' | '?' | '[' | ']' | '%' => {
+            ' ' | '\t' | '#' => {
                 out.push('\\');
                 out.push(ch);
             }
+            '%' if target => out.push_str("\\%"),
             '$' => out.push_str("$$"),
-            '\\' => out.push_str("\\\\"),
+            '\\' => {
+                let mut count = 1;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    count += 1;
+                }
+                let quoted_next = chars.peek().is_none()
+                    || matches!(chars.peek(), Some(' ' | '\t' | '#'))
+                    || (target && chars.peek() == Some(&'%'));
+                out.extend(std::iter::repeat_n(
+                    '\\',
+                    if quoted_next { count * 2 } else { count },
+                ));
+            }
             _ => out.push(ch),
         }
     }
@@ -1138,13 +1232,13 @@ pub fn dependency_target(src: &str, options: &DependencyOptions) -> String {
 
 pub fn dependency_rule(src: &str, dependencies: &[PathBuf], options: &DependencyOptions) -> String {
     let mut parts = Vec::with_capacity(dependencies.len() + 1);
-    parts.push(quote_make_word(src));
+    parts.push(quote_make_prerequisite(src));
     let mut seen = HashSet::with_capacity(dependencies.len() + 1);
     seen.insert(PathBuf::from(src));
     let mut unique_dependencies = Vec::with_capacity(dependencies.len());
     for dep in dependencies {
         if seen.insert(dep.clone()) {
-            parts.push(quote_make_word(&dep.to_string_lossy()));
+            parts.push(quote_make_prerequisite(&dep.to_string_lossy()));
             unique_dependencies.push(dep);
         }
     }
@@ -1163,13 +1257,15 @@ pub fn emit_dependency_rule(
     src: &str,
     dependencies: &[PathBuf],
     options: &DependencyOptions,
+    output: Option<&str>,
 ) -> Result<(), String> {
     let rule = dependency_rule(src, dependencies, options);
-    if let Some(path) = &options.file {
-        write_text_output(path, &rule)
-    } else {
-        print!("{}", rule);
-        Ok(())
+    match options.file.as_deref().or(output) {
+        Some(path) if path != "-" => write_text_output(path, &rule),
+        _ => std::io::stdout()
+            .lock()
+            .write_all(rule.as_bytes())
+            .map_err(|err| format!("could not write dependencies to stdout: {err}")),
     }
 }
 
@@ -1177,12 +1273,25 @@ pub fn write_dependency_side_effect(
     src: &str,
     dependencies: &[PathBuf],
     options: &DependencyOptions,
-) -> Result<(), String> {
-    let path = options
+    output: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut adjusted = options.clone();
+    if adjusted.targets.is_empty() {
+        if let Some(output) = output {
+            adjusted.targets.push(quote_make_word(output));
+        }
+    }
+    let path = adjusted
         .file
         .clone()
-        .unwrap_or_else(|| replace_extension(src, "d"));
-    write_text_output(&path, &dependency_rule(src, dependencies, options))
+        .unwrap_or_else(|| replace_extension(output.unwrap_or(src), "d"));
+    let rule = dependency_rule(src, dependencies, &adjusted);
+    if path == "-" {
+        Ok(Some(rule))
+    } else {
+        write_text_output(&path, &rule)?;
+        Ok(None)
+    }
 }
 
 pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
@@ -1224,6 +1333,11 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         .iter()
         .map(|src| input_kind(src, language))
         .collect::<Result<_, _>>()?;
+    let single_c_input = input_kinds
+        .iter()
+        .filter(|kind| is_compilable_c_input(**kind))
+        .count()
+        == 1;
 
     for (src, kind) in sources.iter().zip(input_kinds.iter().copied()) {
         if dependency_options.emit && !is_compilable_c_input(kind) {
@@ -1271,6 +1385,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     }
 
     let mut compiled = Vec::new();
+    let mut deferred_stdout_dependency = None;
 
     for (index, src) in sources.iter().enumerate() {
         let kind = input_kinds[index];
@@ -1336,9 +1451,12 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             }
         };
         if dependency_options.emit && !dependency_options.side_effect {
-            if let Err(error) =
-                emit_dependency_rule(src, &preprocessed_name.dependencies, &dependency_options)
-            {
+            if let Err(error) = emit_dependency_rule(
+                src,
+                &preprocessed_name.dependencies,
+                &dependency_options,
+                output,
+            ) {
                 cleanup_generated_artifact(
                     &preprocessed_name.path,
                     preprocessed_name.generated,
@@ -1354,17 +1472,38 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             continue;
         }
         if dependency_options.side_effect {
-            if let Err(error) = write_dependency_side_effect(
+            let result = write_dependency_side_effect(
                 src,
                 &preprocessed_name.dependencies,
                 &dependency_options,
-            ) {
-                cleanup_generated_artifact(
-                    &preprocessed_name.path,
-                    preprocessed_name.generated,
-                    keep_temps,
-                );
-                return Err(error);
+                if single_c_input { output } else { None },
+            );
+            match result {
+                Ok(Some(rule))
+                    if (stage == Stage::Preprocess && output.is_none_or(|path| path == "-"))
+                        || (stage == Stage::Assembly && output == Some("-")) =>
+                {
+                    deferred_stdout_dependency = Some(rule);
+                }
+                Ok(Some(rule)) => {
+                    if let Err(error) = std::io::stdout().lock().write_all(rule.as_bytes()) {
+                        cleanup_generated_artifact(
+                            &preprocessed_name.path,
+                            preprocessed_name.generated,
+                            keep_temps,
+                        );
+                        return Err(format!("could not write dependencies to stdout: {error}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    cleanup_generated_artifact(
+                        &preprocessed_name.path,
+                        preprocessed_name.generated,
+                        keep_temps,
+                    );
+                    return Err(error);
+                }
             }
         }
         if stage == Stage::Preprocess {
@@ -1416,7 +1555,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     }
 
     if stage == Stage::Preprocess {
-        if let Some(output_file) = output {
+        if let Some(output_file) = output.filter(|path| *path != "-") {
             if compiled.len() != 1 {
                 cleanup_generated_artifacts(&compiled, keep_temps);
                 return Err("-o with -E requires exactly one input file".to_string());
@@ -1431,18 +1570,15 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             }
         } else {
             for artifact in &compiled {
-                let contents = match std::fs::read_to_string(&artifact.path) {
-                    Ok(contents) => contents,
-                    Err(error) => {
-                        cleanup_generated_artifact(&artifact.path, artifact.generated, keep_temps);
-                        return Err(format!("could not read {}: {}", artifact.path, error));
-                    }
-                };
-                print!("{}", contents);
-                if !contents.ends_with('\n') {
-                    println!();
-                }
+                let result = write_file_to_stdout(&artifact.path, true);
                 cleanup_generated_artifact(&artifact.path, artifact.generated, keep_temps);
+                result?;
+            }
+            if let Some(rule) = deferred_stdout_dependency {
+                std::io::stdout()
+                    .lock()
+                    .write_all(rule.as_bytes())
+                    .map_err(|error| format!("could not write dependencies to stdout: {error}"))?;
             }
         }
     } else if stage == Stage::Assembly {
@@ -1451,7 +1587,20 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 cleanup_generated_artifacts(&compiled, keep_temps);
                 return Err("-o with -S requires exactly one input file".to_string());
             }
-            if compiled[0].generated {
+            if output_file == "-" {
+                let artifact = &compiled[0];
+                let result = write_file_to_stdout(&artifact.path, false);
+                cleanup_generated_artifact(&artifact.path, artifact.generated, keep_temps);
+                result?;
+                if let Some(rule) = deferred_stdout_dependency {
+                    std::io::stdout()
+                        .lock()
+                        .write_all(rule.as_bytes())
+                        .map_err(|error| {
+                            format!("could not write dependencies to stdout: {error}")
+                        })?;
+                }
+            } else if compiled[0].generated {
                 if let Err(error) = move_or_copy_output(&compiled[0].path, output_file) {
                     cleanup_generated_artifact(&compiled[0].path, true, keep_temps);
                     return Err(error);
@@ -1474,7 +1623,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             args.extend(assembler_args.iter().filter_map(|arg| arg.to_str()));
             args.extend(["-c", artifact.path.as_str(), "-o", obj_file.as_str()]);
             if !debug && !keep_temps {
-                let result = run_command(cc, args);
+                let result = run_command_with_io(cc, args, None, obj_file == "-");
                 if artifact.generated {
                     let _ = std::fs::remove_file(&artifact.path);
                 }
@@ -1483,7 +1632,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                     return Err(error);
                 }
             } else {
-                if let Err(error) = run_command(cc, args) {
+                if let Err(error) = run_command_with_io(cc, args, None, obj_file == "-") {
                     cleanup_generated_artifacts(&compiled, keep_temps || debug);
                     return Err(error);
                 }
@@ -2328,11 +2477,17 @@ mod tests {
     }
 
     #[test]
-    fn make_words_escape_wildcards_and_pattern_markers() {
+    fn make_paths_quote_context_sensitive_characters() {
         assert_eq!(
             quote_make_word("dir/a*b?[header]%name.h"),
-            "dir/a\\*b\\?\\[header\\]\\%name.h"
+            "dir/a*b?[header]\\%name.h"
         );
+        assert_eq!(
+            quote_make_prerequisite("dir/a*b?[header]%name.h"),
+            "dir/a*b?[header]%name.h"
+        );
+        assert_eq!(quote_make_prerequisite("dir/a\\b.h"), "dir/a\\b.h");
+        assert_eq!(quote_make_prerequisite("dir/a\\ b.h"), "dir/a\\\\\\ b.h");
     }
 
     #[cfg(unix)]

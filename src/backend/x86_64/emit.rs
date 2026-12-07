@@ -1718,6 +1718,29 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, platform: &Target) -> s
         .all(|v| matches!(v, StaticInit::ZeroInit(_)))
         && !sv.init_values.is_empty();
 
+    if platform.os == TargetOs::MacOs {
+        if let Some(function) = sv.name.strip_prefix("__rnqcc_dtor_") {
+            let function = platform.show_symbol(function);
+            let stub = platform.show_symbol(&format!("__rnqcc_dtor_stub_{}", &sv.name[13..]));
+            writeln!(w, "\t.text")?;
+            writeln!(w, "{stub}:")?;
+            writeln!(w, "\tleaq {function}(%rip), %rdi")?;
+            writeln!(w, "\tjmp _atexit")?;
+            writeln!(w, "\t.section __DATA,__mod_init_func,mod_init_funcs")?;
+            writeln!(w, "\t.balign 8")?;
+            writeln!(w, "\t.quad {stub}")?;
+            return Ok(());
+        }
+    }
+    if let Some(section) = super::super::common::init_function_section(&sv.name, platform) {
+        writeln!(w, "{section}")?;
+        writeln!(w, "\t.balign 8")?;
+        for init in &sv.init_values {
+            emit_static_init(w, init, platform)?;
+        }
+        return Ok(());
+    }
+
     if sv.thread_local {
         if platform.os == TargetOs::MacOs {
             return emit_macho_tls_static_var(w, sv, platform, all_zero);
@@ -1946,15 +1969,36 @@ fn emit_stack_note(w: &mut dyn Write, platform: &Target) -> std::io::Result<()> 
 pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std::io::Result<()> {
     let file = std::fs::File::create(assembly_file)?;
     let mut w = std::io::BufWriter::new(file);
+    let defined = crate::backend::common::defined_symbols(program);
+    let mut weak_definition_on_macho = false;
+    for item in &program.top_level {
+        if let AsmTopLevel::StaticVar(sv) = item {
+            if let Some(directive) =
+                crate::backend::common::weak_symbol_directive(&sv.name, &defined, platform)
+            {
+                w.write_all(directive.as_bytes())?;
+                weak_definition_on_macho |= directive.starts_with("\t.weak_definition");
+            }
+        }
+    }
     for tl in &program.top_level {
         match tl {
             AsmTopLevel::Function(func) => emit_function(&mut w, func, platform)?,
-            AsmTopLevel::StaticVar(sv) => emit_static_var(&mut w, sv, platform)?,
+            AsmTopLevel::StaticVar(sv) => {
+                // Weak markers were emitted ahead of the definitions.
+                if !sv.name.starts_with("__rnqcc_weak_") {
+                    emit_static_var(&mut w, sv, platform)?;
+                }
+            }
             AsmTopLevel::StaticConstant(sc) => emit_static_constant(&mut w, sc, platform)?,
             AsmTopLevel::Alias { name, target } => emit_alias(&mut w, name, target, platform)?,
         }
     }
     emit_stack_note(&mut w, platform)?;
+    if weak_definition_on_macho {
+        // Lets ld64 coalesce or drop an individual weak definition.
+        writeln!(w, "\t.subsections_via_symbols")?;
+    }
     w.flush()
 }
 

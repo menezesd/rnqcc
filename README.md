@@ -45,8 +45,11 @@ Known simplifications:
 - The external C driver handles preprocessing, assembly, and linking.
 - Direct calls to variadic prototypes and indirect calls through variadic
   function pointers are supported.
-- Generated AArch64 assembly favors correctness over register allocation quality;
-  it is intentionally stack-heavy today.
+- AArch64 code generation allocates 32/64-bit integer and pointer values to the
+  caller-saved registers x0-x6 (values live across calls, floating-point values,
+  and byte/halfword values stay in stack slots). Set
+  `RNQCC_AARCH64_REGALLOC=0` to keep every value in memory, or `temps` to
+  allocate compiler temporaries only.
 
 ## Usage
 

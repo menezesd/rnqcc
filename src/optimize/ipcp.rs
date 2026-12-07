@@ -50,12 +50,30 @@ fn collect_ipcp_functions(program: &TackyProgram) -> HashMap<String, IpcpFunctio
         {
             continue;
         }
+        // A textual scan cannot establish that a use precedes a write on every
+        // control-flow path: a loop can return to an earlier use after a write.
+        let mut modified = HashSet::new();
+        for instr in &func.body {
+            for_each_instr_defined_var(instr, |name| {
+                modified.insert(name.to_string());
+            });
+            if let TackyInstr::GetAddress {
+                src: TackyVal::Var(name),
+                ..
+            } = instr
+            {
+                modified.insert(name.clone());
+            }
+        }
         let mut blocked = Vec::with_capacity(func.params.len());
         for param in &func.params {
-            blocked.push(matches!(
-                program.symbol_types.get(param),
-                Some(CType::Void | CType::Struct | CType::LongDouble) | None
-            ));
+            blocked.push(
+                modified.contains(param)
+                    || matches!(
+                        program.symbol_types.get(param),
+                        Some(CType::Void | CType::Struct | CType::LongDouble) | None
+                    ),
+            );
         }
         functions.insert(
             func.name.clone(),

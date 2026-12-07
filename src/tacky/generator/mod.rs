@@ -71,6 +71,7 @@ struct NestedCaptureSlot {
 struct StaticIntegerConstant {
     value: i64,
     is_double: bool,
+    // Floating values use this bit to distinguish float from double.
     is_unsigned: bool,
 }
 
@@ -358,6 +359,10 @@ pub struct TackyGen {
     instrument_functions: bool,
     permissive: bool,
     no_instrument_functions: std::collections::HashSet<String>,
+    /// Active GNU `cleanup` variables per lexical block: (function, variable).
+    cleanup_scopes: Vec<Vec<(String, String)>>,
+    /// Number of cleanup scopes open when each breakable statement started.
+    cleanup_loop_depth: HashMap<String, usize>,
     inline_va_arg_pack_functions: IndexMap<String, FunctionDeclaration>,
     nested_capture_slots: HashMap<String, Vec<NestedCaptureSlot>>,
     current_nonlocal_label_envs: HashMap<String, String>,
@@ -414,6 +419,8 @@ impl TackyGen {
             instrument_functions: false,
             permissive: false,
             no_instrument_functions: std::collections::HashSet::new(),
+            cleanup_scopes: Vec::new(),
+            cleanup_loop_depth: HashMap::new(),
             inline_va_arg_pack_functions: IndexMap::new(),
             nested_capture_slots: HashMap::new(),
             current_nonlocal_label_envs: HashMap::new(),
@@ -594,7 +601,7 @@ impl TackyGen {
             return None;
         };
         let bytes = match ctype {
-            CType::Char | CType::SChar | CType::UChar => 1,
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar => 1,
             CType::Short | CType::UShort => 2,
             CType::Int | CType::UInt => 4,
             CType::Long | CType::ULong | CType::Pointer => 8,
@@ -612,38 +619,31 @@ impl TackyGen {
     }
 
     fn static_pointer_diff_integer(&mut self, init: &Exp) -> Option<i64> {
+        self.static_pointer_diff_integer_typed(init)
+            .map(|(value, _)| value)
+    }
+
+    fn static_pointer_diff_integer_typed(&mut self, init: &Exp) -> Option<(i64, CType)> {
         match init {
-            Exp::Cast(_, _, inner) => self.static_pointer_diff_integer(inner),
+            Exp::Cast(target, _, inner) if !target.is_floating() => {
+                let (value, _) = self.static_pointer_diff_integer_typed(inner)?;
+                Some((
+                    convert_init_value(StaticScalarValue::integer(value), *target),
+                    *target,
+                ))
+            }
             Exp::Binary(BinaryOp::Add, left, right) => {
-                if let Some(diff) = self.static_pointer_diff_integer(left) {
-                    let value = eval_static_integer_constant_exp_with_context(
-                        right,
-                        &self.struct_defs,
-                        &self.full_types,
-                    )?
-                    .value;
-                    return Some(diff.wrapping_add(value));
+                if let Some(diff) = self.static_pointer_diff_integer_typed(left) {
+                    return self.static_pointer_diff_binary(BinaryOp::Add, diff, right, true);
                 }
-                if let Some(diff) = self.static_pointer_diff_integer(right) {
-                    let value = eval_static_integer_constant_exp_with_context(
-                        left,
-                        &self.struct_defs,
-                        &self.full_types,
-                    )?
-                    .value;
-                    return Some(value.wrapping_add(diff));
+                if let Some(diff) = self.static_pointer_diff_integer_typed(right) {
+                    return self.static_pointer_diff_binary(BinaryOp::Add, diff, left, false);
                 }
                 None
             }
             Exp::Binary(BinaryOp::Sub, left, right) => {
-                if let Some(diff) = self.static_pointer_diff_integer(left) {
-                    let value = eval_static_integer_constant_exp_with_context(
-                        right,
-                        &self.struct_defs,
-                        &self.full_types,
-                    )?
-                    .value;
-                    return Some(diff.wrapping_sub(value));
+                if let Some(diff) = self.static_pointer_diff_integer_typed(left) {
+                    return self.static_pointer_diff_binary(BinaryOp::Sub, diff, right, true);
                 }
                 if let (Some(left), Some(right)) = (
                     self.static_string_literal_element_address(left),
@@ -652,12 +652,19 @@ impl TackyGen {
                     if left.literal_key == right.literal_key && left.elem_size == right.elem_size {
                         let byte_diff = left.offset - right.offset;
                         return (byte_diff % left.elem_size == 0)
-                            .then_some(byte_diff / left.elem_size);
+                            .then_some((byte_diff / left.elem_size, CType::Long));
                     }
                 }
                 let left_address = self.static_address_constant(left)?;
                 let right_address = self.static_address_constant(right)?;
                 if left_address.base != right_address.base {
+                    return None;
+                }
+                // Numeric constants have no symbol base too, but subtracting them
+                // must use integer conversions rather than pointer arithmetic.
+                if left_address.base.is_none()
+                    && !matches!(self.static_exp_full_type(left), Some(FullType::Pointer(_)))
+                {
                     return None;
                 }
                 let elem_size = match self.static_exp_full_type(left) {
@@ -673,10 +680,34 @@ impl TackyGen {
                     return None;
                 }
                 let byte_diff = left_address.offset.checked_sub(right_address.offset)?;
-                (byte_diff % elem_size == 0).then_some(byte_diff / elem_size)
+                (byte_diff % elem_size == 0).then_some((byte_diff / elem_size, CType::Long))
             }
             _ => None,
         }
+    }
+
+    fn static_pointer_diff_binary(
+        &self,
+        op: BinaryOp,
+        diff: (i64, CType),
+        other: &Exp,
+        diff_is_left: bool,
+    ) -> Option<(i64, CType)> {
+        let diff_exp = Exp::Cast(diff.1, None, Box::new(Exp::LongConstant(diff.0)));
+        let (left, right) = if diff_is_left {
+            (diff_exp, other.clone())
+        } else {
+            (other.clone(), diff_exp)
+        };
+        let exp = Exp::Binary(op, Box::new(left), Box::new(right));
+        let ctype = eval_static_integer_expr_ctype(&exp, &self.full_types)?;
+        let value = eval_static_integer_constant_exp_with_context_and_values(
+            &exp,
+            &self.struct_defs,
+            &self.full_types,
+            &self.static_const_values,
+        )?;
+        Some((value.value, ctype))
     }
 
     fn static_string_literal_element_address(
@@ -756,7 +787,7 @@ impl TackyGen {
                 base: Some(self.make_raw_string_constant(
                     wide_string_bytes_with_null(s),
                     FullType::Array {
-                        elem: Box::new(FullType::Scalar(CType::Int)),
+                        elem: Box::new(FullType::Scalar(CType::wchar_for(self.target))),
                         size: s.chars().count() + 1,
                     },
                     FullType::Scalar(CType::Int).alignment(),
@@ -841,6 +872,14 @@ impl TackyGen {
 
     fn static_exp_full_type(&self, exp: &Exp) -> Option<FullType> {
         match exp {
+            Exp::StringLiteral(s) => Some(FullType::Array {
+                elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
+                size: c_string_byte_len(s) + 1,
+            }),
+            Exp::WideStringLiteral(s) => Some(FullType::Array {
+                elem: Box::new(FullType::Scalar(CType::wchar_for(self.target))),
+                size: s.chars().count() + 1,
+            }),
             Exp::Var(name) if self.function_symbols.contains(name) => {
                 self.function_designator_full_type(name)
             }
@@ -1028,7 +1067,7 @@ impl TackyGen {
             FullType::Array { elem, .. }
                 if matches!(
                     elem.as_ref(),
-                    FullType::Scalar(CType::Char | CType::SChar | CType::UChar)
+                    FullType::Scalar(CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar)
                 )
         )
     }
@@ -1161,8 +1200,62 @@ impl TackyGen {
                     )
                 })
                 .unwrap_or(false),
-            _ => ft.is_complex() || self.vector_requires_memory_abi(ft),
+            _ => {
+                (ft.is_complex() && Self::complex_abi_struct_name(ft).is_none())
+                    || self.vector_requires_memory_abi(ft)
+            }
         }
+    }
+
+    /// `_Complex float`/`_Complex double` are passed and returned like a
+    /// two-member struct of the element type (an HFA on AArch64, SSE
+    /// eightbytes on x86-64); returns the tag of that synthetic struct.
+    fn complex_abi_struct_name(ft: &FullType) -> Option<&'static str> {
+        match ft {
+            FullType::Vector {
+                elem,
+                complex: true,
+                ..
+            } => match elem.as_ref() {
+                FullType::Scalar(CType::Float) => Some("__rnqcc_complex_float"),
+                FullType::Scalar(CType::Double) => Some("__rnqcc_complex_double"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Registers (once) and returns the synthetic ABI struct for a complex type.
+    fn complex_abi_struct_tag(&mut self, ft: &FullType) -> Option<String> {
+        let name = Self::complex_abi_struct_name(ft)?;
+        if !self.struct_defs.contains_key(name) {
+            let elem = if name.ends_with("float") {
+                CType::Float
+            } else {
+                CType::Double
+            };
+            let member = |member_name: &str| MemberDeclaration {
+                name: member_name.to_string(),
+                member_type: elem,
+                member_full_type: FullType::Scalar(elem),
+                bit_width: None,
+                flexible_array: false,
+                alignment: None,
+                packed: false,
+            };
+            let declaration = StructDeclaration {
+                tag: name.to_string(),
+                members: vec![member("re"), member("im")],
+                is_union: false,
+                transparent_union: false,
+                packed: false,
+                alignment: None,
+                reverse_storage_order: false,
+            };
+            let def = StructDef::from_declaration(&declaration, &self.struct_defs).ok()?;
+            self.struct_defs.insert(name.to_string(), def);
+        }
+        Some(name.to_string())
     }
 
     fn fresh_tmp_full(&mut self, ft: &FullType) -> TackyVal {
@@ -1306,8 +1399,10 @@ impl TackyGen {
         FullType::Pointer(Box::new(FullType::Scalar(CType::Void)))
     }
 
-    fn char_pointer_type() -> FullType {
-        FullType::Pointer(Box::new(FullType::Scalar(CType::Char)))
+    fn char_pointer_type(&self) -> FullType {
+        FullType::Pointer(Box::new(FullType::Scalar(CType::plain_char_for(
+            self.target,
+        ))))
     }
 
     fn va_arg_helper_type(suffix: &str) -> Option<CType> {
@@ -1344,7 +1439,7 @@ impl TackyGen {
 
     fn builtin_function_info(&self, name: &str) -> Option<BuiltinFunctionInfo> {
         let void_ptr = Self::void_pointer_type();
-        let char_ptr = Self::char_pointer_type();
+        let char_ptr = self.char_pointer_type();
         match name {
             "__builtin_abort" => Some((
                 "abort",
@@ -1463,21 +1558,21 @@ impl TackyGen {
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Int],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strrchr" => Some((
                 "strrchr",
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Int],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strstr" => Some((
                 "strstr",
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Pointer],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strspn" => Some((
                 "strspn",
@@ -1498,42 +1593,42 @@ impl TackyGen {
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Pointer],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_stpcpy" => Some((
                 "stpcpy",
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Pointer],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strncpy" => Some((
                 "strncpy",
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Pointer, CType::ULong],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strcat" => Some((
                 "strcat",
                 CType::Pointer,
                 char_ptr.clone(),
                 vec![CType::Pointer, CType::Pointer],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_strncat" => Some((
                 "strncat",
                 CType::Pointer,
                 char_ptr,
                 vec![CType::Pointer, CType::Pointer, CType::ULong],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_snprintf" => Some((
                 "snprintf",
                 CType::Int,
                 FullType::Scalar(CType::Int),
                 vec![CType::Pointer, CType::ULong, CType::Pointer],
-                Some((CType::Char, 1)),
+                Some((CType::plain_char_for(self.target), 1)),
             )),
             "__builtin_fabs" => Some((
                 "fabs",
@@ -2008,6 +2103,7 @@ impl TackyGen {
                 CType::Bool
                     | CType::Char
                     | CType::SChar
+                    | CType::UnsignedPlainChar
                     | CType::UChar
                     | CType::Short
                     | CType::UShort
@@ -2066,6 +2162,68 @@ impl TackyGen {
         label
     }
 
+    /// Emits calls for the cleanup variables in scopes `from..` (innermost first).
+    fn emit_cleanup_calls(&mut self, from: usize) -> TackyResult<()> {
+        let pending: Vec<(String, String)> = self
+            .cleanup_scopes
+            .iter()
+            .skip(from)
+            .rev()
+            .flat_map(|scope| scope.iter().rev().cloned())
+            .collect();
+        for (function, var) in pending {
+            let arg = Exp::Unary(UnaryOp::AddrOf, Box::new(Exp::Var(var)));
+            self.emit_exp(Exp::FunctionCall(function, vec![arg]))?;
+        }
+        Ok(())
+    }
+
+    /// Completes `*lvalue += n` / `-= n` for a pointer-typed lvalue stored at
+    /// `ptr`: scales `rhs` by the pointee size and stores the new pointer.
+    fn finish_pointer_compound_assign(
+        &mut self,
+        op: BinaryOp,
+        lhs_ft: &FullType,
+        cur_val: TackyVal,
+        rhs: TackyVal,
+        rhs_type: CType,
+        ptr: TackyVal,
+    ) -> TackyResult<(TackyVal, CType)> {
+        let elem_size = match lhs_ft {
+            FullType::Pointer(inner) => inner
+                .checked_byte_size_with(&self.struct_defs)
+                .and_then(|size| i64::try_from(size).ok())
+                .ok_or_else(|| "pointer element size is too large".to_string())?,
+            _ => 1,
+        };
+        let rhs_long = self.convert_to(rhs, rhs_type, CType::Long);
+        let scaled = if elem_size > 1 {
+            let s = self.fresh_tmp(CType::Long);
+            self.emit(TackyInstr::Binary {
+                op: TackyBinaryOp::Mul,
+                left: rhs_long,
+                right: TackyVal::Constant(elem_size),
+                dst: s.clone(),
+            });
+            s
+        } else {
+            rhs_long
+        };
+        let result = self.fresh_tmp_full(lhs_ft);
+        let tacky_op = Self::convert_binop(op)?;
+        self.emit(TackyInstr::Binary {
+            op: tacky_op,
+            left: cur_val,
+            right: scaled,
+            dst: result.clone(),
+        });
+        self.emit(TackyInstr::Store {
+            src: result.clone(),
+            dst_ptr: ptr,
+        });
+        Ok((result, CType::Pointer))
+    }
+
     fn emit(&mut self, instr: TackyInstr) {
         self.instructions.push(instr);
     }
@@ -2092,11 +2250,11 @@ impl TackyGen {
                 complex: true,
             },
             Exp::StringLiteral(s) => FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Char)),
+                elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                 size: c_string_byte_len(s) + 1,
             },
             Exp::WideStringLiteral(s) => FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Int)),
+                elem: Box::new(FullType::Scalar(CType::wchar_for(self.target))),
                 size: s.chars().count() + 1,
             },
             Exp::Utf16StringLiteral(s) => FullType::Array {
@@ -2259,6 +2417,11 @@ impl TackyGen {
                 let t = self.typeof_exp(then_e);
                 let e = self.typeof_exp(else_e);
                 match (&t, &e) {
+                    (FullType::Scalar(tt), FullType::Scalar(et))
+                        if tt == et && tt.is_small_integer() =>
+                    {
+                        FullType::Scalar(CType::Int)
+                    }
                     _ if t == e => t,
                     (FullType::Scalar(tt), FullType::Scalar(et)) => {
                         FullType::Scalar(CType::common(*tt, *et))
@@ -2333,7 +2496,7 @@ impl TackyGen {
         self.string_counter += 1;
         let size = c_string_byte_len(s) + 1; // including null terminator
         let ft = FullType::Array {
-            elem: Box::new(FullType::Scalar(CType::Char)),
+            elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
             size,
         };
         self.register_var(&label, ft);
@@ -2428,7 +2591,7 @@ impl TackyGen {
                 min: i64::MIN as i128,
                 max: i64::MAX as i128,
             }),
-            CType::UChar => Some(IntegerRange {
+            CType::UnsignedPlainChar | CType::UChar => Some(IntegerRange {
                 min: 0,
                 max: u8::MAX as i128,
             }),
@@ -2535,6 +2698,30 @@ impl TackyGen {
             self.emit(TackyInstr::Copy {
                 src,
                 dst: dst.clone(),
+            });
+            return dst;
+        }
+        if matches!(from, CType::Int128 | CType::UInt128)
+            && matches!(to, CType::Double | CType::Float)
+        {
+            let helper = match (to, from.is_signed()) {
+                (CType::Double, true) => "__floattidf",
+                (CType::Double, false) => "__floatuntidf",
+                (CType::Float, true) => "__floattisf",
+                (CType::Float, false) => "__floatuntisf",
+                _ => unreachable!(),
+            };
+            self.emit(TackyInstr::FunCall {
+                name: helper.to_string(),
+                args: vec![val],
+                dst: dst.clone(),
+                stack_arg_indices: HashSet::new(),
+                memory_arg_blocks: Vec::new(),
+                struct_arg_groups: Vec::new(),
+                variadic: false,
+                fixed_flat_arg_count: 1,
+                hidden_return: false,
+                indirect: false,
             });
             return dst;
         }
@@ -2979,7 +3166,9 @@ impl TackyGen {
             }
             Exp::StringLiteral(s) => {
                 let label = self.make_string_constant(&s);
-                let decayed_ft = FullType::Pointer(Box::new(FullType::Scalar(CType::Char)));
+                let decayed_ft = FullType::Pointer(Box::new(FullType::Scalar(
+                    CType::plain_char_for(self.target),
+                )));
                 let ptr = self.fresh_tmp_full(&decayed_ft);
                 self.emit(TackyInstr::GetAddress {
                     src: TackyVal::Var(label),
@@ -2988,15 +3177,16 @@ impl TackyGen {
                 Ok((ptr, CType::Pointer))
             }
             Exp::WideStringLiteral(s) => {
+                let wchar_type = CType::wchar_for(self.target);
                 let label = self.make_raw_string_constant(
                     wide_string_bytes_with_null(&s),
                     FullType::Array {
-                        elem: Box::new(FullType::Scalar(CType::Int)),
+                        elem: Box::new(FullType::Scalar(wchar_type)),
                         size: s.chars().count() + 1,
                     },
                     FullType::Scalar(CType::Int).alignment(),
                 );
-                let decayed_ft = FullType::Pointer(Box::new(FullType::Scalar(CType::Int)));
+                let decayed_ft = FullType::Pointer(Box::new(FullType::Scalar(wchar_type)));
                 let ptr = self.fresh_tmp_full(&decayed_ft);
                 self.emit(TackyInstr::GetAddress {
                     src: TackyVal::Var(label),
@@ -3679,6 +3869,15 @@ impl TackyGen {
                     CType::Int
                 };
                 let (rhs, rhs_type) = self.emit_exp(*right)?;
+                if pointee_type == CType::Pointer && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                    let cur_val = self.fresh_tmp_full(&lhs_ft);
+                    self.emit(TackyInstr::Load {
+                        src_ptr: ptr.clone(),
+                        dst: cur_val.clone(),
+                    });
+                    return self
+                        .finish_pointer_compound_assign(op, &lhs_ft, cur_val, rhs, rhs_type, ptr);
+                }
                 let cur_val = self.fresh_tmp(pointee_type);
                 self.emit(TackyInstr::Load {
                     src_ptr: ptr.clone(),
@@ -3719,7 +3918,7 @@ impl TackyGen {
                 if mem.bit_width.is_some() {
                     let ptr = self.emit_dot_address(&left)?;
                     let (rhs, rhs_type) = self.emit_exp(*right)?;
-                    let unit = self.fresh_tmp(mem.member_type);
+                    let unit = self.fresh_tmp(Self::bit_field_storage_type(&mem));
                     self.emit(TackyInstr::Load {
                         src_ptr: ptr.clone(),
                         dst: unit.clone(),
@@ -3979,7 +4178,7 @@ impl TackyGen {
                         return Ok((ptr, CType::Pointer));
                     }
                     let result = if mem.bit_width.is_some() {
-                        self.fresh_tmp(mem.member_type)
+                        self.fresh_tmp(Self::bit_field_storage_type(&mem))
                     } else {
                         self.fresh_tmp_full(&mem_ft)
                     };
@@ -5241,6 +5440,27 @@ pub fn generate_with_target_options_and_warnings(
             .entry(name)
             .or_insert(!sc.as_ref().is_some_and(StorageClass::is_static));
     }
+    // C99 6.7.4p7: when every file-scope declaration of a function is plain
+    // `inline` (no `extern`, no non-inline declaration), the definition is only
+    // an inline definition and must not provide an external symbol; keeping it
+    // internal avoids duplicate symbols for header-provided inline functions.
+    {
+        let mut inline_only: HashMap<&str, bool> = HashMap::new();
+        for decl in &program.declarations {
+            if let Declaration::FunDecl(fd) = decl {
+                let plain_inline = fd.is_inline && fd.storage_class.is_none();
+                let entry = inline_only.entry(fd.name.as_str()).or_insert(true);
+                *entry &= plain_inline;
+            }
+        }
+        for (name, only_inline) in inline_only {
+            if only_inline {
+                if let Some(is_global) = linkage.get_mut(name) {
+                    *is_global = false;
+                }
+            }
+        }
+    }
     let external_function_definitions: HashSet<String> = program
         .declarations
         .iter()
@@ -5432,7 +5652,13 @@ pub fn generate_with_target_options_and_warnings(
             }
             if let Some(init) = symbolic_static_init {
                 file_scope_static_inits.insert(vd.name.clone(), init);
-            } else if matches!(vd.var_type, CType::Int128 | CType::UInt128) {
+            } else if matches!(vd.var_type, CType::Int128 | CType::UInt128)
+                && vd.array_dims.is_none()
+                && !matches!(
+                    vd.decl_full_type,
+                    Some(FullType::Array { .. } | FullType::Vector { .. } | FullType::Struct(_))
+                )
+            {
                 if let Some(exp) = vd.init.as_ref() {
                     let value = eval_static_wide_integer_constant_exp_with_context_and_values(
                         exp,
@@ -5614,7 +5840,10 @@ pub fn generate_with_target_options_and_warnings(
                     .and_then(TackyGen::string_array_initializer),
             ) {
                 let base_type = vd.var_type;
-                if !matches!(base_type, CType::Char | CType::SChar | CType::UChar) {
+                if !matches!(
+                    base_type,
+                    CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar
+                ) {
                     let requested_elems = dims
                         .iter()
                         .try_fold(1usize, |count, dimension| count.checked_mul(*dimension))
@@ -6365,6 +6594,7 @@ mod tests {
                 storage_class: None,
                 alignment: None,
                 alias: None,
+                cleanup: None,
             }),
             "bad struct member initializer should fail",
         )?;

@@ -4,6 +4,36 @@
 use super::*;
 
 impl Parser {
+    fn character_literal_exp(&self, token: &Token) -> Option<Exp> {
+        match token {
+            Token::CharLiteral(value) => Some(Exp::Constant(*value)),
+            Token::HighByteCharLiteral(value) => {
+                let unsigned =
+                    self.target.arch == Arch::AArch64 && self.target.os == TargetOs::Linux;
+                Some(Exp::Constant(if unsigned { *value } else { *value - 256 }))
+            }
+            Token::WideCharLiteral(value) => {
+                if CType::wchar_for(self.target) == CType::UInt {
+                    Some(Exp::UIntConstant(*value))
+                } else {
+                    Some(Exp::Constant(*value))
+                }
+            }
+            Token::Utf8CharLiteral(value) => Some(Exp::Cast(
+                CType::UChar,
+                None,
+                Box::new(Exp::Constant(*value)),
+            )),
+            Token::Utf16CharLiteral(value) => Some(Exp::Cast(
+                CType::UShort,
+                None,
+                Box::new(Exp::Constant(*value)),
+            )),
+            Token::Utf32CharLiteral(value) => Some(Exp::UIntConstant(*value)),
+            _ => None,
+        }
+    }
+
     pub(super) fn parse_array_init(&mut self) -> ParseResult<Exp> {
         self.expect_token(Token::OpenBrace)?;
         let mut elems = Vec::new();
@@ -357,7 +387,7 @@ impl Parser {
             .ok_or_else(|| self.format_error("static assertion condition must be constant"))?;
         if self.eat(&Token::Comma) {
             match self.peek() {
-                Some(Token::StringLiteral(_)) => {
+                Some(Token::StringLiteral(_) | Token::StringLiteralWithWideForm(_, _)) => {
                     self.advance()?;
                 }
                 _ => return Err(self.format_error("expected string literal in static assertion")),
@@ -745,6 +775,18 @@ impl Parser {
                 self.function_alignments
                     .insert(name.clone(), alignment.get());
             }
+            if std::mem::take(&mut self.pending_weak)
+                && self.init_function_names.insert(format!("weak:{name}"))
+            {
+                self.pending_declarations
+                    .push(Self::weak_symbol_marker(&name));
+            }
+            if let Some(is_destructor) = self.pending_init_function.take() {
+                if self.init_function_names.insert(name.clone()) {
+                    self.pending_declarations
+                        .push(Self::init_function_marker(&name, is_destructor));
+                }
+            }
             return Ok(Declaration::FunDecl(FunctionDeclaration {
                 name,
                 return_type: ctype,
@@ -978,6 +1020,7 @@ impl Parser {
         Ok(Declaration::VarDecl(first))
     }
 
+    #[cfg(test)]
     pub(super) fn parse_var_declaration(&mut self) -> ParseResult<VarDeclaration> {
         let (sc, base_type) = self.parse_specifiers()?;
         let is_auto_type = std::mem::take(&mut self.pending_auto_type);
@@ -1052,6 +1095,7 @@ impl Parser {
             storage_class: sc,
             alignment: decl_alignment,
             alias: self.pending_alias.take(),
+            cleanup: self.pending_cleanup.take(),
         })
     }
 
@@ -1261,8 +1305,16 @@ impl Parser {
                     FullType::Pointer(inner) => Some(ptr_info_from_full(inner)),
                     _ => None,
                 };
-                info.params[index] = (name, ty, pi);
-                info.param_full_types[index] = ft;
+                if ft == FullType::Scalar(CType::Float) {
+                    // Unprototyped calls promote float arguments to double, so the
+                    // parameter is received as a double and narrowed in the body.
+                    self.pending_kr_float_params.push(name.clone());
+                    info.params[index] = (format!("__rnqcc_kr_{name}"), CType::Double, None);
+                    info.param_full_types[index] = FullType::Scalar(CType::Double);
+                } else {
+                    info.params[index] = (name, ty, pi);
+                    info.param_full_types[index] = ft;
+                }
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -1397,8 +1449,13 @@ impl Parser {
                     storage_class: None,
                     alignment: None,
                     alias: None,
+                    cleanup: None,
                 })),
             ));
+        }
+        let kr_float_params = std::mem::take(&mut self.pending_kr_float_params);
+        for name in &kr_float_params {
+            self.add_value_type(name.clone(), FullType::Scalar(CType::Float))?;
         }
         let mut bounds = captured_bounds.iter().map(|(bound, _)| bound);
         for (name, full_type) in initial_values {
@@ -1427,6 +1484,28 @@ impl Parser {
             Ok(mut block) => {
                 for (_, item) in captured_bounds.iter().rev() {
                     block.insert(0, item.clone());
+                }
+                for name in kr_float_params.iter().rev() {
+                    block.insert(
+                        0,
+                        BlockItem::Declaration(Declaration::VarDecl(VarDeclaration {
+                            name: name.clone(),
+                            var_type: CType::Float,
+                            ptr_info: None,
+                            array_dims: None,
+                            decl_full_type: Some(FullType::Scalar(CType::Float)),
+                            dynamic_size: None,
+                            init: Some(Exp::Cast(
+                                CType::Float,
+                                Some(FullType::Scalar(CType::Float)),
+                                Box::new(Exp::Var(format!("__rnqcc_kr_{name}"))),
+                            )),
+                            storage_class: None,
+                            alignment: None,
+                            alias: None,
+                            cleanup: None,
+                        })),
+                    );
                 }
                 match self.expect_token(Token::CloseBrace) {
                     Ok(()) => Ok(block),
@@ -1521,12 +1600,19 @@ impl Parser {
             | Some(Token::AttributeTransparentUnion)
             | Some(Token::AttributeNoreturn)
             | Some(Token::AttributeNoInstrumentFunction)
+            | Some(Token::AttributeCleanup(_))
+            | Some(Token::AttributeInitFunction(_))
+            | Some(Token::AttributeWeak)
             | Some(Token::AttributeMode(_))
             | Some(Token::AttributeVectorSize(_))
             | Some(Token::AttributeScalarStorageOrderReverse)
             | Some(Token::KWNoreturn) => true,
             Some(Token::Identifier(name)) => {
                 name == "_BitInt"
+                    || (name == "constexpr"
+                        && !self.is_typedef_name(name)
+                        && self.lookup_value_type(name).is_none())
+                    || (name == "bool" && self.lookup_value_type(name).is_none())
                     || self.is_typedef_name(name)
                     || Self::is_builtin_int128_type_name(name)
                     || Self::is_complex_type_name(name)
@@ -1978,8 +2064,26 @@ impl Parser {
             Some(Token::KWFor) => {
                 self.advance()?;
                 self.expect_token(Token::OpenParen)?;
+                let mut hoisted_items: Vec<BlockItem> = Vec::new();
                 let init = if self.is_declaration_start() {
-                    ForInit::Declaration(self.parse_var_declaration()?)
+                    // A declaration with several declarators (`for (int i = 0, j = n; ...)`)
+                    // is hoisted into an enclosing block ahead of an init-less loop.
+                    let first = self.parse_block_item()?;
+                    hoisted_items.append(&mut self.pending_pre_block_items);
+                    hoisted_items.push(first);
+                    hoisted_items.append(&mut self.pending_block_items);
+                    if let [BlockItem::Declaration(Declaration::VarDecl(_))] =
+                        hoisted_items.as_slice()
+                    {
+                        let Some(BlockItem::Declaration(Declaration::VarDecl(vd))) =
+                            hoisted_items.pop()
+                        else {
+                            unreachable!();
+                        };
+                        ForInit::Declaration(vd)
+                    } else {
+                        ForInit::Expression(None)
+                    }
                 } else if self.eat(&Token::Semicolon) {
                     ForInit::Expression(None)
                 } else {
@@ -2000,13 +2104,19 @@ impl Parser {
                 };
                 self.expect_token(Token::CloseParen)?;
                 let body = Box::new(self.parse_statement()?);
-                Ok(Statement::For {
+                let for_statement = Statement::For {
                     init: Box::new(init),
                     condition,
                     post,
                     body,
                     label: String::new(),
-                })
+                };
+                if hoisted_items.is_empty() {
+                    Ok(for_statement)
+                } else {
+                    hoisted_items.push(BlockItem::Statement(for_statement));
+                    Ok(Statement::Block(hoisted_items))
+                }
             }
             Some(Token::KWBreak) => {
                 self.advance()?;
@@ -2655,6 +2765,14 @@ impl Parser {
                 self.advance()?;
                 Ok(Exp::DoubleConstant(val))
             }
+            Some(Token::FloatLiteral(val)) => {
+                self.advance()?;
+                Ok(Exp::Cast(
+                    CType::Float,
+                    None,
+                    Box::new(Exp::DoubleConstant(val)),
+                ))
+            }
             Some(Token::LongDoubleLiteral(val)) => {
                 self.advance()?;
                 Ok(Exp::LongDoubleConstant(val))
@@ -2667,24 +2785,36 @@ impl Parser {
                 self.advance()?;
                 Ok(Exp::ImaginaryDoubleConstant(val))
             }
-            Some(Token::CharLiteral(val)) => {
+            Some(
+                token @ (Token::CharLiteral(_)
+                | Token::HighByteCharLiteral(_)
+                | Token::WideCharLiteral(_)
+                | Token::Utf8CharLiteral(_)
+                | Token::Utf16CharLiteral(_)
+                | Token::Utf32CharLiteral(_)),
+            ) => {
+                let exp = self
+                    .character_literal_exp(&token)
+                    .expect("character literal token");
                 self.advance()?;
-                Ok(Exp::Constant(val)) // char constants have type int
+                Ok(exp)
             }
             Some(
                 Token::StringLiteral(_)
+                | Token::StringLiteralWithWideForm(_, _)
                 | Token::WideStringLiteral(_)
                 | Token::Utf16StringLiteral(_)
                 | Token::Utf32StringLiteral(_),
             ) => {
                 // Concatenate adjacent string literals. Narrow pieces can join
                 // any prefixed literal; distinct non-narrow prefixes cannot.
-                let mut s = String::new();
+                let mut parts: Vec<(String, String)> = Vec::new();
                 let mut kind: Option<&'static str> = None;
                 while matches!(
                     self.peek(),
                     Some(
                         Token::StringLiteral(_)
+                            | Token::StringLiteralWithWideForm(_, _)
                             | Token::WideStringLiteral(_)
                             | Token::Utf16StringLiteral(_)
                             | Token::Utf32StringLiteral(_)
@@ -2693,7 +2823,11 @@ impl Parser {
                     match self.peek().cloned() {
                         Some(Token::StringLiteral(part)) => {
                             self.advance()?;
-                            s.push_str(&part);
+                            parts.push((part.clone(), part));
+                        }
+                        Some(Token::StringLiteralWithWideForm(part, wide)) => {
+                            self.advance()?;
+                            parts.push((part, wide));
                         }
                         Some(Token::WideStringLiteral(part)) => {
                             self.advance()?;
@@ -2705,7 +2839,7 @@ impl Parser {
                                 }
                             }
                             kind = Some("wide");
-                            s.push_str(&part);
+                            parts.push((part.clone(), part));
                         }
                         Some(Token::Utf16StringLiteral(part)) => {
                             self.advance()?;
@@ -2717,7 +2851,7 @@ impl Parser {
                                 }
                             }
                             kind = Some("utf16");
-                            s.push_str(&part);
+                            parts.push((part.clone(), part));
                         }
                         Some(Token::Utf32StringLiteral(part)) => {
                             self.advance()?;
@@ -2729,13 +2863,17 @@ impl Parser {
                                 }
                             }
                             kind = Some("utf32");
-                            s.push_str(&part);
+                            parts.push((part.clone(), part));
                         }
                         _ => {
                             return Err(self.format_error("unexpected string literal state"));
                         }
                     }
                 }
+                let s: String = parts
+                    .into_iter()
+                    .map(|(narrow, wide)| if kind.is_some() { wide } else { narrow })
+                    .collect();
                 match kind {
                     Some("wide") => Ok(Exp::WideStringLiteral(s)),
                     Some("utf16") => Ok(Exp::Utf16StringLiteral(s)),
@@ -2750,8 +2888,9 @@ impl Parser {
                     name.as_str(),
                     "__FUNCTION__" | "__PRETTY_FUNCTION__" | "__func__"
                 ) {
+                    let name = self.current_function_name.as_deref().unwrap_or_default();
                     return Ok(Exp::StringLiteral(
-                        self.current_function_name.clone().unwrap_or_default(),
+                        name.as_bytes().iter().copied().map(char::from).collect(),
                     ));
                 }
                 // Check for function call
@@ -2817,7 +2956,7 @@ impl Parser {
                                     CType::Short => "short",
                                     CType::UShort => "ushort",
                                     CType::Char | CType::SChar => "char",
-                                    CType::UChar => "uchar",
+                                    CType::UnsignedPlainChar | CType::UChar => "uchar",
                                     CType::Float => "float",
                                     CType::Double => "double",
                                     CType::LongDouble => "long_double",
@@ -2932,6 +3071,7 @@ impl Parser {
                             return Ok(Exp::ULongConstant(length));
                         }
                     }
+                    let (name, args) = Self::c11_atomic_to_gnu(name, args);
                     if let Some(fallback) = Self::fortified_builtin_fallback(&name, &args) {
                         return fallback.map_err(|err| self.format_error(&err));
                     }
@@ -3139,6 +3279,23 @@ impl Parser {
                 if let Some(exp) = self.parse_parenthesized_literal()? {
                     return Ok(exp);
                 }
+                // `(name)(args)` is an ordinary call that merely avoids function-like
+                // macro expansion; drop the redundant parentheses.
+                if let (
+                    Some(Token::Identifier(name)),
+                    Some(Token::CloseParen),
+                    Some(Token::OpenParen),
+                ) = (
+                    self.tokens.get(self.pos + 1),
+                    self.tokens.get(self.pos + 2),
+                    self.tokens.get(self.pos + 3),
+                ) {
+                    if !self.is_typedef_name(name) {
+                        self.tokens.remove(self.pos + 2);
+                        self.advance()?;
+                        return self.parse_primary();
+                    }
+                }
                 self.advance()?;
                 let exp = self.parse_expression()?;
                 self.expect_token(Token::CloseParen)?;
@@ -3183,10 +3340,20 @@ impl Parser {
             Token::ULongLiteral(val) => Exp::ULongConstant(val),
             Token::UInt128Literal(val) => Exp::UInt128Constant(val),
             Token::DoubleLiteral(val) => Exp::DoubleConstant(val),
+            Token::FloatLiteral(val) => {
+                Exp::Cast(CType::Float, None, Box::new(Exp::DoubleConstant(val)))
+            }
             Token::LongDoubleLiteral(val) => Exp::LongDoubleConstant(val),
             Token::ImaginaryIntLiteral(val) => Exp::ImaginaryIntConstant(val),
             Token::ImaginaryDoubleLiteral(val) => Exp::ImaginaryDoubleConstant(val),
-            Token::CharLiteral(val) => Exp::Constant(val),
+            token @ (Token::CharLiteral(_)
+            | Token::HighByteCharLiteral(_)
+            | Token::WideCharLiteral(_)
+            | Token::Utf8CharLiteral(_)
+            | Token::Utf16CharLiteral(_)
+            | Token::Utf32CharLiteral(_)) => self
+                .character_literal_exp(&token)
+                .expect("character literal token"),
             _ => {
                 self.pos = save;
                 return Ok(None);

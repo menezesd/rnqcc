@@ -887,7 +887,7 @@ fn fold_instruction(
                 let v = match dst_type {
                     CType::UInt => d as u32 as i128,
                     CType::ULong => d as u64 as i128,
-                    CType::UChar => d as u8 as i128,
+                    CType::UnsignedPlainChar | CType::UChar => d as u8 as i128,
                     CType::UShort => d as u16 as i128,
                     _ => d as u64 as i128,
                 };
@@ -1451,7 +1451,7 @@ fn cast_integer_constant(value: i64, dst_type: CType) -> i64 {
     match dst_type {
         CType::Bool => (value != 0) as i64,
         CType::Char | CType::SChar => value as i8 as i64,
-        CType::UChar => value as u8 as i64,
+        CType::UnsignedPlainChar | CType::UChar => value as u8 as i64,
         CType::Short => value as i16 as i64,
         CType::UShort => value as u16 as i64,
         CType::Int => value as i32 as i64,
@@ -1475,7 +1475,7 @@ fn cast_integer_constant_wide(value: i128, dst_type: CType) -> i128 {
     match dst_type {
         CType::Bool => (value != 0) as i128,
         CType::Char | CType::SChar => value as i8 as i128,
-        CType::UChar => value as u8 as i128,
+        CType::UnsignedPlainChar | CType::UChar => value as u8 as i128,
         CType::Short => value as i16 as i128,
         CType::UShort => value as u16 as i128,
         CType::Int => value as i32 as i128,
@@ -1492,7 +1492,7 @@ fn sign_extend_integer_constant_wide(value: i128, src_type: CType) -> i128 {
     match src_type {
         CType::Bool => (value != 0) as i128,
         CType::Char | CType::SChar => value as i8 as i128,
-        CType::UChar => value as u8 as i128,
+        CType::UnsignedPlainChar | CType::UChar => value as u8 as i128,
         CType::Short => value as i16 as i128,
         CType::UShort => value as u16 as i128,
         CType::Int => value as i32 as i128,
@@ -1506,7 +1506,7 @@ fn sign_extend_integer_constant_wide(value: i128, src_type: CType) -> i128 {
 fn zero_extend_integer_constant_wide(value: i128, src_type: CType) -> i128 {
     match src_type {
         CType::Bool => (value != 0) as i128,
-        CType::Char | CType::SChar | CType::UChar => value as u8 as i128,
+        CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar => value as u8 as i128,
         CType::Short | CType::UShort => value as u16 as i128,
         CType::Int | CType::UInt => value as u32 as i128,
         CType::Long | CType::ULong => value as u64 as i128,
@@ -1519,7 +1519,7 @@ fn sign_extend_integer_constant(value: i64, src_type: CType) -> i64 {
     match src_type {
         CType::Bool => (value != 0) as i64,
         CType::Char | CType::SChar => value as i8 as i64,
-        CType::UChar => value as u8 as i64,
+        CType::UnsignedPlainChar | CType::UChar => value as u8 as i64,
         CType::Short => value as i16 as i64,
         CType::UShort => value as u16 as i64,
         CType::Int => value as i32 as i64,
@@ -1532,7 +1532,7 @@ fn sign_extend_integer_constant(value: i64, src_type: CType) -> i64 {
 fn zero_extend_integer_constant(value: i64, src_type: CType) -> i64 {
     match src_type {
         CType::Bool => (value != 0) as i64,
-        CType::Char | CType::SChar | CType::UChar => value as u8 as i64,
+        CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar => value as u8 as i64,
         CType::Short | CType::UShort => value as u16 as i64,
         CType::Int | CType::UInt => value as u32 as i64,
         CType::Long | CType::ULong => value as u64 as i64,
@@ -1573,7 +1573,7 @@ fn eval_binary_typed(
         CType::Int | CType::Char | CType::SChar | CType::Short => {
             eval_binary_i32(op, l as i32, r as i32).map(|v| v as i64)
         }
-        CType::UInt | CType::UChar | CType::UShort => {
+        CType::UInt | CType::UnsignedPlainChar | CType::UChar | CType::UShort => {
             eval_binary_u32(op, l as u32, r as u32).map(|v| v as i64)
         }
         CType::Long => eval_binary(op, l, r),
@@ -1586,7 +1586,7 @@ fn eval_binary_typed(
 fn unsigned_integer_constant_as_u64(value: i64, src_type: CType) -> u64 {
     match src_type {
         CType::Bool => (value != 0) as u64,
-        CType::Char | CType::SChar | CType::UChar => value as u8 as u64,
+        CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar => value as u8 as u64,
         CType::Short | CType::UShort => value as u16 as u64,
         CType::Int | CType::UInt => value as u32 as u64,
         CType::Long | CType::ULong => value as u64,

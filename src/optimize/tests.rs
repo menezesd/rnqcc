@@ -2,8 +2,31 @@ use super::*;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
+fn optimize_function(
+    func: &mut TackyFunction,
+    flags: &OptimizationFlags,
+    types: &IndexMap<String, CType>,
+    static_vars: &HashSet<String>,
+) {
+    super::optimize_function(func, flags, types, static_vars, &HashSet::new());
+}
+
 fn v(name: &str) -> TackyVal {
     TackyVal::Var(name.to_string())
+}
+
+fn cse_copy_from_offset(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> {
+    let mut types = IndexMap::new();
+    for instr in &instructions {
+        if let TackyInstr::CopyFromOffset {
+            dst: TackyVal::Var(name),
+            ..
+        } = instr
+        {
+            types.insert(name.clone(), CType::Int);
+        }
+    }
+    super::cse_copy_from_offset(instructions, &types)
 }
 
 fn flags_with_licm() -> OptimizationFlags {
@@ -1155,6 +1178,26 @@ fn copy_from_offset_cse_replaces_duplicate_when_holder_live() {
 }
 
 #[test]
+fn copy_from_offset_cse_preserves_different_member_types() {
+    let byte_read = TackyInstr::CopyFromOffset {
+        src_name: "u".to_string(),
+        offset: 0,
+        dst: v("byte"),
+    };
+    let int_read = TackyInstr::CopyFromOffset {
+        src_name: "u".to_string(),
+        offset: 0,
+        dst: v("integer"),
+    };
+    let types = IndexMap::from([
+        ("byte".to_string(), CType::UChar),
+        ("integer".to_string(), CType::Int),
+    ]);
+    let optimized = super::cse_copy_from_offset(vec![byte_read.clone(), int_read.clone()], &types);
+    assert_eq!(optimized, vec![byte_read, int_read]);
+}
+
+#[test]
 fn copy_from_offset_cse_does_not_reuse_redefined_holder() {
     let repeated = TackyInstr::CopyFromOffset {
         src_name: "s".to_string(),
@@ -1220,6 +1263,40 @@ fn copy_from_offset_cse_does_not_reuse_across_atomic_write() {
     ]);
 
     assert!(optimized.contains(&repeated));
+}
+
+#[test]
+fn copy_from_offset_cse_reuses_new_read_after_barrier_and_old_holder_redefinition() {
+    let optimized = cse_copy_from_offset(vec![
+        TackyInstr::CopyFromOffset {
+            src_name: "s".to_string(),
+            offset: 8,
+            dst: v("old"),
+        },
+        TackyInstr::AtomicFence,
+        TackyInstr::CopyFromOffset {
+            src_name: "s".to_string(),
+            offset: 8,
+            dst: v("current"),
+        },
+        TackyInstr::Copy {
+            src: TackyVal::Constant(7),
+            dst: v("old"),
+        },
+        TackyInstr::CopyFromOffset {
+            src_name: "s".to_string(),
+            offset: 8,
+            dst: v("result"),
+        },
+    ]);
+
+    assert_eq!(
+        optimized[4],
+        TackyInstr::Copy {
+            src: v("current"),
+            dst: v("result")
+        }
+    );
 }
 
 #[test]
@@ -2007,6 +2084,31 @@ fn cse_replaces_repeated_binary_in_basic_block() {
     assert!(func.body.contains(&TackyInstr::Copy {
         src: v("__rnqcc_tmp.0"),
         dst: v("__rnqcc_tmp.1"),
+    }));
+}
+
+#[test]
+fn cse_reuses_expression_when_second_result_overwrites_an_operand() {
+    let mut func = empty_function(vec![
+        TackyInstr::Binary {
+            op: TackyBinaryOp::Add,
+            left: v("a"),
+            right: TackyVal::Constant(1),
+            dst: v("__rnqcc_tmp.0"),
+        },
+        TackyInstr::Binary {
+            op: TackyBinaryOp::Add,
+            left: v("a"),
+            right: TackyVal::Constant(1),
+            dst: v("a"),
+        },
+        TackyInstr::Return(v("a")),
+    ]);
+    let types = int_types(&["a", "__rnqcc_tmp.0"]);
+    optimize_function(&mut func, &flags_with_cse(), &types, &HashSet::new());
+    assert!(func.body.contains(&TackyInstr::Copy {
+        src: v("__rnqcc_tmp.0"),
+        dst: v("a")
     }));
 }
 

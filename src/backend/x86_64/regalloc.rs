@@ -1339,6 +1339,43 @@ fn rewrite_coalesced(instrs: &mut Vec<AsmInstr>, uf: &mut UnionFind) {
             | AsmInstr::AtomicCompareSwap(_, _, dst) => {
                 rewrite_op(dst, uf);
             }
+            AsmInstr::AArch64AddPtr(ptr, index, _, dst) => {
+                rewrite_op(ptr, uf);
+                rewrite_op(index, uf);
+                rewrite_op(dst, uf);
+            }
+            AsmInstr::AArch64Extr(high, low, _, dst) => {
+                rewrite_op(high, uf);
+                rewrite_op(low, uf);
+                rewrite_op(dst, uf);
+            }
+            AsmInstr::AArch64Umulh(left, right, dst) => {
+                rewrite_op(left, uf);
+                rewrite_op(right, uf);
+                rewrite_op(dst, uf);
+            }
+            AsmInstr::AArch64LoadAdjusted(_, src, _, _) => {
+                rewrite_op(src, uf);
+            }
+            AsmInstr::AArch64StoreOutgoingArg(_, src, _, _) => {
+                rewrite_op(src, uf);
+            }
+            AsmInstr::AArch64Rem(_, _, left, right, dst) => {
+                rewrite_op(left, uf);
+                rewrite_op(right, uf);
+                rewrite_op(dst, uf);
+            }
+            AsmInstr::AArch64UIntToDouble(_, src, dst)
+            | AsmInstr::AArch64UIntToFloat(_, src, dst)
+            | AsmInstr::AArch64DoubleToUInt(_, src, dst)
+            | AsmInstr::AArch64FloatToUInt(_, src, dst) => {
+                rewrite_op(src, uf);
+                rewrite_op(dst, uf);
+            }
+            AsmInstr::AArch64FloatToDouble(src, dst) | AsmInstr::AArch64DoubleToFloat(src, dst) => {
+                rewrite_op(src, uf);
+                rewrite_op(dst, uf);
+            }
             _ => {}
         }
 
@@ -1494,6 +1531,17 @@ fn apply_register_map(instrs: &mut Vec<AsmInstr>, map: &HashMap<String, RegId>) 
             AsmInstr::AArch64Rem(_, _, left, right, dst) => {
                 replace_op(left, map);
                 replace_op(right, map);
+                replace_op(dst, map);
+            }
+            AsmInstr::AArch64UIntToDouble(_, src, dst)
+            | AsmInstr::AArch64UIntToFloat(_, src, dst)
+            | AsmInstr::AArch64DoubleToUInt(_, src, dst)
+            | AsmInstr::AArch64FloatToUInt(_, src, dst) => {
+                replace_op(src, map);
+                replace_op(dst, map);
+            }
+            AsmInstr::AArch64FloatToDouble(src, dst) | AsmInstr::AArch64DoubleToFloat(src, dst) => {
+                replace_op(src, map);
                 replace_op(dst, map);
             }
             AsmInstr::CopyToStackArg { src_ptr, .. } => {

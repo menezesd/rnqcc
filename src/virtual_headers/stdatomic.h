@@ -13,4 +13,4 @@ typedef _Atomic long atomic_llong;
 typedef _Atomic unsigned long atomic_ullong;
 typedef _Atomic unsigned long atomic_size_t;
 typedef _Atomic long atomic_ptrdiff_t;
-typedef _Atomic int atomic_flag;
+typedef _Atomic _Bool atomic_flag;

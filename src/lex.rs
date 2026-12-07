@@ -51,6 +51,106 @@ enum CharLiteralPrefix {
 struct FloatSuffixes {
     imaginary: bool,
     long_double: bool,
+    ordinary_float: bool,
+}
+
+// Round hexadecimal literals directly to the requested IEEE format, retaining
+// the guard and sticky bits needed for ties-to-even rounding.
+fn parse_hex_float_bits(
+    text: &str,
+    fraction_bits: u32,
+    exponent_bits: u32,
+    bias: i64,
+) -> Option<u64> {
+    let text: String = text.chars().filter(|ch| *ch != '\'').collect();
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    let split = body.find(['p', 'P'])?;
+    let (mantissa, exponent) = (&body[..split], &body[split + 1..]);
+    let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i64::MIN / 4
+        } else {
+            i64::MAX / 4
+        }
+    });
+    let mut digits = Vec::new();
+    let mut fraction_digits = 0_i64;
+    let mut after_point = false;
+    for ch in mantissa.chars() {
+        if ch == '.' {
+            after_point = true;
+        } else {
+            digits.push(ch.to_digit(16)? as u8);
+            if after_point {
+                fraction_digits = fraction_digits.saturating_add(1);
+            }
+        }
+    }
+    let Some(first) = digits.iter().position(|digit| *digit != 0) else {
+        return Some(0);
+    };
+    let leading = i64::from(31 - u32::from(digits[first]).leading_zeros());
+    let high_bit = i64::try_from(digits.len() - first - 1)
+        .ok()?
+        .saturating_mul(4)
+        .saturating_add(leading);
+    let base_exp = exponent.saturating_sub(fraction_digits.saturating_mul(4));
+    let mut binary_exp = high_bit.saturating_add(base_exp);
+    let minimum_normal = 1 - bias;
+    let minimum_subnormal = minimum_normal - i64::from(fraction_bits);
+    let infinity = ((1_u64 << exponent_bits) - 1) << fraction_bits;
+    if binary_exp > bias {
+        return Some(infinity);
+    }
+    if binary_exp < minimum_subnormal - 1 {
+        return Some(0);
+    }
+    let normal = binary_exp >= minimum_normal;
+    let shift = if normal {
+        high_bit - i64::from(fraction_bits)
+    } else {
+        minimum_subnormal.saturating_sub(base_exp)
+    };
+    let bit = |index: i64| -> bool {
+        if index < 0 {
+            return false;
+        }
+        let nibble = (index / 4) as usize;
+        nibble < digits.len() && (digits[digits.len() - 1 - nibble] & (1 << (index % 4))) != 0
+    };
+    let mut significand = 0_u64;
+    for offset in (0..=i64::from(fraction_bits)).rev() {
+        significand = (significand << 1) | u64::from(bit(shift.saturating_add(offset)));
+    }
+    if shift > 0 && bit(shift - 1) {
+        let below_guard = shift - 1;
+        let whole = usize::try_from(below_guard / 4)
+            .unwrap_or(usize::MAX)
+            .min(digits.len());
+        let sticky_whole = digits.iter().rev().take(whole).any(|digit| *digit != 0);
+        let remaining = (below_guard % 4) as u32;
+        let sticky_partial = whole < digits.len()
+            && remaining != 0
+            && (digits[digits.len() - 1 - whole] & ((1 << remaining) - 1)) != 0;
+        if sticky_whole || sticky_partial || significand & 1 != 0 {
+            significand += 1;
+        }
+    }
+    if normal {
+        if significand == (1_u64 << (fraction_bits + 1)) {
+            significand >>= 1;
+            binary_exp += 1;
+        }
+        if binary_exp > bias {
+            return Some(infinity);
+        }
+        let exponent = ((binary_exp + bias) as u64) << fraction_bits;
+        Some(exponent | (significand & ((1_u64 << fraction_bits) - 1)))
+    } else {
+        Some(significand)
+    }
 }
 
 fn is_ident_start(ch: char) -> bool {
@@ -252,6 +352,71 @@ impl Lexer {
                 let expression = expression.trim();
                 if depth == 0 && !expression.is_empty() {
                     return Some(expression.to_string());
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        None
+    }
+
+    /// Detects GNU `constructor`/`destructor`; returns `Some(true)` for destructors.
+    fn parse_init_function_attribute(text: &str) -> Option<bool> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        while pos < chars.len() {
+            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
+                match name.as_str() {
+                    "constructor" | "__constructor__" => return Some(false),
+                    "destructor" | "__destructor__" => return Some(true),
+                    _ => {}
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        None
+    }
+
+    fn contains_weak_attribute(text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        while pos < chars.len() {
+            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
+                if matches!(name.as_str(), "weak" | "__weak__") {
+                    return true;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        false
+    }
+
+    fn parse_cleanup_attribute(text: &str) -> Option<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        while pos < chars.len() {
+            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
+                if !matches!(name.as_str(), "cleanup" | "__cleanup__") {
+                    continue;
+                }
+                while pos < chars.len() && chars[pos].is_whitespace() {
+                    pos += 1;
+                }
+                if chars.get(pos) != Some(&'(') {
+                    continue;
+                }
+                pos += 1;
+                while pos < chars.len() && chars[pos].is_whitespace() {
+                    pos += 1;
+                }
+                let start = pos;
+                while pos < chars.len() && (chars[pos].is_alphanumeric() || chars[pos] == '_') {
+                    pos += 1;
+                }
+                if pos > start {
+                    return Some(chars[start..pos].iter().collect());
                 }
             } else {
                 pos += 1;
@@ -491,6 +656,7 @@ impl Lexer {
     fn consume_float_suffixes(&mut self) -> FloatSuffixes {
         let mut saw_float_suffix = false;
         let mut saw_long_double_suffix = false;
+        let mut saw_ordinary_float_suffix = false;
         let mut saw_imaginary_suffix = false;
         loop {
             if !saw_float_suffix
@@ -507,6 +673,8 @@ impl Lexer {
                     let first = self.advance();
                     if matches!(first, Some('l' | 'L')) {
                         saw_long_double_suffix = true;
+                    } else if matches!(first, Some('f' | 'F')) {
+                        saw_ordinary_float_suffix = true;
                     }
                     if matches!(first, Some('d' | 'D')) && matches!(self.peek(), Some('d' | 'D')) {
                         self.advance();
@@ -522,6 +690,7 @@ impl Lexer {
         FloatSuffixes {
             imaginary: saw_imaginary_suffix,
             long_double: saw_long_double_suffix,
+            ordinary_float: saw_ordinary_float_suffix,
         }
     }
 
@@ -600,6 +769,11 @@ impl Lexer {
                 Token::ImaginaryDoubleLiteral(value)
             } else if suffixes.long_double {
                 Token::LongDoubleLiteral(value)
+            } else if suffixes.ordinary_float {
+                let rounded = num_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid float literal: {}", num_str))?;
+                Token::FloatLiteral(f64::from(rounded))
             } else {
                 Token::DoubleLiteral(value)
             });
@@ -611,13 +785,11 @@ impl Lexer {
             self.advance();
             self.advance();
             radix = 16;
-            let mut value = 0.0f64;
             let digit_start = self.pos;
             let mut previous_was_digit = false;
             while let Some(c) = self.peek() {
-                if let Some(digit) = c.to_digit(16) {
+                if c.is_ascii_hexdigit() {
                     self.advance();
-                    value = value * 16.0 + f64::from(digit);
                     previous_was_digit = true;
                 } else if c == '\'' {
                     self.consume_digit_separator(previous_was_digit, |next| {
@@ -633,13 +805,10 @@ impl Lexer {
             if self.peek() == Some('.') {
                 is_hex_float = true;
                 self.advance();
-                let mut scale = 1.0f64;
                 let mut previous_was_digit = false;
                 while let Some(c) = self.peek() {
-                    if let Some(digit) = c.to_digit(16) {
+                    if c.is_ascii_hexdigit() {
                         self.advance();
-                        scale *= 16.0;
-                        value += f64::from(digit) / scale;
                         saw_digit = true;
                         previous_was_digit = true;
                     } else if c == '\'' {
@@ -658,22 +827,14 @@ impl Lexer {
             if matches!(self.peek(), Some('p' | 'P')) {
                 is_hex_float = true;
                 self.advance();
-                let exponent_sign = if self.peek() == Some('-') {
+                if matches!(self.peek(), Some('+' | '-')) {
                     self.advance();
-                    -1
-                } else {
-                    if self.peek() == Some('+') {
-                        self.advance();
-                    }
-                    1
-                };
+                }
                 let exponent_start = self.pos;
-                let mut exponent = 0i32;
                 let mut previous_was_digit = false;
                 while let Some(c) = self.peek() {
-                    if let Some(digit) = c.to_digit(10) {
+                    if c.is_ascii_digit() {
                         self.advance();
-                        exponent = exponent.saturating_mul(10).saturating_add(digit as i32);
                         previous_was_digit = true;
                     } else if c == '\'' {
                         self.consume_digit_separator(previous_was_digit, |next| {
@@ -690,7 +851,6 @@ impl Lexer {
                         start
                     ));
                 }
-                value *= 2.0f64.powi(exponent_sign * exponent);
             } else if is_hex_float {
                 return Err(format!(
                     "missing binary exponent in hexadecimal float literal at position {}",
@@ -698,6 +858,7 @@ impl Lexer {
                 ));
             }
             if is_hex_float {
+                let numeric_end = self.pos;
                 let suffixes = self.consume_float_suffixes();
                 if let Some(c) = self.peek() {
                     if c.is_ascii_alphanumeric() || c == '_' {
@@ -707,12 +868,25 @@ impl Lexer {
                         ));
                     }
                 }
+                let spelling: String = self.chars[start..numeric_end].iter().collect();
+                let rounded64 = || {
+                    parse_hex_float_bits(&spelling, 52, 11, 1023)
+                        .map(f64::from_bits)
+                        .ok_or_else(|| format!("invalid hexadecimal float literal: {}", spelling))
+                };
                 return Ok(if suffixes.imaginary {
-                    Token::ImaginaryDoubleLiteral(value)
+                    Token::ImaginaryDoubleLiteral(rounded64()?)
                 } else if suffixes.long_double {
-                    Token::LongDoubleLiteral(value)
+                    Token::LongDoubleLiteral(rounded64()?)
+                } else if suffixes.ordinary_float {
+                    let rounded = parse_hex_float_bits(&spelling, 23, 8, 127)
+                        .map(|bits| f32::from_bits(bits as u32))
+                        .ok_or_else(|| {
+                            format!("invalid hexadecimal float literal: {}", spelling)
+                        })?;
+                    Token::FloatLiteral(f64::from(rounded))
                 } else {
-                    Token::DoubleLiteral(value)
+                    Token::DoubleLiteral(rounded64()?)
                 });
             }
         } else if self.peek() == Some('0') && matches!(self.peek_ahead(1), Some('b' | 'B')) {
@@ -829,7 +1003,7 @@ impl Lexer {
             let value = num_str
                 .parse::<f64>()
                 .map_err(|_| format!("invalid float literal: {}", num_str))?;
-            // Consume optional floating and GNU imaginary suffixes (all treated as double).
+            // Consume optional floating and GNU imaginary suffixes.
             let suffixes = self.consume_float_suffixes();
             if let Some(c) = self.peek() {
                 if c.is_ascii_alphanumeric() || c == '_' {
@@ -843,6 +1017,11 @@ impl Lexer {
                 Token::ImaginaryDoubleLiteral(value)
             } else if suffixes.long_double {
                 Token::LongDoubleLiteral(value)
+            } else if suffixes.ordinary_float {
+                let rounded = num_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid float literal: {}", num_str))?;
+                Token::FloatLiteral(f64::from(rounded))
             } else {
                 Token::DoubleLiteral(value)
             });
@@ -1100,12 +1279,22 @@ impl Lexer {
                 }
             }
         }
-        Ok(Token::CharLiteral(value))
+        Ok(match prefix {
+            CharLiteralPrefix::None if chars.len() == 1 && (128..=255).contains(&value) => {
+                Token::HighByteCharLiteral(value)
+            }
+            CharLiteralPrefix::None => Token::CharLiteral(value),
+            CharLiteralPrefix::Wide => Token::WideCharLiteral(value),
+            CharLiteralPrefix::Utf8 => Token::Utf8CharLiteral(value),
+            CharLiteralPrefix::Utf16 => Token::Utf16CharLiteral(value),
+            CharLiteralPrefix::Utf32 => Token::Utf32CharLiteral(value),
+        })
     }
 
-    fn read_string_literal(&mut self) -> Result<Token, String> {
+    fn read_string_literal(&mut self, narrow: bool) -> Result<Token, String> {
         // Opening " already consumed
         let mut s = String::new();
+        let mut wide = String::new();
         loop {
             match self.peek() {
                 Some('"') => {
@@ -1114,12 +1303,26 @@ impl Lexer {
                 }
                 Some('\n') | None => return Err("unterminated string literal".to_string()),
                 _ => {
+                    let numeric_escape = self.peek() == Some('\\')
+                        && matches!(self.peek_ahead(1), Some('x' | '0'..='7'));
                     let c = self.unescape_char()?;
-                    s.push(c);
+                    wide.push(c);
+                    if narrow && !numeric_escape && ('\u{80}'..='\u{ff}').contains(&c) {
+                        let mut buffer = [0; 4];
+                        for byte in c.encode_utf8(&mut buffer).bytes() {
+                            s.push(char::from(byte));
+                        }
+                    } else {
+                        s.push(c);
+                    }
                 }
             }
         }
-        Ok(Token::StringLiteral(s))
+        Ok(if narrow && s != wide {
+            Token::StringLiteralWithWideForm(s, wide)
+        } else {
+            Token::StringLiteral(s)
+        })
     }
 
     fn read_identifier_or_keyword(&mut self) -> Result<Token, String> {
@@ -1256,11 +1459,20 @@ impl Lexer {
                     }
                 }
                 let text: String = self.chars[attr_start..self.pos].iter().collect();
+                if let Some(is_destructor) = Self::parse_init_function_attribute(&text) {
+                    return Ok(Token::AttributeInitFunction(is_destructor));
+                }
+                if let Some(cleanup) = Self::parse_cleanup_attribute(&text) {
+                    return Ok(Token::AttributeCleanup(cleanup));
+                }
                 if let Some(alias) = Self::parse_alias_attribute(&text) {
                     return Ok(Token::AttributeAlias(alias));
                 }
                 if let Some(mode) = Self::parse_mode_attribute(&text) {
                     return Ok(Token::AttributeMode(mode));
+                }
+                if Self::contains_weak_attribute(&text) {
+                    return Ok(Token::AttributeWeak);
                 }
                 let vector_size = Self::parse_vector_size_attribute(&text);
                 let deprecated = Self::parse_deprecated_attribute(&text);
@@ -1675,7 +1887,7 @@ impl Lexer {
                 }
 
                 '\'' => self.read_char_constant(CharLiteralPrefix::None)?,
-                '"' => self.read_string_literal()?,
+                '"' => self.read_string_literal(true)?,
                 'u' if self.peek() == Some('8') && self.peek_ahead(1) == Some('\'') => {
                     self.advance();
                     self.advance();
@@ -1684,7 +1896,7 @@ impl Lexer {
                 'u' if self.peek() == Some('8') && self.peek_ahead(1) == Some('"') => {
                     self.advance();
                     self.advance();
-                    self.read_string_literal()?
+                    self.read_string_literal(true)?
                 }
                 'u' | 'U' if self.peek() == Some('\'') => {
                     self.advance();
@@ -1697,7 +1909,7 @@ impl Lexer {
                 }
                 'u' | 'U' if self.peek() == Some('"') => {
                     self.advance();
-                    match self.read_string_literal()? {
+                    match self.read_string_literal(false)? {
                         Token::StringLiteral(s) if c == 'u' => Token::Utf16StringLiteral(s),
                         Token::StringLiteral(s) => Token::Utf32StringLiteral(s),
                         tok => tok,
@@ -1709,12 +1921,8 @@ impl Lexer {
                 }
                 'L' if self.peek() == Some('"') => {
                     self.advance();
-                    match self.read_string_literal()? {
-                        Token::StringLiteral(s) => {
-                            let chars: Vec<u32> = s.chars().map(|ch| ch as u32).collect();
-                            let s = Self::decode_utf8_byte_chars(&chars).unwrap_or(s);
-                            Token::WideStringLiteral(s)
-                        }
+                    match self.read_string_literal(false)? {
+                        Token::StringLiteral(s) => Token::WideStringLiteral(s),
                         tok => tok,
                     }
                 }
@@ -1922,9 +2130,10 @@ mod tests {
         let tokens =
             lex("char *s = u8\"hi\"; int a = u'a'; int b = U'π'; int c = u8'x'; int d = L'a'; int *w = L\"hi\";")?;
         assert!(tokens.contains(&Token::StringLiteral("hi".to_string())));
-        assert!(tokens.contains(&Token::CharLiteral('a' as i64)));
-        assert!(tokens.contains(&Token::CharLiteral('π' as i64)));
-        assert!(tokens.contains(&Token::CharLiteral('x' as i64)));
+        assert!(tokens.contains(&Token::Utf16CharLiteral('a' as i64)));
+        assert!(tokens.contains(&Token::Utf32CharLiteral('π' as i64)));
+        assert!(tokens.contains(&Token::Utf8CharLiteral('x' as i64)));
+        assert!(tokens.contains(&Token::WideCharLiteral('a' as i64)));
         assert!(tokens.contains(&Token::WideStringLiteral("hi".to_string())));
 
         let err = require_err(lex("int c = u'ab';"), "lexing should fail")?;
@@ -2058,8 +2267,50 @@ mod tests {
     fn lexes_hexadecimal_float_literals() -> Result<(), String> {
         let tokens = lex("double x = 0x1p2; double y = 0x1.8p+1F; double z = 0x.8p-1L;")?;
         assert!(tokens.contains(&Token::DoubleLiteral(4.0)));
-        assert!(tokens.contains(&Token::DoubleLiteral(3.0)));
+        assert!(tokens.contains(&Token::FloatLiteral(3.0)));
         assert!(tokens.contains(&Token::LongDoubleLiteral(0.25)));
+        Ok(())
+    }
+
+    #[test]
+    fn rounds_hexadecimal_float_literals_directly_to_binary32() -> Result<(), String> {
+        let tokens = lex("0x1.000001p0f 0x1.0000010000000001p0f 0x1p-149f 0x1p-150f 0x1.000001p-150f 0x1.fffffep127f 0x1.ffffffp127f")?;
+        let bits: Vec<u32> = tokens
+            .iter()
+            .filter_map(|token| match token {
+                Token::FloatLiteral(value) => Some((*value as f32).to_bits()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bits,
+            vec![0x3f80_0000, 0x3f80_0001, 1, 0, 1, 0x7f7f_ffff, 0x7f80_0000]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rounds_hexadecimal_double_literals_directly_to_binary64() -> Result<(), String> {
+        let tokens = lex("0x1.00000000000008p0 0x1.0000000000000800000000000001p0 0x1p-1074 0x1p-1075 0x1.00000001p-1075 0x1.fffffffffffffp1023 0x1.fffffffffffff8p1023")?;
+        let bits: Vec<u64> = tokens
+            .iter()
+            .filter_map(|token| match token {
+                Token::DoubleLiteral(value) => Some(value.to_bits()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bits,
+            vec![
+                0x3ff0_0000_0000_0000,
+                0x3ff0_0000_0000_0001,
+                1,
+                0,
+                1,
+                0x7fef_ffff_ffff_ffff,
+                0x7ff0_0000_0000_0000
+            ]
+        );
         Ok(())
     }
 
@@ -2086,15 +2337,15 @@ mod tests {
     fn lexes_hex_and_octal_character_escapes() -> Result<(), String> {
         let tokens = lex("int x = '\\x41'; int y = '\\101'; int z = '\\377';")?;
         assert!(tokens.contains(&Token::CharLiteral(65)));
-        assert!(tokens.contains(&Token::CharLiteral(255)));
+        assert!(tokens.contains(&Token::HighByteCharLiteral(255)));
         Ok(())
     }
 
     #[test]
     fn lexes_wide_character_literals_without_panicking() -> Result<(), String> {
         let tokens = lex("int x = L'a'; int y = L'π';")?;
-        assert!(tokens.contains(&Token::CharLiteral('a' as i64)));
-        assert!(tokens.contains(&Token::CharLiteral('π' as i64)));
+        assert!(tokens.contains(&Token::WideCharLiteral('a' as i64)));
+        assert!(tokens.contains(&Token::WideCharLiteral('π' as i64)));
         Ok(())
     }
 

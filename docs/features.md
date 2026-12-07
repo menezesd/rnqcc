@@ -7,6 +7,8 @@
   diagnostics.
 - Focused unit tests cover lexing, parsing errors, resolver warnings, TACKY
   lowering, backend codegen, and emitter behavior.
+- Plain `char` remains distinct from signed and unsigned char and follows the
+  target ABI: unsigned on AArch64 Linux and signed on the other supported targets.
 
 ## Preprocessor
 
@@ -104,6 +106,9 @@ that target.
 
 ## Verification
 
+- Dependency generation (`-M`, `-MM`, `-MD`, and `-MMD`) tracks included
+  headers with either the internal or external preprocessor, including
+  generated-header probes and makefile-escaped paths.
 - `scripts/ci.sh` runs formatting, `cargo check`, Clippy, the Rust and CLI test
   suites, deterministic fuzzing, layout and real-project corpus checks,
   cross-target assembly smoke tests, the local real-project runner, and the

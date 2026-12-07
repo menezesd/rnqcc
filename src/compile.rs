@@ -627,30 +627,137 @@ fn publish_assembly(temporary_filename: &str, assembly_filename: &str) -> Result
     }
 }
 
-/// C source is byte-oriented. Valid UTF-8 spelling should survive for extended
-/// identifiers, while raw non-UTF-8 bytes from preprocessors still need stable
-/// single-byte code points for legacy escape handling.
+/// Preserve valid UTF-8 and spell invalid bytes in literals as octal escapes.
+/// This keeps raw execution bytes distinct from Unicode source characters.
 pub fn decode_c_source_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                out.push_str(text);
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0 {
-                    out.push_str(std::str::from_utf8(&rest[..valid_up_to]).unwrap_or(""));
-                }
-                let invalid_len = err.error_len().unwrap_or(1);
-                for byte in &rest[valid_up_to..valid_up_to + invalid_len] {
-                    out.push(char::from(*byte));
-                }
-                rest = &rest[valid_up_to + invalid_len..];
-            }
+    if let Ok(source) = std::str::from_utf8(bytes) {
+        return source.to_string();
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        String,
+        Character,
+        LineComment,
+        BlockComment,
+    }
+    fn splice_end(bytes: &[u8], index: usize) -> Option<usize> {
+        let newline = if bytes.get(index) == Some(&b'\\') {
+            index + 1
+        } else if bytes.get(index..index + 3) == Some(b"??/") {
+            index + 3
+        } else {
+            return None;
+        };
+        let cr = match bytes.get(newline) {
+            Some(b'\n') => false,
+            Some(b'\r') => true,
+            _ => return None,
+        };
+        let mut end = newline + 1;
+        if cr && bytes.get(end) == Some(&b'\n') {
+            end += 1;
         }
+        Some(end)
+    }
+    fn after_splices(bytes: &[u8], mut index: usize) -> usize {
+        while let Some(end) = splice_end(bytes, index) {
+            index = end;
+        }
+        index
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut state = State::Normal;
+    let mut escaped = false;
+    let mut previous = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii() {
+            // Splicing precedes comment and literal recognition in C. Keep
+            // the original spelling in the output but don't let a spliced
+            // newline terminate a line comment or change escape state.
+            if let Some(end) = splice_end(bytes, i) {
+                out.push_str(std::str::from_utf8(&bytes[i..end]).unwrap());
+                i = end;
+                continue;
+            }
+            if bytes.get(i..i + 3) == Some(b"??/") {
+                if matches!(state, State::String | State::Character) {
+                    escaped = !escaped;
+                }
+                out.push_str("??/");
+                previous = Some(b'\\');
+                i += 3;
+                continue;
+            }
+            let logical_next_index = after_splices(bytes, i + 1);
+            let logical_next = bytes.get(logical_next_index).copied();
+            if state == State::Normal && byte == b'/' && matches!(logical_next, Some(b'/' | b'*')) {
+                state = if logical_next == Some(b'/') {
+                    State::LineComment
+                } else {
+                    State::BlockComment
+                };
+                out.push_str(std::str::from_utf8(&bytes[i..=logical_next_index]).unwrap());
+                previous = logical_next;
+                i = logical_next_index + 1;
+                continue;
+            }
+            if state == State::BlockComment && byte == b'*' && logical_next == Some(b'/') {
+                out.push_str(std::str::from_utf8(&bytes[i..=logical_next_index]).unwrap());
+                state = State::Normal;
+                previous = logical_next;
+                i = logical_next_index + 1;
+                continue;
+            }
+            match state {
+                State::Normal if byte == b'"' => state = State::String,
+                State::Normal
+                    if byte == b'\''
+                        && !(previous.is_some_and(|ch: u8| ch.is_ascii_hexdigit())
+                            && logical_next.is_some_and(|ch| ch.is_ascii_hexdigit())) =>
+                {
+                    state = State::Character
+                }
+                State::String | State::Character if escaped => escaped = false,
+                State::String | State::Character if byte == b'\\' => escaped = true,
+                State::String if byte == b'"' => state = State::Normal,
+                State::Character if byte == b'\'' => state = State::Normal,
+                State::LineComment if matches!(byte, b'\n' | b'\r') => state = State::Normal,
+                _ => {}
+            }
+            out.push(char::from(byte));
+            previous = Some(byte);
+            i += 1;
+            continue;
+        }
+        let width = if byte & 0xe0 == 0xc0 {
+            2
+        } else if byte & 0xf0 == 0xe0 {
+            3
+        } else if byte & 0xf8 == 0xf0 {
+            4
+        } else {
+            1
+        };
+        if let Some(text) = bytes
+            .get(i..i + width)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+        {
+            out.push_str(text);
+            i += width;
+        } else {
+            if matches!(state, State::String | State::Character) && !escaped {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\{byte:03o}");
+            } else {
+                out.push(char::from(byte));
+                escaped = false;
+            }
+            i += 1;
+        }
+        previous = None;
     }
     out
 }
@@ -803,6 +910,45 @@ mod tests {
     use std::collections::HashSet;
 
     static PUBLICATION_TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn source_decoder_preserves_unicode_and_raw_bytes_in_literals() {
+        let source =
+            b"/* \" */ int n = 0xca'fe; const char *s = \"\xc3\xa9\xff\"; // '\nchar c = '\x80';\n";
+        let decoded = decode_c_source_bytes(source);
+        assert_eq!(
+            decoded,
+            "/* \" */ int n = 0xca'fe; const char *s = \"é\\377\"; // '\nchar c = '\\200';\n"
+        );
+    }
+
+    #[test]
+    fn source_decoder_keeps_spliced_line_comments_intact() {
+        let source = b"// ignored \\\n \" still in comment\nconst char *s = \"\xff\";\n";
+        let decoded = decode_c_source_bytes(source);
+        assert_eq!(
+            decoded,
+            "// ignored \\\n \" still in comment\nconst char *s = \"\\377\";\n"
+        );
+    }
+
+    #[test]
+    fn source_decoder_recognizes_comment_delimiters_and_digits_across_splices() {
+        let source =
+            b"/\\\n/ \" ignored\n/\\\n* '\\n *\\\n/ int n = 1\\\n'234; char *s = \"\xff\";\n";
+        let decoded = decode_c_source_bytes(source);
+        assert!(decoded.contains("char *s = \"\\377\";"), "{decoded}");
+    }
+
+    #[test]
+    fn source_decoder_tracks_trigraph_splices_and_escapes() {
+        let source = b"/??/\n/ \" ignored\nconst char *s = \"a??/\"b\xff\";\n";
+        let decoded = decode_c_source_bytes(source);
+        assert_eq!(
+            decoded,
+            "/??/\n/ \" ignored\nconst char *s = \"a??/\"b\\377\";\n"
+        );
+    }
 
     fn require_err<T>(result: Result<T, String>, context: &str) -> Result<String, String> {
         match result {

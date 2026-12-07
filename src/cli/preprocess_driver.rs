@@ -3,11 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rnqcc::preprocess::prefix::{escape_c_string, splice_continued_lines, strip_comments};
-use rnqcc::types::*;
+use rnqcc::target::{universal_character_escape_error, validate_universal_character_value};
 use rnqcc::{compile, preprocess, tempfile};
 
 use super::*;
@@ -1235,13 +1234,57 @@ pub fn virtual_long_double_limits(
     }
 }
 
+fn virtual_wide_header(header: &str, macros: &HashMap<String, MacroDef>) -> String {
+    let wchar_type = if macros.contains_key("__WCHAR_UNSIGNED__") {
+        "unsigned int"
+    } else {
+        "int"
+    };
+    let wint_type = if macros.contains_key("__APPLE__") {
+        "int"
+    } else {
+        "unsigned int"
+    };
+    header
+        .replace(
+            "typedef int wchar_t;",
+            &format!("typedef {wchar_type} wchar_t;"),
+        )
+        .replace(
+            "typedef unsigned int wint_t;",
+            &format!("typedef {wint_type} wint_t;"),
+        )
+}
+
+fn define_virtual_wide_limits(macros: &mut HashMap<String, MacroDef>) {
+    let wchar_min = if macros.contains_key("__WCHAR_UNSIGNED__") {
+        "0U"
+    } else {
+        "(-2147483647 - 1)"
+    };
+    let wint_min = if macros.contains_key("__APPLE__") {
+        "(-2147483647 - 1)"
+    } else {
+        "0U"
+    };
+    define_virtual_object_macros(
+        macros,
+        &[
+            ("WCHAR_MIN", wchar_min),
+            ("WCHAR_MAX", "__WCHAR_MAX__"),
+            ("WINT_MIN", wint_min),
+            ("WINT_MAX", "__WINT_MAX__"),
+        ],
+    );
+}
+
 pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, MacroDef>) -> String {
     match name {
         "assert.h" => {
             let body = if macros.contains_key("NDEBUG") {
-                "0"
+                "((void)0)"
             } else {
-                "((expr) || (__builtin_trap(), 0))"
+                "((void)((expr) || (__builtin_trap(), 0)))"
             };
             macros.insert(
                 "assert".to_string(),
@@ -1283,7 +1326,7 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             format!(
                 "{}{}",
                 virtual_size_t_typedef(macros),
-                include_str!("../virtual_headers/stddef.h")
+                virtual_wide_header(include_str!("../virtual_headers/stddef.h"), macros)
             )
         }
         "stdarg.h" => {
@@ -2528,13 +2571,14 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
         }
         "wchar.h" => {
             virtual_null_macro(macros);
+            define_virtual_wide_limits(macros);
             if virtual_header_include_once(macros, "wchar.h") {
                 return String::new();
             }
             format!(
                 "{}{}",
                 virtual_size_t_typedef(macros),
-                include_str!("../virtual_headers/wchar.h")
+                virtual_wide_header(include_str!("../virtual_headers/wchar.h"), macros)
             )
         }
         "wctype.h" => {
@@ -2717,6 +2761,14 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             include_str!("../virtual_headers/stdatomic.h").to_string()
         }
         "stdint.h" => {
+            define_virtual_wide_limits(macros);
+            define_virtual_object_macros(
+                macros,
+                &[
+                    ("SIG_ATOMIC_MIN", "(-2147483647 - 1)"),
+                    ("SIG_ATOMIC_MAX", "2147483647"),
+                ],
+            );
             macros.insert(
                 "INT8_MIN".to_string(),
                 MacroDef::Object("(-128)".to_string()),
@@ -2809,39 +2861,39 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             );
             macros.insert(
                 "INT_FAST8_MIN".to_string(),
-                MacroDef::Object("(-2147483647 - 1)".to_string()),
+                MacroDef::Object("(-__INT_FAST8_MAX__ - 1)".to_string()),
             );
             macros.insert(
                 "INT_FAST8_MAX".to_string(),
-                MacroDef::Object("2147483647".to_string()),
+                MacroDef::Object("__INT_FAST8_MAX__".to_string()),
             );
             macros.insert(
                 "UINT_FAST8_MAX".to_string(),
-                MacroDef::Object("4294967295U".to_string()),
+                MacroDef::Object("__UINT_FAST8_MAX__".to_string()),
             );
             macros.insert(
                 "INT_FAST16_MIN".to_string(),
-                MacroDef::Object("(-2147483647 - 1)".to_string()),
+                MacroDef::Object("(-__INT_FAST16_MAX__ - 1)".to_string()),
             );
             macros.insert(
                 "INT_FAST16_MAX".to_string(),
-                MacroDef::Object("2147483647".to_string()),
+                MacroDef::Object("__INT_FAST16_MAX__".to_string()),
             );
             macros.insert(
                 "UINT_FAST16_MAX".to_string(),
-                MacroDef::Object("4294967295U".to_string()),
+                MacroDef::Object("__UINT_FAST16_MAX__".to_string()),
             );
             macros.insert(
                 "INT_FAST32_MIN".to_string(),
-                MacroDef::Object("(-2147483647 - 1)".to_string()),
+                MacroDef::Object("(-__INT_FAST32_MAX__ - 1)".to_string()),
             );
             macros.insert(
                 "INT_FAST32_MAX".to_string(),
-                MacroDef::Object("2147483647".to_string()),
+                MacroDef::Object("__INT_FAST32_MAX__".to_string()),
             );
             macros.insert(
                 "UINT_FAST32_MAX".to_string(),
-                MacroDef::Object("4294967295U".to_string()),
+                MacroDef::Object("__UINT_FAST32_MAX__".to_string()),
             );
             macros.insert(
                 "INT_FAST64_MIN".to_string(),
@@ -2974,7 +3026,32 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             if virtual_header_include_once(macros, "stdint.h") {
                 return String::new();
             }
-            include_str!("../virtual_headers/stdint.h").to_string()
+            let apple = macros.contains_key("__APPLE__");
+            include_str!("../virtual_headers/stdint.h")
+                .replace(
+                    "__RNQCC_INT_FAST16_TYPE",
+                    if apple { "short" } else { "long" },
+                )
+                .replace(
+                    "__RNQCC_UINT_FAST16_TYPE",
+                    if apple {
+                        "unsigned short"
+                    } else {
+                        "unsigned long"
+                    },
+                )
+                .replace(
+                    "__RNQCC_INT_FAST32_TYPE",
+                    if apple { "int" } else { "long" },
+                )
+                .replace(
+                    "__RNQCC_UINT_FAST32_TYPE",
+                    if apple {
+                        "unsigned int"
+                    } else {
+                        "unsigned long"
+                    },
+                )
         }
         "inttypes.h" => {
             let stdint = include_virtual_compat_header("stdint.h", macros);
@@ -3017,6 +3094,40 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                 ("PRIXPTR", "\"lX\""),
             ] {
                 macros.insert(name.to_string(), MacroDef::Object(value.to_string()));
+            }
+            // scanf needs the exact pointed-to integer type; unlike printf,
+            // its arguments have not undergone the default integer promotions.
+            let apple = macros.contains_key("__APPLE__");
+            for (suffix, length) in [
+                ("8", "hh"),
+                ("16", "h"),
+                ("32", ""),
+                ("64", "l"),
+                ("LEAST8", "hh"),
+                ("LEAST16", "h"),
+                ("LEAST32", ""),
+                ("LEAST64", "l"),
+                ("FAST8", "hh"),
+                ("FAST16", if apple { "h" } else { "l" }),
+                ("FAST32", if apple { "" } else { "l" }),
+                ("FAST64", "l"),
+                ("MAX", "l"),
+                ("PTR", "l"),
+            ] {
+                for conversion in ['d', 'i', 'o', 'u', 'x'] {
+                    macros.insert(
+                        format!("SCN{conversion}{suffix}"),
+                        MacroDef::Object(format!("\"{length}{conversion}\"")),
+                    );
+                }
+                if suffix.starts_with("LEAST") || suffix.starts_with("FAST") {
+                    for conversion in ['d', 'i', 'o', 'u', 'x', 'X'] {
+                        macros.insert(
+                            format!("PRI{conversion}{suffix}"),
+                            MacroDef::Object(format!("\"{length}{conversion}\"")),
+                        );
+                    }
+                }
             }
             stdint
         }
@@ -3112,6 +3223,42 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             String::new()
         }
         "limits.h" => {
+            let mb_len_max = if macros.contains_key("__APPLE__") {
+                "6"
+            } else {
+                "16"
+            };
+            let unsigned_char = macros.contains_key("__CHAR_UNSIGNED__");
+            define_virtual_object_macros(
+                macros,
+                &[
+                    ("CHAR_MIN", if unsigned_char { "0" } else { "SCHAR_MIN" }),
+                    (
+                        "CHAR_MAX",
+                        if unsigned_char {
+                            "UCHAR_MAX"
+                        } else {
+                            "SCHAR_MAX"
+                        },
+                    ),
+                    ("MB_LEN_MAX", mb_len_max),
+                    ("LLONG_MIN", "(-9223372036854775807LL - 1LL)"),
+                    ("LLONG_MAX", "9223372036854775807LL"),
+                    ("ULLONG_MAX", "18446744073709551615ULL"),
+                    ("BOOL_WIDTH", "1"),
+                    ("CHAR_WIDTH", "8"),
+                    ("SCHAR_WIDTH", "8"),
+                    ("UCHAR_WIDTH", "8"),
+                    ("SHRT_WIDTH", "16"),
+                    ("USHRT_WIDTH", "16"),
+                    ("INT_WIDTH", "32"),
+                    ("UINT_WIDTH", "32"),
+                    ("LONG_WIDTH", "64"),
+                    ("ULONG_WIDTH", "64"),
+                    ("LLONG_WIDTH", "64"),
+                    ("ULLONG_WIDTH", "64"),
+                ],
+            );
             macros.insert("CHAR_BIT".to_string(), MacroDef::Object("8".to_string()));
             macros.insert(
                 "SCHAR_MIN".to_string(),
@@ -3187,6 +3334,7 @@ pub struct ConditionalFrame {
 }
 
 pub struct InternalPreprocessContext<'a> {
+    stdin_root: Option<PathBuf>,
     include_stack: &'a mut Vec<PathBuf>,
     once_files: &'a mut HashSet<PathBuf>,
     system_header_files: &'a mut HashSet<PathBuf>,
@@ -3723,8 +3871,15 @@ impl<'a> IfExprParser<'a> {
         if suffix.is_empty() {
             return Ok(false);
         }
+        let original_suffix = suffix;
         let suffix = suffix.to_ascii_lowercase();
         if suffix.ends_with("wb") {
+            if !original_suffix.ends_with("wb") && !original_suffix.ends_with("WB") {
+                return Err(format!(
+                    "invalid integer literal suffix in #if expression near '{}'",
+                    literal
+                ));
+            }
             return match suffix.strip_suffix("wb").unwrap_or_default() {
                 "" => Ok(false),
                 "u" => Ok(true),
@@ -3752,7 +3907,11 @@ impl<'a> IfExprParser<'a> {
         }
 
         let unsigned_count = suffix.chars().filter(|ch| *ch == 'u').count();
-        if unsigned_count > 1 {
+        if unsigned_count > 1
+            || suffix == "lul"
+            || original_suffix.contains("lL")
+            || original_suffix.contains("Ll")
+        {
             return Err(format!(
                 "invalid integer literal suffix in #if expression near '{}'",
                 literal
@@ -3873,24 +4032,29 @@ impl<'a> IfExprParser<'a> {
         if self.pos >= self.chars.len() {
             return Ok(None);
         }
-        if self.chars[self.pos] == '\'' {
+        let (unsigned, ordinary) = if self.chars[self.pos] == '\'' {
             self.pos += 1;
+            (false, true)
         } else if matches!(self.chars[self.pos], 'L' | 'u' | 'U')
             && self.pos + 1 < self.chars.len()
             && self.chars[self.pos + 1] == '\''
         {
+            let unsigned =
+                self.chars[self.pos] != 'L' || self.macros.contains_key("__WCHAR_UNSIGNED__");
             self.pos += 2;
+            (unsigned, false)
         } else if self.chars[self.pos] == 'u'
             && self.pos + 2 < self.chars.len()
             && self.chars[self.pos + 1] == '8'
             && self.chars[self.pos + 2] == '\''
         {
             self.pos += 3;
+            (true, false)
         } else {
             return Ok(None);
-        }
+        };
         let mut value = 0i128;
-        let mut saw_char = false;
+        let mut char_count = 0;
         loop {
             if self.pos >= self.chars.len() {
                 return Err("unterminated character constant in #if expression".to_string());
@@ -3898,10 +4062,22 @@ impl<'a> IfExprParser<'a> {
             let ch = self.chars[self.pos];
             self.pos += 1;
             if ch == '\'' {
-                if !saw_char {
+                if char_count == 0 {
                     return Err("empty character constant in #if expression".to_string());
                 }
-                return Ok(Some(IfValue::signed(value)));
+                if ordinary
+                    && char_count == 1
+                    && (128..=255).contains(&value)
+                    && !(self.macros.contains_key("__aarch64__")
+                        && self.macros.contains_key("__linux__"))
+                {
+                    value -= 256;
+                }
+                return Ok(Some(if unsigned {
+                    IfValue::unsigned(value as u128)
+                } else {
+                    IfValue::signed(value)
+                }));
             }
             let unit = if ch == '\\' {
                 if self.pos >= self.chars.len() {
@@ -3910,7 +4086,57 @@ impl<'a> IfExprParser<'a> {
                 let escaped = self.chars[self.pos];
                 self.pos += 1;
                 match escaped {
-                    '0' => 0,
+                    '0'..='7' => {
+                        let mut value = escaped.to_digit(8).unwrap() as i128;
+                        for _ in 0..2 {
+                            let Some(digit) =
+                                self.chars.get(self.pos).and_then(|ch| ch.to_digit(8))
+                            else {
+                                break;
+                            };
+                            self.pos += 1;
+                            value = value * 8 + digit as i128;
+                        }
+                        value
+                    }
+                    'x' => {
+                        let start = self.pos;
+                        let mut value = 0i128;
+                        while let Some(digit) =
+                            self.chars.get(self.pos).and_then(|ch| ch.to_digit(16))
+                        {
+                            self.pos += 1;
+                            value = value
+                                .checked_mul(16)
+                                .and_then(|n| n.checked_add(digit as i128))
+                                .ok_or_else(|| {
+                                    "hexadecimal escape too large in #if expression".to_string()
+                                })?;
+                        }
+                        if self.pos == start {
+                            return Err(
+                                "expected hexadecimal digits in #if character escape".to_string()
+                            );
+                        }
+                        value
+                    }
+                    'u' | 'U' => {
+                        let digits = if escaped == 'u' { 4 } else { 8 };
+                        let mut value = 0u32;
+                        for _ in 0..digits {
+                            let ch = self.chars.get(self.pos).ok_or_else(|| {
+                                universal_character_escape_error("incomplete spelling")
+                            })?;
+                            let digit = ch.to_digit(16).ok_or_else(|| {
+                                universal_character_escape_error("malformed hex digits")
+                            })?;
+                            self.pos += 1;
+                            value = (value << 4) | digit;
+                        }
+                        validate_universal_character_value(value)
+                            .map_err(universal_character_escape_error)?;
+                        i128::from(value)
+                    }
                     'a' => 7,
                     'b' => 8,
                     't' => 9,
@@ -3927,7 +4153,7 @@ impl<'a> IfExprParser<'a> {
                 ch as i128
             };
             value = (value << 8) | unit;
-            saw_char = true;
+            char_count += 1;
         }
     }
 
@@ -4002,7 +4228,10 @@ impl<'a> IfExprParser<'a> {
                     unsigned: value.unsigned,
                 }
             } else {
-                IfValue::zero()
+                IfValue {
+                    value: 0,
+                    unsigned: value.unsigned,
+                }
             })
         } else if self.eat("-") {
             let value = self.parse_unary(eval)?;
@@ -4012,7 +4241,10 @@ impl<'a> IfExprParser<'a> {
                     unsigned: value.unsigned,
                 }
             } else {
-                IfValue::zero()
+                IfValue {
+                    value: 0,
+                    unsigned: value.unsigned,
+                }
             })
         } else if self.eat("+") {
             self.parse_unary(eval)
@@ -4031,6 +4263,8 @@ impl<'a> IfExprParser<'a> {
                         value: left.value.wrapping_mul(right.value) as u64 as u128,
                         unsigned: IfValue::common_unsigned(left, right),
                     };
+                } else {
+                    left.unsigned = IfValue::common_unsigned(left, right);
                 }
             } else if self.eat("/") {
                 let right = self.parse_unary(eval)?;
@@ -4048,6 +4282,8 @@ impl<'a> IfExprParser<'a> {
                                 .ok_or_else(|| "overflow in #if division".to_string())?,
                         )
                     };
+                } else {
+                    left.unsigned = IfValue::common_unsigned(left, right);
                 }
             } else if self.eat("%") {
                 let right = self.parse_unary(eval)?;
@@ -4065,6 +4301,8 @@ impl<'a> IfExprParser<'a> {
                                 .ok_or_else(|| "overflow in #if remainder".to_string())?,
                         )
                     };
+                } else {
+                    left.unsigned = IfValue::common_unsigned(left, right);
                 }
             } else {
                 return Ok(left);
@@ -4082,6 +4320,8 @@ impl<'a> IfExprParser<'a> {
                         value: left.value.wrapping_add(right.value) as u64 as u128,
                         unsigned: IfValue::common_unsigned(left, right),
                     };
+                } else {
+                    left.unsigned = IfValue::common_unsigned(left, right);
                 }
             } else if self.eat("-") {
                 let right = self.parse_mul(eval)?;
@@ -4090,6 +4330,8 @@ impl<'a> IfExprParser<'a> {
                         value: left.value.wrapping_sub(right.value) as u64 as u128,
                         unsigned: IfValue::common_unsigned(left, right),
                     };
+                } else {
+                    left.unsigned = IfValue::common_unsigned(left, right);
                 }
             } else {
                 return Ok(left);
@@ -4171,6 +4413,8 @@ impl<'a> IfExprParser<'a> {
                     value: left.value & right.value,
                     unsigned: IfValue::common_unsigned(left, right),
                 };
+            } else {
+                left.unsigned = IfValue::common_unsigned(left, right);
             }
         }
         Ok(left)
@@ -4185,6 +4429,8 @@ impl<'a> IfExprParser<'a> {
                     value: left.value ^ right.value,
                     unsigned: IfValue::common_unsigned(left, right),
                 };
+            } else {
+                left.unsigned = IfValue::common_unsigned(left, right);
             }
         }
         Ok(left)
@@ -4199,6 +4445,8 @@ impl<'a> IfExprParser<'a> {
                     value: left.value | right.value,
                     unsigned: IfValue::common_unsigned(left, right),
                 };
+            } else {
+                left.unsigned = IfValue::common_unsigned(left, right);
             }
         }
         Ok(left)
@@ -4234,11 +4482,10 @@ impl<'a> IfExprParser<'a> {
             }
             let false_eval = eval && !condition.truth();
             let when_false = self.parse_conditional(false_eval)?;
-            if true_eval {
-                Ok(when_true)
-            } else {
-                Ok(when_false)
-            }
+            let unsigned = IfValue::common_unsigned(when_true, when_false);
+            let mut result = if true_eval { when_true } else { when_false };
+            result.unsigned = unsigned;
+            Ok(result)
         } else {
             Ok(condition)
         }
@@ -4665,8 +4912,28 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__SIZEOF_WCHAR_T__", "4");
     define_builtin_macro(macros, "__SIZEOF_WINT_T__", "4");
     define_builtin_macro(macros, "__SIZE_TYPE__", "unsigned long");
-    define_builtin_macro(macros, "__WCHAR_TYPE__", "int");
-    define_builtin_macro(macros, "__WINT_TYPE__", "unsigned int");
+    let unsigned_wchar = target.arch == Arch::AArch64 && target.os == TargetOs::Linux;
+    let signed_wint = target.os == TargetOs::MacOs;
+    define_builtin_macro(
+        macros,
+        "__WCHAR_TYPE__",
+        if unsigned_wchar {
+            "unsigned int"
+        } else {
+            "int"
+        },
+    );
+    if unsigned_wchar {
+        define_builtin_macro(macros, "__WCHAR_UNSIGNED__", "1");
+    }
+    define_builtin_macro(
+        macros,
+        "__WINT_TYPE__",
+        if signed_wint { "int" } else { "unsigned int" },
+    );
+    if !signed_wint {
+        define_builtin_macro(macros, "__WINT_UNSIGNED__", "1");
+    }
     define_builtin_macro(macros, "__PTRDIFF_TYPE__", "long");
     define_builtin_macro(macros, "__INTPTR_TYPE__", "long");
     define_builtin_macro(macros, "__UINTPTR_TYPE__", "unsigned long");
@@ -4690,10 +4957,35 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__UINT_LEAST64_TYPE__", "unsigned long");
     define_builtin_macro(macros, "__INT_FAST8_TYPE__", "signed char");
     define_builtin_macro(macros, "__UINT_FAST8_TYPE__", "unsigned char");
-    define_builtin_macro(macros, "__INT_FAST16_TYPE__", "long");
-    define_builtin_macro(macros, "__UINT_FAST16_TYPE__", "unsigned long");
-    define_builtin_macro(macros, "__INT_FAST32_TYPE__", "long");
-    define_builtin_macro(macros, "__UINT_FAST32_TYPE__", "unsigned long");
+    let apple = target.os == TargetOs::MacOs;
+    define_builtin_macro(
+        macros,
+        "__INT_FAST16_TYPE__",
+        if apple { "short" } else { "long" },
+    );
+    define_builtin_macro(
+        macros,
+        "__UINT_FAST16_TYPE__",
+        if apple {
+            "unsigned short"
+        } else {
+            "unsigned long"
+        },
+    );
+    define_builtin_macro(
+        macros,
+        "__INT_FAST32_TYPE__",
+        if apple { "int" } else { "long" },
+    );
+    define_builtin_macro(
+        macros,
+        "__UINT_FAST32_TYPE__",
+        if apple {
+            "unsigned int"
+        } else {
+            "unsigned long"
+        },
+    );
     define_builtin_macro(macros, "__INT_FAST64_TYPE__", "long");
     define_builtin_macro(macros, "__UINT_FAST64_TYPE__", "unsigned long");
     define_builtin_macro(macros, "__SCHAR_MAX__", "127");
@@ -4717,10 +5009,42 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__UINT_LEAST64_MAX__", "18446744073709551615UL");
     define_builtin_macro(macros, "__INT_FAST8_MAX__", "127");
     define_builtin_macro(macros, "__UINT_FAST8_MAX__", "255");
-    define_builtin_macro(macros, "__INT_FAST16_MAX__", "9223372036854775807L");
-    define_builtin_macro(macros, "__UINT_FAST16_MAX__", "18446744073709551615UL");
-    define_builtin_macro(macros, "__INT_FAST32_MAX__", "9223372036854775807L");
-    define_builtin_macro(macros, "__UINT_FAST32_MAX__", "18446744073709551615UL");
+    define_builtin_macro(
+        macros,
+        "__INT_FAST16_MAX__",
+        if apple {
+            "32767"
+        } else {
+            "9223372036854775807L"
+        },
+    );
+    define_builtin_macro(
+        macros,
+        "__UINT_FAST16_MAX__",
+        if apple {
+            "65535"
+        } else {
+            "18446744073709551615UL"
+        },
+    );
+    define_builtin_macro(
+        macros,
+        "__INT_FAST32_MAX__",
+        if apple {
+            "2147483647"
+        } else {
+            "9223372036854775807L"
+        },
+    );
+    define_builtin_macro(
+        macros,
+        "__UINT_FAST32_MAX__",
+        if apple {
+            "4294967295U"
+        } else {
+            "18446744073709551615UL"
+        },
+    );
     define_builtin_macro(macros, "__INT_FAST64_MAX__", "9223372036854775807L");
     define_builtin_macro(macros, "__UINT_FAST64_MAX__", "18446744073709551615UL");
     define_builtin_macro(macros, "__SIZE_MAX__", "18446744073709551615UL");
@@ -4732,8 +5056,24 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__UINT_MAX__", "4294967295U");
     define_builtin_macro(macros, "__UINT64_MAX__", "18446744073709551615UL");
     define_builtin_macro(macros, "__INT64_MAX__", "9223372036854775807L");
-    define_builtin_macro(macros, "__WCHAR_MAX__", "2147483647");
-    define_builtin_macro(macros, "__WINT_MAX__", "4294967295U");
+    define_builtin_macro(
+        macros,
+        "__WCHAR_MAX__",
+        if unsigned_wchar {
+            "4294967295U"
+        } else {
+            "2147483647"
+        },
+    );
+    define_builtin_macro(
+        macros,
+        "__WINT_MAX__",
+        if signed_wint {
+            "2147483647"
+        } else {
+            "4294967295U"
+        },
+    );
     define_builtin_function_macro(macros, "__INT8_C", &["c"], "c");
     define_builtin_function_macro(macros, "__UINT8_C", &["c"], "c");
     define_builtin_function_macro(macros, "__INT16_C", &["c"], "c");
@@ -4753,6 +5093,9 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__GNUC_PATCHLEVEL__", "1");
     define_builtin_macro(macros, "__VERSION__", "\"rnqcc\"");
 
+    if target.arch == Arch::AArch64 && target.os == TargetOs::Linux {
+        define_builtin_macro(macros, "__CHAR_UNSIGNED__", "1");
+    }
     match target.arch {
         Arch::X86_64 => {
             define_builtin_macro(macros, "__x86_64__", "1");
@@ -4936,10 +5279,19 @@ pub fn internal_preprocess_source(
     }
 
     let mut out = String::new();
-    let base_dir = src.parent().unwrap_or_else(|| Path::new("."));
+    let stdin_root = context.stdin_root.as_ref() == Some(&canonical);
+    let base_dir = if stdin_root {
+        Path::new(".")
+    } else {
+        src.parent().unwrap_or_else(|| Path::new("."))
+    };
     let mut conditionals: Vec<ConditionalFrame> = Vec::new();
 
-    let display_file = src.to_string_lossy().into_owned();
+    let display_file = if stdin_root {
+        "<stdin>".to_string()
+    } else {
+        src.to_string_lossy().into_owned()
+    };
     let mut logical_file = display_file.clone();
     let mut next_logical_line = 1usize;
     let include_level = include_depth;
@@ -5454,6 +5806,7 @@ pub fn apply_cli_macros(
 
 pub struct InternalPreprocessInvocation<'a> {
     src: &'a str,
+    from_stdin: bool,
     output: &'a str,
     include_paths: &'a IncludePaths,
     macro_includes: &'a [PathBuf],
@@ -5469,19 +5822,6 @@ pub struct InternalPreprocessInvocation<'a> {
     line_markers: bool,
 }
 
-pub fn byte_preserving_source_bytes(source: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(source.len());
-    for ch in source.chars() {
-        if (ch as u32) <= u8::MAX as u32 {
-            bytes.push(ch as u8);
-        } else {
-            let mut encoded = [0u8; 4];
-            bytes.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
-        }
-    }
-    bytes
-}
-
 pub fn internal_preprocess(
     invocation: InternalPreprocessInvocation<'_>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -5495,12 +5835,19 @@ pub fn internal_preprocess(
     let mut saved_macros: HashMap<String, Vec<Option<MacroDef>>> = HashMap::new();
     let mut pragma_pack_stack = Vec::new();
     let mut pragma_pack_alignment = None;
-    let mut state = PreprocessorState::new(invocation.src.to_string());
+    let mut state = PreprocessorState::new(if invocation.from_stdin {
+        "<stdin>".to_string()
+    } else {
+        invocation.src.to_string()
+    });
     let mut effective_include_paths = invocation.include_paths.clone();
     effective_include_paths.append_system_defaults(invocation.target);
     let mut dependencies = Vec::new();
     let mut stats = InternalCppStats::enabled_from_env().then(InternalCppStats::default);
     let mut context = InternalPreprocessContext {
+        stdin_root: invocation
+            .from_stdin
+            .then(|| canonical_path(Path::new(invocation.src))),
         include_stack: &mut include_stack,
         once_files: &mut once_files,
         system_header_files: &mut system_header_files,
@@ -5580,7 +5927,7 @@ pub fn internal_preprocess(
         (false, _) => preprocessed,
     };
     drop(context);
-    std::fs::write(invocation.output, byte_preserving_source_bytes(&output))
+    std::fs::write(invocation.output, output.as_bytes())
         .map_err(|err| format!("could not write {}: {}", invocation.output, err))?;
     if let Some(stats) = stats.as_ref() {
         stats.report();
@@ -5627,18 +5974,55 @@ pub struct PreprocessInvocation<'a> {
     pub(crate) extra_preprocessor_args: &'a [OsString],
 }
 
+fn parse_external_dependencies(contents: &str) -> Result<Vec<PathBuf>, String> {
+    let (_, dependencies) = contents
+        .split_once(':')
+        .ok_or_else(|| "invalid dependency output from external preprocessor".to_string())?;
+    let mut paths = Vec::new();
+    let mut word = String::new();
+    let mut chars = dependencies.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if matches!(chars.peek(), Some('\n' | '\r')) => {
+                let newline = chars.next();
+                if newline == Some('\r') && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !word.is_empty() {
+                    paths.push(PathBuf::from(std::mem::take(&mut word)));
+                }
+            }
+            '\\' if matches!(chars.peek(), Some(' ' | '\t' | '#' | '\\')) => {
+                word.push(chars.next().unwrap());
+            }
+            '$' if chars.peek() == Some(&'$') => {
+                chars.next();
+                word.push('$');
+            }
+            ch if ch.is_whitespace() => {
+                if !word.is_empty() {
+                    paths.push(PathBuf::from(std::mem::take(&mut word)));
+                }
+            }
+            _ => word.push(ch),
+        }
+    }
+    if !word.is_empty() {
+        paths.push(PathBuf::from(word));
+    }
+    Ok(paths)
+}
+
 pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSource, String> {
     validate_input(invocation.src, invocation.language)?;
     let mut stdin_temp_guard = None;
     let actual_src = if invocation.src == "-" {
-        let mut source = String::new();
-        std::io::stdin()
-            .read_to_string(&mut source)
-            .map_err(|err| format!("could not read stdin: {}", err))?;
         let path = temp_path_for("stdin", invocation.index, "c")?;
         stdin_temp_guard = Some(tempfile::TempFile::new(path.clone()));
-        std::fs::write(&path, source)
+        let mut file = std::fs::File::create(&path)
             .map_err(|err| format!("could not write {}: {}", path, err))?;
+        std::io::copy(&mut std::io::stdin().lock(), &mut file)
+            .map_err(|err| format!("could not copy stdin to {}: {}", path, err))?;
         path
     } else {
         invocation.src.to_string()
@@ -5655,121 +6039,161 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
     } else {
         temp_path_for(&actual_src, invocation.index, "i")?
     };
-    let preprocessing_result: Result<Vec<PathBuf>, String> = if invocation.internal_cpp {
-        internal_preprocess(InternalPreprocessInvocation {
-            src: &actual_src,
-            output: &output,
-            include_paths: invocation.include_paths,
-            macro_includes: invocation.macro_includes,
-            forced_includes: invocation.forced_includes,
-            defines: invocation.defines,
-            undefs: invocation.undefs,
-            target: invocation.target,
-            user_dependencies_only: invocation.dependency_options.user_only,
-            missing_headers_generated: invocation.dependency_options.missing_headers_generated,
-            dump_macros: invocation.dump_macros,
-            suppress_preprocessed_output: invocation.suppress_preprocessed_output,
-            trace_includes: invocation.trace_includes,
-            line_markers: invocation.line_markers,
-        })
-    } else {
-        let mut args: Vec<OsString> = if Target::host().os == TargetOs::MacOs {
-            gcc_arch_args(invocation.target)
-                .into_iter()
-                .map(OsString::from)
-                .collect()
+    let preprocessing_result: Result<Vec<PathBuf>, String> =
+        if invocation.internal_cpp {
+            internal_preprocess(InternalPreprocessInvocation {
+                src: &actual_src,
+                from_stdin: invocation.src == "-",
+                output: &output,
+                include_paths: invocation.include_paths,
+                macro_includes: invocation.macro_includes,
+                forced_includes: invocation.forced_includes,
+                defines: invocation.defines,
+                undefs: invocation.undefs,
+                target: invocation.target,
+                user_dependencies_only: invocation.dependency_options.user_only,
+                missing_headers_generated: invocation.dependency_options.missing_headers_generated,
+                dump_macros: invocation.dump_macros,
+                suppress_preprocessed_output: invocation.suppress_preprocessed_output,
+                trace_includes: invocation.trace_includes,
+                line_markers: invocation.line_markers,
+            })
         } else {
-            Vec::new()
+            (|| -> Result<Vec<PathBuf>, String> {
+                let dependency_path = if invocation.dependency_options.emit
+                    || invocation.dependency_options.side_effect
+                {
+                    Some(temp_path_for(&actual_src, invocation.index, "deps")?)
+                } else {
+                    None
+                };
+                let _dependency_guard = dependency_path.as_ref().map(tempfile::TempFile::new);
+                let mut args: Vec<OsString> = if Target::host().os == TargetOs::MacOs {
+                    gcc_arch_args(invocation.target)
+                        .into_iter()
+                        .map(OsString::from)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                args.push(OsString::from("-U__SIZEOF_LONG_DOUBLE__"));
+                args.push(OsString::from(format!(
+                    "-D__SIZEOF_LONG_DOUBLE__={}",
+                    invocation.target.long_double_size()
+                )));
+                args.extend(external_cpp_target_macro_args(invocation.target));
+                args.extend(
+                    invocation.include_paths.quote.iter().flat_map(|dir| {
+                        [OsString::from("-iquote"), dir.as_os_str().to_os_string()]
+                    }),
+                );
+                args.extend(
+                    invocation
+                        .include_paths
+                        .user
+                        .iter()
+                        .flat_map(|dir| [OsString::from("-I"), dir.as_os_str().to_os_string()]),
+                );
+                args.extend(
+                    invocation.include_paths.system.iter().flat_map(|dir| {
+                        [OsString::from("-isystem"), dir.as_os_str().to_os_string()]
+                    }),
+                );
+                args.extend(invocation.include_paths.after.iter().flat_map(|dir| {
+                    [OsString::from("-idirafter"), dir.as_os_str().to_os_string()]
+                }));
+                args.extend(invocation.macro_includes.iter().flat_map(|path| {
+                    [OsString::from("-imacros"), path.as_os_str().to_os_string()]
+                }));
+                args.extend(invocation.forced_includes.iter().flat_map(|path| {
+                    [OsString::from("-include"), path.as_os_str().to_os_string()]
+                }));
+                if !invocation.include_paths.use_standard_system {
+                    args.push(OsString::from("-nostdinc"));
+                }
+                if let Some(sysroot) = invocation.sysroot {
+                    args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
+                }
+                args.extend(invocation.extra_preprocessor_args.iter().cloned());
+                args.extend(
+                    invocation
+                        .defines
+                        .iter()
+                        .flat_map(|define| [OsString::from("-D"), OsString::from(define)]),
+                );
+                args.extend(
+                    invocation
+                        .undefs
+                        .iter()
+                        .flat_map(|undef| [OsString::from("-U"), OsString::from(undef)]),
+                );
+                args.push(OsString::from("-E"));
+                if let Some(path) = &dependency_path {
+                    let dep_flag = match (
+                        invocation.dependency_options.emit,
+                        invocation.dependency_options.user_only,
+                    ) {
+                        (true, true) => "-MM",
+                        (true, false) => "-M",
+                        (false, true) => "-MMD",
+                        (false, false) => "-MD",
+                    };
+                    args.extend([
+                        OsString::from(dep_flag),
+                        OsString::from("-MF"),
+                        OsString::from(path),
+                        OsString::from("-MT"),
+                        OsString::from("__rnqcc_dependency_target__"),
+                    ]);
+                    if invocation.dependency_options.missing_headers_generated {
+                        args.push(OsString::from("-MG"));
+                    }
+                }
+                if !invocation.line_markers {
+                    args.push(OsString::from("-P"));
+                }
+                if invocation.dump_macros {
+                    if invocation.suppress_preprocessed_output {
+                        args.push(OsString::from("-dM"));
+                    } else {
+                        args.push(OsString::from("-dD"));
+                    }
+                }
+                if invocation.trace_includes {
+                    args.push(OsString::from("-H"));
+                }
+                if invocation.language == Some("c") {
+                    args.extend([OsString::from("-x"), OsString::from("c")]);
+                }
+                args.extend([
+                    OsString::from(if invocation.src == "-" {
+                        "-"
+                    } else {
+                        actual_src.as_str()
+                    }),
+                    OsString::from("-o"),
+                    OsString::from(output.as_str()),
+                ]);
+                let stdin = if invocation.src == "-" {
+                    Some(
+                        std::fs::File::open(&actual_src)
+                            .map_err(|err| format!("could not read {}: {}", actual_src, err))?,
+                    )
+                } else {
+                    None
+                };
+                run_command_with_stdin(invocation.cc, args, stdin).and_then(|()| {
+                    if let Some(path) = &dependency_path {
+                        let contents = std::fs::read_to_string(path).map_err(|err| {
+                            format!("could not read dependency output {path}: {err}")
+                        })?;
+                        parse_external_dependencies(&contents)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            })()
         };
-        args.push(OsString::from("-U__SIZEOF_LONG_DOUBLE__"));
-        args.push(OsString::from(format!(
-            "-D__SIZEOF_LONG_DOUBLE__={}",
-            invocation.target.long_double_size()
-        )));
-        args.extend(external_cpp_target_macro_args(invocation.target));
-        args.extend(
-            invocation
-                .include_paths
-                .quote
-                .iter()
-                .flat_map(|dir| [OsString::from("-iquote"), dir.as_os_str().to_os_string()]),
-        );
-        args.extend(
-            invocation
-                .include_paths
-                .user
-                .iter()
-                .flat_map(|dir| [OsString::from("-I"), dir.as_os_str().to_os_string()]),
-        );
-        args.extend(
-            invocation
-                .include_paths
-                .system
-                .iter()
-                .flat_map(|dir| [OsString::from("-isystem"), dir.as_os_str().to_os_string()]),
-        );
-        args.extend(
-            invocation
-                .include_paths
-                .after
-                .iter()
-                .flat_map(|dir| [OsString::from("-idirafter"), dir.as_os_str().to_os_string()]),
-        );
-        args.extend(
-            invocation
-                .macro_includes
-                .iter()
-                .flat_map(|path| [OsString::from("-imacros"), path.as_os_str().to_os_string()]),
-        );
-        args.extend(
-            invocation
-                .forced_includes
-                .iter()
-                .flat_map(|path| [OsString::from("-include"), path.as_os_str().to_os_string()]),
-        );
-        if !invocation.include_paths.use_standard_system {
-            args.push(OsString::from("-nostdinc"));
-        }
-        if let Some(sysroot) = invocation.sysroot {
-            args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
-        }
-        args.extend(invocation.extra_preprocessor_args.iter().cloned());
-        args.extend(
-            invocation
-                .defines
-                .iter()
-                .flat_map(|define| [OsString::from("-D"), OsString::from(define)]),
-        );
-        args.extend(
-            invocation
-                .undefs
-                .iter()
-                .flat_map(|undef| [OsString::from("-U"), OsString::from(undef)]),
-        );
-        args.push(OsString::from("-E"));
-        if !invocation.line_markers {
-            args.push(OsString::from("-P"));
-        }
-        if invocation.dump_macros {
-            if invocation.suppress_preprocessed_output {
-                args.push(OsString::from("-dM"));
-            } else {
-                args.push(OsString::from("-dD"));
-            }
-        }
-        if invocation.trace_includes {
-            args.push(OsString::from("-H"));
-        }
-        if invocation.language == Some("c") {
-            args.extend([OsString::from("-x"), OsString::from("c")]);
-        }
-        args.extend([
-            OsString::from(actual_src.as_str()),
-            OsString::from("-o"),
-            OsString::from(output.as_str()),
-        ]);
-        run_command(invocation.cc, args).map(|()| Vec::new())
-    };
     drop(stdin_temp_guard);
     let dependencies = match preprocessing_result {
         Ok(dependencies) => dependencies,
@@ -5803,6 +6227,21 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_external_make_dependencies_with_escaping() {
+        let paths =
+            parse_external_dependencies("target: source\\ file.c dir/a\\#b$$c\\ d.h \\\n next.h\n")
+                .unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("source file.c"),
+                PathBuf::from("dir/a#b$c d.h"),
+                PathBuf::from("next.h")
+            ]
+        );
+    }
 
     #[test]
     fn date_conversion_handles_extreme_epoch_values() {
@@ -5891,6 +6330,47 @@ mod tests {
     }
 
     #[test]
+    fn if_character_constants_decode_numeric_escapes() -> Result<(), String> {
+        let macros = HashMap::new();
+        for expression in [
+            r"'\101' == 65",
+            r"'\x41' == 65",
+            r"'\012' == 10",
+            r"'\x7f' == 127",
+        ] {
+            assert!(
+                IfExprParser::new(expression, &macros).parse()?.truth(),
+                "{expression}"
+            );
+        }
+        let err = IfExprParser::new(r"'\x'", &macros).parse().err().unwrap();
+        assert!(err.contains("expected hexadecimal digits"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn if_character_constants_validate_universal_escapes() -> Result<(), String> {
+        let macros = HashMap::new();
+        for expression in [r"u'\u1234' == 0x1234", r"U'\U0001f600' == 0x1f600"] {
+            assert!(
+                IfExprParser::new(expression, &macros).parse()?.truth(),
+                "{expression}"
+            );
+        }
+        for expression in [r"u'\u12'", r"U'\U00110000'", r"u'\ud800'"] {
+            let err = IfExprParser::new(expression, &macros)
+                .parse()
+                .err()
+                .unwrap();
+            assert!(
+                err.contains("universal character escape"),
+                "{expression}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn processes_pragma_macro_push_and_pop() -> Result<(), String> {
         let (expanded, pragmas) =
             process_pragma_operators_located(r#"_Pragma("push_macro(\"X\")") X"#)
@@ -5914,6 +6394,7 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
             system_header_files: &mut system_header_files,
@@ -6029,6 +6510,7 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
             system_header_files: &mut system_header_files,
@@ -6066,6 +6548,7 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
             system_header_files: &mut system_header_files,

@@ -530,21 +530,25 @@ fn emit_load_tls_address(
             Ok(())
         }
         TargetOs::MacOs => {
+            // The TLV thunk preserves everything except x0, but this sequence
+            // itself uses x0/x8, which may hold live call arguments or the
+            // indirect-result pointer, so save them along with the scratch set.
+            writeln!(w, "\tstp x0, x8, [sp, #-80]!")?;
+            writeln!(w, "\tstp x9, x10, [sp, #16]")?;
+            writeln!(w, "\tstp x11, x12, [sp, #32]")?;
+            writeln!(w, "\tstp x13, x14, [sp, #48]")?;
+            writeln!(w, "\tstp x15, x30, [sp, #64]")?;
             writeln!(w, "\tadrp x0, {}@TLVPPAGE", label)?;
             writeln!(w, "\tldr x0, [x0, {}@TLVPPAGEOFF]", label)?;
             writeln!(w, "\tldr x8, [x0]")?;
-            writeln!(w, "\tstp x9, x10, [sp, #-64]!")?;
-            writeln!(w, "\tstp x11, x12, [sp, #16]")?;
-            writeln!(w, "\tstp x13, x14, [sp, #32]")?;
-            writeln!(w, "\tstp x15, x30, [sp, #48]")?;
             writeln!(w, "\tblr x8")?;
-            writeln!(w, "\tldp x11, x12, [sp, #16]")?;
-            writeln!(w, "\tldp x13, x14, [sp, #32]")?;
-            writeln!(w, "\tldp x15, x30, [sp, #48]")?;
-            writeln!(w, "\tldp x9, x10, [sp], #64")?;
-            if dst_reg != "x0" {
-                writeln!(w, "\tmov {}, x0", dst_reg)?;
-            }
+            writeln!(w, "\tmov x17, x0")?;
+            writeln!(w, "\tldp x9, x10, [sp, #16]")?;
+            writeln!(w, "\tldp x11, x12, [sp, #32]")?;
+            writeln!(w, "\tldp x13, x14, [sp, #48]")?;
+            writeln!(w, "\tldp x15, x30, [sp, #64]")?;
+            writeln!(w, "\tldp x0, x8, [sp], #80")?;
+            writeln!(w, "\tmov {}, x17", dst_reg)?;
             if offset != 0 {
                 emit_load_immediate(w, AsmType::Quadword, "x17", offset as i64)?;
                 writeln!(w, "\tadd {}, {}, x17", dst_reg, dst_reg)?;
@@ -1930,10 +1934,6 @@ fn emit_cmp(
             let dst_reg = load_operand(w, target, ty, dst, Reg::R10)?;
             return writeln!(w, "\tfcmp {}, #0.0", dst_reg);
         }
-        if matches!(dst, AsmOperand::Imm(0)) {
-            let src_reg = load_operand(w, target, ty, src, Reg::R10)?;
-            return writeln!(w, "\tfcmp {}, #0.0", src_reg);
-        }
         let dst_reg = load_operand(w, target, ty, dst, Reg::R10)?;
         let src_reg = load_operand(w, target, ty, src, Reg::R11)?;
         return writeln!(w, "\tfcmp {}, {}", dst_reg, src_reg);
@@ -2193,37 +2193,68 @@ fn emit_add_ptr(
     scale: i64,
     dst: &AsmOperand,
 ) -> std::io::Result<()> {
-    let ptr_reg = load_operand(w, target, AsmType::Quadword, ptr, Reg::R10)?;
+    // Never modify a source register in place: with register allocation the
+    // pointer operand may stay live after this instruction.
+    let ptr_src = load_operand(w, target, AsmType::Quadword, ptr, Reg::R10)?;
+    let work = match dst {
+        AsmOperand::Reg(reg) => reg_name(*reg, AsmType::Quadword)?,
+        _ => reg_name(Reg::R10, AsmType::Quadword)?,
+    };
+    let finish = |w: &mut dyn Write| -> std::io::Result<()> {
+        if matches!(dst, AsmOperand::Reg(_)) {
+            Ok(())
+        } else {
+            store_operand(w, target, AsmType::Quadword, work, dst)
+        }
+    };
     if let AsmOperand::Imm(index) = index {
         let offset = index.wrapping_mul(scale);
         if offset == 0 {
-            return store_operand(w, target, AsmType::Quadword, ptr_reg, dst);
+            if work != ptr_src {
+                writeln!(w, "\tmov {}, {}", work, ptr_src)?;
+            }
+            return finish(w);
         }
         if let Ok(offset) = i32::try_from(offset) {
             if offset != i32::MIN {
-                emit_add_immediate(w, ptr_reg, offset)?;
-                return store_operand(w, target, AsmType::Quadword, ptr_reg, dst);
+                if offset.unsigned_abs() < 4096 {
+                    let op = if offset < 0 { "sub" } else { "add" };
+                    writeln!(
+                        w,
+                        "\t{} {}, {}, #{}",
+                        op,
+                        work,
+                        ptr_src,
+                        offset.unsigned_abs()
+                    )?;
+                } else {
+                    if work != ptr_src {
+                        writeln!(w, "\tmov {}, {}", work, ptr_src)?;
+                    }
+                    emit_add_immediate(w, work, offset)?;
+                }
+                return finish(w);
             }
         }
         emit_load_immediate(w, AsmType::Quadword, "x11", offset)?;
-        writeln!(w, "\tadd {}, {}, x11", ptr_reg, ptr_reg)?;
-        return store_operand(w, target, AsmType::Quadword, ptr_reg, dst);
+        writeln!(w, "\tadd {}, {}, x11", work, ptr_src)?;
+        return finish(w);
     }
 
     let index_reg = load_operand(w, target, AsmType::Quadword, index, Reg::R11)?;
     if scale == 1 {
-        writeln!(w, "\tadd {}, {}, {}", ptr_reg, ptr_reg, index_reg)?;
+        writeln!(w, "\tadd {}, {}, {}", work, ptr_src, index_reg)?;
     } else if let Some(shift) = scaled_add_shift(scale) {
         writeln!(
             w,
             "\tadd {}, {}, {}, lsl #{}",
-            ptr_reg, ptr_reg, index_reg, shift
+            work, ptr_src, index_reg, shift
         )?;
     } else {
         emit_load_immediate(w, AsmType::Quadword, "x11", scale)?;
-        writeln!(w, "\tmadd {}, {}, x11, {}", ptr_reg, index_reg, ptr_reg)?;
+        writeln!(w, "\tmadd {}, {}, x11, {}", work, index_reg, ptr_src)?;
     }
-    store_operand(w, target, AsmType::Quadword, ptr_reg, dst)
+    finish(w)
 }
 
 fn emit_extract(
@@ -2423,16 +2454,29 @@ fn emit_remainder(
     if remainder_is_trivially_zero(ty, is_unsigned, right) {
         return store_operand(w, target, ty, zero_register_for_type(ty)?, dst);
     }
+    // `left` may live in an allocated register that is still needed after this
+    // instruction, so results are written to `work`, never back into `left_reg`.
     let left_reg = load_operand(w, target, ty, left, Reg::R10)?;
+    let work = match dst {
+        AsmOperand::Reg(reg) => reg_name(*reg, ty)?,
+        _ => reg_name(Reg::R10, ty)?,
+    };
+    let finish = |w: &mut dyn Write| -> std::io::Result<()> {
+        if matches!(dst, AsmOperand::Reg(_)) {
+            Ok(())
+        } else {
+            store_operand(w, target, ty, work, dst)
+        }
+    };
     if is_unsigned {
         if let Some(mask) = unsigned_remainder_power_of_two_mask(ty, right) {
             if mask == 0 {
                 let zero = zero_register_for_type(ty)?;
-                writeln!(w, "\tmov {}, {}", left_reg, zero)?;
+                writeln!(w, "\tmov {}, {}", work, zero)?;
             } else {
-                writeln!(w, "\tand {}, {}, #{}", left_reg, left_reg, mask)?;
+                writeln!(w, "\tand {}, {}, #{}", work, left_reg, mask)?;
             }
-            return store_operand(w, target, ty, left_reg, dst);
+            return finish(w);
         }
     }
     if !is_unsigned {
@@ -2449,8 +2493,8 @@ fn emit_remainder(
                 amount,
             )?;
             writeln!(w, "\tlsl {}, {}, #{}", quotient_reg, quotient_reg, amount)?;
-            writeln!(w, "\tsub {}, {}, {}", left_reg, left_reg, quotient_reg)?;
-            return store_operand(w, target, ty, left_reg, dst);
+            writeln!(w, "\tsub {}, {}, {}", work, left_reg, quotient_reg)?;
+            return finish(w);
         }
     }
     let right_reg = load_operand(w, target, ty, right, Reg::R11)?;
@@ -2464,9 +2508,9 @@ fn emit_remainder(
     writeln!(
         w,
         "\tmsub {}, {}, {}, {}",
-        left_reg, quotient_reg, right_reg, left_reg
+        work, quotient_reg, right_reg, left_reg
     )?;
-    store_operand(w, target, ty, left_reg, dst)
+    finish(w)
 }
 
 fn remainder_is_trivially_zero(ty: AsmType, is_unsigned: bool, right: &AsmOperand) -> bool {
@@ -2961,6 +3005,33 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, target: &Target) -> std
             .iter()
             .all(|init| matches!(init, StaticInit::ZeroInit(_)));
 
+    if target.os == TargetOs::MacOs {
+        if let Some(function) = sv.name.strip_prefix("__rnqcc_dtor_") {
+            // dyld ignores __mod_term_func, so register through atexit from a
+            // constructor stub instead.
+            let function = target.show_symbol(function);
+            let stub = target.show_symbol(&format!("__rnqcc_dtor_stub_{}", &sv.name[13..]));
+            writeln!(w, "\t.text")?;
+            writeln!(w, "\t.p2align 2")?;
+            writeln!(w, "{stub}:")?;
+            writeln!(w, "\tadrp x0, {function}@PAGE")?;
+            writeln!(w, "\tadd x0, x0, {function}@PAGEOFF")?;
+            writeln!(w, "\tb _atexit")?;
+            writeln!(w, "\t.section __DATA,__mod_init_func,mod_init_funcs")?;
+            writeln!(w, "\t.balign 8")?;
+            writeln!(w, "\t.quad {stub}")?;
+            return Ok(());
+        }
+    }
+    if let Some(section) = super::super::common::init_function_section(&sv.name, target) {
+        writeln!(w, "{section}")?;
+        writeln!(w, "\t.balign 8")?;
+        for init in &sv.init_values {
+            emit_static_init(w, init, target)?;
+        }
+        return Ok(());
+    }
+
     if sv.thread_local && target.os == TargetOs::Linux {
         if all_zero {
             writeln!(w, "\t.section .tbss,\"awT\",@nobits")?;
@@ -3043,10 +3114,27 @@ fn emit_stack_note(w: &mut dyn Write, target: &Target) -> std::io::Result<()> {
 pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::io::Result<()> {
     let file = std::fs::File::create(assembly_file)?;
     let mut file = std::io::BufWriter::new(file);
+    let defined = crate::backend::common::defined_symbols(program);
+    let mut weak_definition_on_macho = false;
+    for item in &program.top_level {
+        if let AsmTopLevel::StaticVar(sv) = item {
+            if let Some(directive) =
+                crate::backend::common::weak_symbol_directive(&sv.name, &defined, target)
+            {
+                file.write_all(directive.as_bytes())?;
+                weak_definition_on_macho |= directive.starts_with("\t.weak_definition");
+            }
+        }
+    }
     for item in &program.top_level {
         match item {
             AsmTopLevel::Function(function) => emit_function(&mut file, function, target)?,
-            AsmTopLevel::StaticVar(sv) => emit_static_var(&mut file, sv, target)?,
+            AsmTopLevel::StaticVar(sv) => {
+                // Weak markers were emitted ahead of the definitions.
+                if !sv.name.starts_with("__rnqcc_weak_") {
+                    emit_static_var(&mut file, sv, target)?;
+                }
+            }
             AsmTopLevel::StaticConstant(sc) => emit_static_constant(&mut file, sc, target)?,
             AsmTopLevel::Alias {
                 name,
@@ -3055,6 +3143,10 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::
         }
     }
     emit_stack_note(&mut file, target)?;
+    if weak_definition_on_macho {
+        // Lets ld64 coalesce or drop an individual weak definition.
+        writeln!(file, "\t.subsections_via_symbols")?;
+    }
     file.flush()
 }
 
@@ -3806,6 +3898,24 @@ mod tests {
         let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
 
         assert_eq!(asm, "\tfcmp d0, #0.0\n");
+        Ok(())
+    }
+
+    #[test]
+    fn float_zero_left_comparison_keeps_operand_order() -> Result<(), String> {
+        let mut out = Vec::new();
+        emit_instruction(
+            &mut out,
+            &AsmInstr::Cmp(
+                AsmType::Double,
+                AsmOperand::Xmm(XmmReg::XMM0),
+                AsmOperand::Imm(0),
+            ),
+            &Target::aarch64_linux(),
+        )
+        .map_err(|err| err.to_string())?;
+        let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
+        assert!(asm.contains("fcmp d9, d0"), "{asm}");
         Ok(())
     }
 

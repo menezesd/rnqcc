@@ -1972,7 +1972,9 @@ fn asm_type_for_val(val: &TackyVal, types: &IndexMap<String, CType>) -> Result<A
         TackyVal::Int128Constant(_) | TackyVal::UInt128Constant(_) => Ok(AsmType::Octword),
         TackyVal::DoubleConstant(_) => Ok(AsmType::Double),
         TackyVal::Var(name) => match types.get(name).copied().unwrap_or(CType::Int) {
-            CType::Char | CType::SChar | CType::UChar | CType::Bool => Ok(AsmType::Byte),
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => {
+                Ok(AsmType::Byte)
+            }
             CType::Short | CType::UShort => Ok(AsmType::Word),
             CType::Int | CType::UInt => Ok(AsmType::Longword),
             CType::Long | CType::ULong | CType::Pointer => Ok(AsmType::Quadword),
@@ -2490,6 +2492,138 @@ fn move_return_regs_to_struct(
     Ok(())
 }
 
+fn safe_comparison_branch_destinations(
+    function: &TackyFunction,
+    global_vars: &HashSet<String>,
+) -> HashSet<String> {
+    // Address-taking counts as a use, so a result whose address is taken
+    // cannot have the single use required for fusion.  Globals are excluded
+    // separately because their writes are externally observable.
+    // Only comparison results immediately followed by their branch can be
+    // fused.  Counting every temporary is costly in very large functions.
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for pair in function.body.windows(2) {
+        if let [TackyInstr::Binary {
+            op,
+            dst: TackyVal::Var(name),
+            ..
+        }, TackyInstr::JumpIfZero(TackyVal::Var(test), _)
+        | TackyInstr::JumpIfNotZero(TackyVal::Var(test), _)] = pair
+        {
+            if name == test && convert_comparison_op(op, false).is_some() {
+                uses.insert(name.as_str(), 0);
+            }
+        }
+    }
+    for instr in &function.body {
+        crate::optimize::for_each_instr_source_var(instr, |name| {
+            if let Some(count) = uses.get_mut(name) {
+                *count += 1;
+            }
+        });
+    }
+    uses.into_iter()
+        .filter(|(name, count)| *count == 1 && !global_vars.contains(*name))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// Live intervals (first and last instruction index) of compiler temporaries
+/// that are defined and fully consumed inside one basic block, so their stack
+/// slots can be shared with other temporaries whose intervals do not overlap.
+fn shareable_temp_intervals(
+    function: &TackyFunction,
+    types: &IndexMap<String, CType>,
+    array_sizes: &IndexMap<String, usize>,
+    var_struct_tags: &HashMap<String, String>,
+    global_vars: &HashSet<String>,
+) -> HashMap<String, (usize, usize)> {
+    use crate::optimize::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
+
+    #[derive(Clone, Copy)]
+    struct Span {
+        first: usize,
+        last: usize,
+        block: usize,
+        valid: bool,
+    }
+
+    let aliased = crate::backend::common::compute_aliased(&function.body, global_vars);
+    let mut spans: HashMap<String, Span> = HashMap::new();
+    let mut block = 0usize;
+    for (index, instr) in function.body.iter().enumerate() {
+        match instr {
+            TackyInstr::Label(_) | TackyInstr::BuiltinSetjmp { .. } => block += 1,
+            _ => {}
+        }
+        let mut events: Vec<(String, bool)> = Vec::new();
+        for_each_instr_source_var(instr, |name| events.push((name.to_string(), false)));
+        for_each_instr_defined_var(instr, |name| events.push((name.to_string(), true)));
+        for (name, is_def) in events {
+            if !name.starts_with("__rnqcc_tmp.") {
+                continue;
+            }
+            spans
+                .entry(name)
+                .and_modify(|span| {
+                    span.last = index;
+                    if span.block != block {
+                        span.valid = false;
+                    }
+                })
+                .or_insert(Span {
+                    first: index,
+                    last: index,
+                    block,
+                    // The value must be produced before it is read.
+                    valid: is_def,
+                });
+        }
+        if matches!(
+            instr,
+            TackyInstr::Jump(_)
+                | TackyInstr::NonlocalJump(_)
+                | TackyInstr::JumpIfZero(..)
+                | TackyInstr::JumpIfNotZero(..)
+                | TackyInstr::JumpIndirect(_)
+                | TackyInstr::Return(_)
+                | TackyInstr::BuiltinLongjmp { .. }
+                | TackyInstr::BuiltinSetjmp { .. }
+                | TackyInstr::Unreachable
+        ) {
+            block += 1;
+        }
+    }
+    spans
+        .into_iter()
+        .filter(|(name, span)| {
+            span.valid
+                && !aliased.contains(name)
+                && !global_vars.contains(name)
+                && !array_sizes.contains_key(name)
+                && !var_struct_tags.contains_key(name)
+                && matches!(
+                    types.get(name).copied().unwrap_or(CType::Int),
+                    CType::Char
+                        | CType::SChar
+                        | CType::UnsignedPlainChar
+                        | CType::UChar
+                        | CType::Bool
+                        | CType::Short
+                        | CType::UShort
+                        | CType::Int
+                        | CType::UInt
+                        | CType::Long
+                        | CType::ULong
+                        | CType::Pointer
+                        | CType::Float
+                        | CType::Double
+                )
+        })
+        .map(|(name, span)| (name, (span.first, span.last)))
+        .collect()
+}
+
 fn collect_stack_slots(
     function: &TackyFunction,
     types: &IndexMap<String, CType>,
@@ -2510,6 +2644,7 @@ fn collect_stack_slots(
         collect_name(name, &mut vars, &mut seen_vars, global_vars);
     }
 
+    let safe_fused_destinations = safe_comparison_branch_destinations(function, global_vars);
     let mut body_iter = function.body.iter().peekable();
     while let Some(instr) = body_iter.next() {
         let next_instr = body_iter.peek().copied();
@@ -2520,7 +2655,17 @@ fn collect_stack_slots(
             dst,
         } = instr
         {
-            if fused_comparison_branch(op, left, right, dst, next_instr, types).is_some() {
+            if fused_comparison_branch(
+                op,
+                left,
+                right,
+                dst,
+                next_instr,
+                types,
+                &safe_fused_destinations,
+            )
+            .is_some()
+            {
                 collect_var(left, &mut vars, &mut seen_vars, global_vars);
                 collect_var(right, &mut vars, &mut seen_vars, global_vars);
                 body_iter.next();
@@ -2670,7 +2815,19 @@ fn collect_stack_slots(
     let mut slots = HashMap::with_capacity(vars.len());
     let mut large_locals = Vec::with_capacity(vars.len());
     let mut offset = 0i32;
+    let shareable = if std::env::var("RNQCC_NO_SLOT_SHARING").is_ok() {
+        HashMap::new()
+    } else {
+        shareable_temp_intervals(function, types, array_sizes, var_struct_tags, global_vars)
+    };
+    let mut shared_vars: Vec<(String, usize, usize)> = Vec::new();
     for var in vars {
+        if let Some(&(first, last)) = shareable.get(&var) {
+            if !alignments.contains_key(&var) {
+                shared_vars.push((var, first, last));
+                continue;
+            }
+        }
         let size =
             if let Some(size) = aggregate_size(&var, array_sizes, var_struct_tags, struct_defs) {
                 if size > i32::MAX as usize {
@@ -2691,7 +2848,11 @@ fn collect_stack_slots(
                 }
             } else {
                 match types.get(&var).copied().unwrap_or(CType::Int) {
-                    CType::Char | CType::SChar | CType::UChar | CType::Bool => 1,
+                    CType::Char
+                    | CType::SChar
+                    | CType::UnsignedPlainChar
+                    | CType::UChar
+                    | CType::Bool => 1,
                     CType::Short | CType::UShort => 2,
                     CType::Int | CType::UInt => 4,
                     CType::Float => 4,
@@ -2720,6 +2881,47 @@ fn collect_stack_slots(
         offset = offset
             .checked_add(size.max(MIN_STACK_SLOT_SIZE))
             .ok_or_else(|| "AArch64 stack frame size overflow".to_string())?;
+    }
+
+    // Temporaries with disjoint live intervals and the same slot geometry
+    // reuse one stack slot.
+    shared_vars.sort_by_key(|(_, first, _)| *first);
+    let mut active: Vec<(usize, i32, (i32, i32))> = Vec::new();
+    let mut free: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
+    for (var, first, last) in shared_vars {
+        let size = match types.get(&var).copied().unwrap_or(CType::Int) {
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => 1,
+            CType::Short | CType::UShort => 2,
+            CType::Int | CType::UInt | CType::Float => 4,
+            _ => 8,
+        };
+        let slot_size = size.max(MIN_STACK_SLOT_SIZE);
+        let slot_align = if size >= STACK_SLOT_SIZE {
+            STACK_SLOT_SIZE
+        } else {
+            MIN_STACK_SLOT_SIZE
+        };
+        let key = (slot_size, slot_align);
+        active.retain(|&(end, slot_offset, slot_key)| {
+            if end < first {
+                free.entry(slot_key).or_default().push(slot_offset);
+                false
+            } else {
+                true
+            }
+        });
+        let slot_offset = if let Some(slot_offset) = free.entry(key).or_default().pop() {
+            slot_offset
+        } else {
+            offset = align_to(offset, slot_align)?;
+            let slot_offset = offset;
+            offset = offset
+                .checked_add(slot_size)
+                .ok_or_else(|| "AArch64 stack frame size overflow".to_string())?;
+            slot_offset
+        };
+        slots.insert(var, slot_offset);
+        active.push((last, slot_offset, key));
     }
 
     Ok(StackLayout {
@@ -2903,6 +3105,31 @@ fn convert_comparison_op(op: &TackyBinaryOp, is_unsigned: bool) -> Option<CondCo
     }
 }
 
+fn comparison_condition(
+    op: &TackyBinaryOp,
+    left: &TackyVal,
+    right: &TackyVal,
+    types: &IndexMap<String, CType>,
+) -> Option<CondCode> {
+    let floating = [left, right].iter().any(|value| {
+        matches!(
+            asm_type_for_val(value, types),
+            Ok(AsmType::Float | AsmType::Double)
+        )
+    });
+    if floating {
+        // FCMP sets C and V for unordered operands.  LO/LS exclude NaN
+        // for < and <=; GT/GE already exclude it for > and >=.
+        match op {
+            TackyBinaryOp::LessThan => Some(CondCode::B),
+            TackyBinaryOp::LessEqual => Some(CondCode::BE),
+            _ => convert_comparison_op(op, false),
+        }
+    } else {
+        convert_comparison_op(op, is_unsigned_comparison_val(left, types))
+    }
+}
+
 fn fused_comparison_branch(
     op: &TackyBinaryOp,
     left: &TackyVal,
@@ -2910,7 +3137,14 @@ fn fused_comparison_branch(
     dst: &TackyVal,
     next: Option<&TackyInstr>,
     types: &IndexMap<String, CType>,
+    safe_destinations: &HashSet<String>,
 ) -> Option<(CondCode, String)> {
+    let TackyVal::Var(name) = dst else {
+        return None;
+    };
+    if !safe_destinations.contains(name) {
+        return None;
+    }
     let left_ty = asm_type_for_val(left, types).ok()?;
     let right_ty = asm_type_for_val(right, types).ok()?;
     if matches!(left_ty, AsmType::Octword | AsmType::LongDouble)
@@ -2918,7 +3152,7 @@ fn fused_comparison_branch(
     {
         return None;
     }
-    let cc = convert_comparison_op(op, is_unsigned_comparison_val(left, types))?;
+    let cc = comparison_condition(op, left, right, types)?;
     match next? {
         TackyInstr::JumpIfZero(value, label) if value == dst => {
             Some((invert_condition(&cc), label.clone()))
@@ -2967,15 +3201,14 @@ fn is_unsigned_comparison_val(val: &TackyVal, types: &IndexMap<String, CType>) -
     }
 }
 
+/// Byte and halfword values stay in memory: their loads perform the
+/// sign/zero extension that register-to-register moves and compares would
+/// otherwise have to reproduce.
 fn is_aarch64_register_candidate_type(ctype: CType) -> bool {
     matches!(
         ctype,
-        CType::Char
-            | CType::SChar
-            | CType::UChar
-            | CType::Bool
-            | CType::Short
-            | CType::UShort
+        CType::Float
+            | CType::Double
             | CType::Int
             | CType::UInt
             | CType::Long
@@ -2984,14 +3217,26 @@ fn is_aarch64_register_candidate_type(ctype: CType) -> bool {
     )
 }
 
-fn aarch64_register_allocation_enabled_value(value: &str) -> bool {
-    matches!(value, "1" | "true" | "on" | "yes")
+/// Register allocation mode from `RNQCC_AARCH64_REGALLOC`: unset or `all`
+/// allocates temporaries and named scalars, `temps` only compiler temporaries,
+/// and `0`/`off` keeps every value in its stack slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aarch64RegAllocMode {
+    Off,
+    TempsOnly,
+    All,
 }
 
-fn aarch64_register_allocation_enabled() -> bool {
-    std::env::var("RNQCC_AARCH64_REGALLOC")
-        .map(|value| aarch64_register_allocation_enabled_value(&value))
-        .unwrap_or(false)
+fn aarch64_register_allocation_mode_value(value: Option<&str>) -> Aarch64RegAllocMode {
+    match value {
+        Some("0" | "off" | "false" | "no") => Aarch64RegAllocMode::Off,
+        Some("1" | "temps") => Aarch64RegAllocMode::TempsOnly,
+        _ => Aarch64RegAllocMode::All,
+    }
+}
+
+fn aarch64_register_allocation_mode() -> Aarch64RegAllocMode {
+    aarch64_register_allocation_mode_value(std::env::var("RNQCC_AARCH64_REGALLOC").ok().as_deref())
 }
 
 fn compute_register_candidates(
@@ -3003,31 +3248,75 @@ fn compute_register_candidates(
     var_struct_tags: &HashMap<String, String>,
     global_vars: &HashSet<String>,
 ) -> HashSet<String> {
-    if !aarch64_register_allocation_enabled() {
+    let mode = aarch64_register_allocation_mode();
+    if mode == Aarch64RegAllocMode::Off {
         return HashSet::new();
     }
 
+    let all_vars = mode == Aarch64RegAllocMode::All;
     let mut blocked = HashSet::with_capacity(body.len());
     for instr in body {
         if let TackyInstr::FunCall {
-            name, args, dst, ..
+            name,
+            args,
+            dst,
+            stack_arg_indices,
+            memory_arg_blocks,
+            struct_arg_groups,
+            variadic,
+            hidden_return,
+            ..
         } = instr
         {
-            if let TackyVal::Var(name) = dst {
-                blocked.insert(name.clone());
-            }
             blocked.insert(name.clone());
-            for arg in args {
-                if let TackyVal::Var(name) = arg {
+            // Plain scalar calls marshal arguments through ordinary operands;
+            // anything involving aggregates, stack arguments, varargs or a
+            // hidden return buffer keeps its values in memory.
+            let simple = stack_arg_indices.is_empty()
+                && memory_arg_blocks.is_empty()
+                && struct_arg_groups.is_empty()
+                && !*variadic
+                && !*hidden_return;
+            if !simple {
+                if let TackyVal::Var(name) = dst {
                     blocked.insert(name.clone());
+                }
+                for arg in args {
+                    if let TackyVal::Var(name) = arg {
+                        blocked.insert(name.clone());
+                    }
                 }
             }
         }
     }
 
+    // Wide integers, long doubles and aggregates are lowered through direct
+    // stack-slot access, so every variable that shares an instruction with one
+    // must stay in memory.
+    let is_memory_only = |name: &str| {
+        array_sizes.contains_key(name)
+            || var_struct_tags.contains_key(name)
+            || matches!(
+                types.get(name).copied(),
+                Some(CType::Int128 | CType::UInt128 | CType::LongDouble | CType::Struct)
+            )
+    };
+    for instr in body {
+        let mut vars: Vec<String> = Vec::new();
+        crate::optimize::instr_utils::for_each_instr_defined_var(instr, |v| {
+            vars.push(v.to_string())
+        });
+        crate::optimize::instr_utils::for_each_instr_source_var(instr, |v| {
+            vars.push(v.to_string())
+        });
+        if vars.iter().any(|v| is_memory_only(v)) {
+            blocked.extend(vars);
+        }
+    }
+
     let mut candidates = HashSet::with_capacity(stack_slots.len());
     for name in stack_slots.keys() {
-        if name.starts_with("__rnqcc_tmp.")
+        if (name.starts_with("__rnqcc_tmp.") || all_vars)
             && !blocked.contains(name)
             && !aliased.contains(name)
             && !global_vars.contains(name)
@@ -3289,6 +3578,7 @@ fn convert_function(
     let global_vars = &program.global_vars;
     let thread_local_vars = &program.thread_local_vars;
     let alignments = &program.symbol_alignments;
+    let safe_fused_destinations = safe_comparison_branch_destinations(function, global_vars);
     let stack_layout = collect_stack_slots(
         function,
         types,
@@ -4302,9 +4592,7 @@ fn convert_function(
                     if let Some(ty) = scalar_computed_return_type(function.return_type, dst, types)?
                     {
                         let ret_dst = scalar_return_operand(ty);
-                        if let Some(cc) =
-                            convert_comparison_op(op, is_unsigned_comparison_val(left, types))
-                        {
+                        if let Some(cc) = comparison_condition(op, left, right, types) {
                             let cmp_ty = match (left_ty, right_ty) {
                                 (AsmType::Double, _) | (_, AsmType::Double) => AsmType::Double,
                                 (AsmType::Float, _) | (_, AsmType::Float) => AsmType::Float,
@@ -5069,11 +5357,25 @@ fn convert_function(
                     val_operand(dst_ptr, &stack_slots, global_vars)?,
                     AsmOperand::Reg(Reg::R11),
                 ));
-                instructions.push(AsmInstr::StoreIndirect(
-                    src_ty,
-                    val_operand(src, &stack_slots, global_vars)?,
-                    Reg::R11,
-                ));
+                let src_op = if src_ty == AsmType::Octword
+                    && matches!(
+                        src,
+                        TackyVal::Constant(_)
+                            | TackyVal::Int128Constant(_)
+                            | TackyVal::UInt128Constant(_)
+                    ) {
+                    emit_i128_copy_to_operand(
+                        &mut instructions,
+                        src,
+                        AsmOperand::Reg(Reg::AX),
+                        &stack_slots,
+                        global_vars,
+                    )?;
+                    AsmOperand::Reg(Reg::AX)
+                } else {
+                    val_operand(src, &stack_slots, global_vars)?
+                };
+                instructions.push(AsmInstr::StoreIndirect(src_ty, src_op, Reg::R11));
             }
             TackyInstr::CopyToOffset {
                 src,
@@ -5081,11 +5383,22 @@ fn convert_function(
                 offset,
             } => {
                 let src_ty = asm_type_for_val(src, types)?;
-                instructions.push(AsmInstr::Mov(
-                    src_ty,
-                    val_operand(src, &stack_slots, global_vars)?,
-                    stack_or_data_operand(dst_name, *offset, &stack_slots, global_vars)?,
-                ));
+                let dst = stack_or_data_operand(dst_name, *offset, &stack_slots, global_vars)?;
+                if src_ty == AsmType::Octword {
+                    emit_i128_copy_to_operand(
+                        &mut instructions,
+                        src,
+                        dst,
+                        &stack_slots,
+                        global_vars,
+                    )?;
+                } else {
+                    instructions.push(AsmInstr::Mov(
+                        src_ty,
+                        val_operand(src, &stack_slots, global_vars)?,
+                        dst,
+                    ));
+                }
             }
             TackyInstr::CopyFromOffset {
                 src_name,
@@ -5388,8 +5701,8 @@ fn convert_function(
                 }
                 instructions.push(AsmInstr::Call(
                     name.clone(),
-                    args.len(),
-                    0,
+                    gp_arg_count,
+                    fp_arg_count,
                     *indirect,
                     false,
                 ));
@@ -5506,9 +5819,15 @@ fn convert_function(
                 dst,
             } => {
                 let ty = asm_type_for_val(dst, types)?;
-                if let Some((branch_cc, label)) =
-                    fused_comparison_branch(op, left, right, dst, next_instr, types)
-                {
+                if let Some((branch_cc, label)) = fused_comparison_branch(
+                    op,
+                    left,
+                    right,
+                    dst,
+                    next_instr,
+                    types,
+                    &safe_fused_destinations,
+                ) {
                     let left_cmp_ty = asm_type_for_val(left, types)?;
                     let right_cmp_ty = asm_type_for_val(right, types)?;
                     let cmp_ty = match (left_cmp_ty, right_cmp_ty) {
@@ -5648,8 +5967,7 @@ fn convert_function(
                         op
                     ));
                 }
-                if let Some(cc) = convert_comparison_op(op, is_unsigned_comparison_val(left, types))
-                {
+                if let Some(cc) = comparison_condition(op, left, right, types) {
                     let left_cmp_ty = asm_type_for_val(left, types)?;
                     let right_cmp_ty = asm_type_for_val(right, types)?;
                     let cmp_ty = match (left_cmp_ty, right_cmp_ty) {
@@ -5943,12 +6261,23 @@ mod tests {
 
     #[test]
     fn aarch64_register_allocation_env_value_parser_is_explicit() {
-        for value in ["1", "true", "on", "yes"] {
-            assert!(aarch64_register_allocation_enabled_value(value));
+        for value in ["0", "off", "false", "no"] {
+            assert_eq!(
+                aarch64_register_allocation_mode_value(Some(value)),
+                Aarch64RegAllocMode::Off
+            );
         }
-
-        for value in ["", "0", "false", "off", "no", "TRUE", "yes "] {
-            assert!(!aarch64_register_allocation_enabled_value(value));
+        for value in ["1", "temps"] {
+            assert_eq!(
+                aarch64_register_allocation_mode_value(Some(value)),
+                Aarch64RegAllocMode::TempsOnly
+            );
+        }
+        for value in [None, Some(""), Some("all"), Some("2"), Some("on")] {
+            assert_eq!(
+                aarch64_register_allocation_mode_value(value),
+                Aarch64RegAllocMode::All
+            );
         }
     }
 
@@ -6192,6 +6521,35 @@ mod tests {
             )
         }));
         Ok(())
+    }
+
+    #[test]
+    fn comparison_branch_does_not_discard_addressed_or_global_results() {
+        let mut function = struct_function_returning();
+        let value = TackyVal::Var("result".to_string());
+        function.body = vec![
+            TackyInstr::Binary {
+                op: TackyBinaryOp::Equal,
+                left: TackyVal::Constant(1),
+                right: TackyVal::Constant(2),
+                dst: value.clone(),
+            },
+            TackyInstr::JumpIfZero(value.clone(), "end".to_string()),
+        ];
+        assert!(safe_comparison_branch_destinations(&function, &HashSet::new()).contains("result"));
+        function.body.push(TackyInstr::GetAddress {
+            src: value,
+            dst: TackyVal::Var("ptr".to_string()),
+        });
+        assert!(
+            !safe_comparison_branch_destinations(&function, &HashSet::new()).contains("result")
+        );
+        function.body.pop();
+        assert!(!safe_comparison_branch_destinations(
+            &function,
+            &HashSet::from(["result".to_string()])
+        )
+        .contains("result"));
     }
 
     #[test]

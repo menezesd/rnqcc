@@ -126,6 +126,30 @@ impl TackyGen {
         }
         if matches!(
             name.as_str(),
+            "__builtin_nan"
+                | "__builtin_nanf"
+                | "__builtin_nanl"
+                | "__builtin_nans"
+                | "__builtin_nansf"
+                | "__builtin_nansl"
+        ) && args.len() == 1
+        {
+            let ret_type = match name.as_str() {
+                "__builtin_nanf" | "__builtin_nansf" => CType::Float,
+                "__builtin_nanl" | "__builtin_nansl" => self.long_double_ctype(),
+                _ => CType::Double,
+            };
+            // The tag string only selects a NaN payload; a quiet NaN is returned.
+            let raw_nan = self.fresh_tmp(CType::Double);
+            self.emit(TackyInstr::Copy {
+                src: TackyVal::DoubleConstant(f64::NAN),
+                dst: raw_nan.clone(),
+            });
+            let dst = self.convert_to(raw_nan, CType::Double, ret_type);
+            return Ok((dst, ret_type));
+        }
+        if matches!(
+            name.as_str(),
             "__builtin_isinf" | "__builtin_isinff" | "__builtin_isinfl"
         ) && args.len() == 1
         {
@@ -476,13 +500,41 @@ impl TackyGen {
                 .insert("sprintf".to_string(), FullType::Scalar(CType::Int));
             self.func_param_full_types.insert(
                 "sprintf".to_string(),
-                vec![Self::char_pointer_type(), Self::char_pointer_type()],
+                vec![self.char_pointer_type(), self.char_pointer_type()],
             );
             let mut lowered_args = Vec::with_capacity(args.len() - 2);
             lowered_args.push(args[0].clone());
             lowered_args.push(args[3].clone());
             lowered_args.extend(args.into_iter().skip(4));
             return self.emit_function_call("sprintf".to_string(), lowered_args, false);
+        }
+        if let Some((real, keep, drop)) = match name.as_str() {
+            "__builtin___snprintf_chk" | "__builtin___vsnprintf_chk" => Some((
+                &name["__builtin___".len()..name.len() - "_chk".len()],
+                2usize,
+                2usize,
+            )),
+            "__builtin___vsprintf_chk" => Some(("vsprintf", 1, 2)),
+            "__builtin___fprintf_chk" | "__builtin___vfprintf_chk" => {
+                Some((&name["__builtin___".len()..name.len() - "_chk".len()], 1, 1))
+            }
+            "__builtin___printf_chk" | "__builtin___vprintf_chk" => {
+                Some((&name["__builtin___".len()..name.len() - "_chk".len()], 0, 1))
+            }
+            _ => None,
+        } {
+            // A fortify wrapper defined in this translation unit (glibc style
+            // `extern inline snprintf` calling `__builtin___snprintf_chk`) must
+            // not be rewritten back into a call to itself.
+            if args.len() > keep + drop
+                && !self.inline_va_arg_pack_functions.contains_key(real)
+                && self.current_function != real
+            {
+                let mut lowered_args = Vec::with_capacity(args.len() - drop);
+                lowered_args.extend(args[..keep].iter().cloned());
+                lowered_args.extend(args.into_iter().skip(keep + drop));
+                return self.emit_function_call(real.to_string(), lowered_args, false);
+            }
         }
         if name == "mempcpy" && args.len() == 3 {
             self.emit_function_call("memcpy".to_string(), args.clone(), false)?;
@@ -513,7 +565,7 @@ impl TackyGen {
                 CType::Short => Some((i16::MIN as i128, i16::MAX as i128)),
                 CType::Int => Some((i32::MIN as i128, i32::MAX as i128)),
                 CType::Long => Some((i64::MIN as i128, i64::MAX as i128)),
-                CType::UChar => Some((0, u8::MAX as i128)),
+                CType::UnsignedPlainChar | CType::UChar => Some((0, u8::MAX as i128)),
                 CType::UShort => Some((0, u16::MAX as i128)),
                 CType::UInt => Some((0, u32::MAX as i128)),
                 CType::ULong => Some((0, u64::MAX as i128)),
@@ -618,7 +670,7 @@ impl TackyGen {
                 CType::Short => Some((i16::MIN as i128, i16::MAX as i128)),
                 CType::Int => Some((i32::MIN as i128, i32::MAX as i128)),
                 CType::Long => Some((i64::MIN as i128, i64::MAX as i128)),
-                CType::UChar => Some((0, u8::MAX as i128)),
+                CType::UnsignedPlainChar | CType::UChar => Some((0, u8::MAX as i128)),
                 CType::UShort => Some((0, u16::MAX as i128)),
                 CType::UInt => Some((0, u32::MAX as i128)),
                 CType::ULong => Some((0, u64::MAX as i128)),
@@ -701,7 +753,7 @@ impl TackyGen {
                 CType::Short => Some((i16::MIN as i128, i16::MAX as i128)),
                 CType::Int => Some((i32::MIN as i128, i32::MAX as i128)),
                 CType::Long => Some((i64::MIN as i128, i64::MAX as i128)),
-                CType::UChar => Some((0, u8::MAX as i128)),
+                CType::UnsignedPlainChar | CType::UChar => Some((0, u8::MAX as i128)),
                 CType::UShort => Some((0, u16::MAX as i128)),
                 CType::UInt => Some((0, u32::MAX as i128)),
                 CType::ULong => Some((0, u64::MAX as i128)),
@@ -905,7 +957,7 @@ impl TackyGen {
                 let size = 1024 * 1024;
                 if !self.array_sizes.contains_key(&name) {
                     let ft = FullType::Array {
-                        elem: Box::new(FullType::Scalar(CType::Char)),
+                        elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                         size,
                     };
                     self.register_var(&name, ft);
@@ -925,7 +977,7 @@ impl TackyGen {
             }
             let name = self.fresh_var_name();
             let ft = FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Char)),
+                elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                 size,
             };
             self.register_var(&name, ft);
@@ -1104,7 +1156,13 @@ impl TackyGen {
                 .get(i)
                 .map(|ft| self.storage_ctype_for_full(ft))
                 .or_else(|| param_types.get(i).copied())
-                .unwrap_or_else(|| val_type.promote());
+                .unwrap_or_else(|| {
+                    if val_type == CType::Float {
+                        CType::Double
+                    } else {
+                        val_type.promote()
+                    }
+                });
             if let Some(expected_ft) = param_full_types.get(i) {
                 let context = format!("function call to {} argument {}", name, i + 1);
                 self.assert_assignable_exp_full_type(
@@ -1409,8 +1467,15 @@ impl TackyGen {
             return Ok((tmp, ret_type));
         }
 
+        let complex_abi_ft = ret_ft
+            .clone()
+            .filter(|rft| Self::complex_abi_struct_name(rft).is_some());
         let dst = if let Some(ref rft) = ret_ft {
-            let tmp = self.fresh_tmp_full(rft);
+            let abi_tag = self.complex_abi_struct_tag(rft);
+            let tmp = match abi_tag {
+                Some(tag) => self.fresh_tmp_full(&FullType::Struct(tag)),
+                None => self.fresh_tmp_full(rft),
+            };
             if let FullType::Struct(ref tag) = rft {
                 if let TackyVal::Var(ref tmp_name) = tmp {
                     if let Some(def) = self.struct_defs.get(tag) {
@@ -1419,7 +1484,7 @@ impl TackyGen {
                         self.array_sizes.insert(tmp_name.clone(), alloc_size);
                     }
                 }
-            } else if rft.is_complex() {
+            } else if rft.is_complex() && complex_abi_ft.is_none() {
                 if let TackyVal::Var(ref tmp_name) = tmp {
                     self.array_sizes
                         .insert(tmp_name.clone(), rft.byte_size_with(&self.struct_defs));
@@ -1445,6 +1510,10 @@ impl TackyGen {
             if let TackyVal::Var(ref dst_name) = dst {
                 self.ptr_info.insert(dst_name.clone(), pi);
             }
+        }
+        if let Some(complex_ft) = complex_abi_ft {
+            let complex = self.abi_struct_to_complex(dst, &complex_ft)?;
+            return Ok((complex, ret_type));
         }
         Ok((dst, ret_type))
     }
@@ -1526,7 +1595,13 @@ impl TackyGen {
                 .get(i)
                 .map(|ft| self.storage_ctype_for_full(ft))
                 .or_else(|| param_types.get(i).copied())
-                .unwrap_or_else(|| val_type.promote());
+                .unwrap_or_else(|| {
+                    if val_type == CType::Float {
+                        CType::Double
+                    } else {
+                        val_type.promote()
+                    }
+                });
             if let Some(expected_ft) = param_full_types.get(i) {
                 self.assert_assignable_exp_full_type(
                     expected_ft,
@@ -1807,7 +1882,11 @@ impl TackyGen {
             return Ok((dst, ret_type));
         }
 
-        let dst = self.fresh_tmp_full(&ret_ft);
+        let complex_abi = self.complex_abi_struct_tag(&ret_ft);
+        let dst = match complex_abi {
+            Some(ref tag) => self.fresh_tmp_full(&FullType::Struct(tag.clone())),
+            None => self.fresh_tmp_full(&ret_ft),
+        };
         if let FullType::Struct(ref tag) = ret_ft {
             if let TackyVal::Var(ref dst_name) = dst {
                 if let Some(def) = self.struct_defs.get(tag) {
@@ -1816,7 +1895,7 @@ impl TackyGen {
                     self.array_sizes.insert(dst_name.clone(), alloc_size);
                 }
             }
-        } else if ret_ft.is_complex() {
+        } else if ret_ft.is_complex() && complex_abi.is_none() {
             if let TackyVal::Var(ref dst_name) = dst {
                 self.array_sizes
                     .insert(dst_name.clone(), ret_ft.byte_size_with(&self.struct_defs));
@@ -1834,6 +1913,10 @@ impl TackyGen {
             hidden_return: false,
             indirect: true,
         });
+        if complex_abi.is_some() {
+            let complex = self.abi_struct_to_complex(dst, &ret_ft)?;
+            return Ok((complex, ret_type));
+        }
         Ok((dst, ret_type))
     }
 
@@ -1850,7 +1933,7 @@ impl TackyGen {
             let label = self.make_string_constant(&s);
             let str_size = c_string_byte_len(&s) + 1;
             let str_ft = FullType::Array {
-                elem: Box::new(FullType::Scalar(CType::Char)),
+                elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                 size: str_size,
             };
             let addr_ft = FullType::Pointer(Box::new(str_ft));
@@ -2166,6 +2249,37 @@ impl TackyGen {
         }
 
         let then_ft = self.val_full_type(&then_val);
+        if then_ft.is_vector() {
+            // Vector and complex arms are aggregates: copy them byte-wise into
+            // one result object rather than through a scalar temporary.
+            let size = then_ft
+                .checked_byte_size_with(&self.struct_defs)
+                .ok_or_else(|| "conditional arm is too large".to_string())?;
+            let result = self.fresh_tmp_full(&then_ft);
+            if let TackyVal::Var(ref name) = result {
+                self.array_sizes.insert(name.clone(), size);
+            }
+            let result_addr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::GetAddress {
+                src: result.clone(),
+                dst: result_addr.clone(),
+            });
+            let then_addr = self.aggregate_operand_addr(then_val, then_type, &then_ft)?;
+            self.emit_struct_copy_ptr_to_ptr(then_addr, result_addr.clone(), size);
+            self.emit(TackyInstr::Jump(end_label.clone()));
+            self.emit(TackyInstr::Label(else_label));
+            let (else_val, else_type) = self.emit_exp(else_exp)?;
+            let else_addr = self.aggregate_operand_addr(else_val, else_type, &then_ft)?;
+            // The then-arm's address temporary is not defined on this path.
+            let else_result_addr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::GetAddress {
+                src: result.clone(),
+                dst: else_result_addr.clone(),
+            });
+            self.emit_struct_copy_ptr_to_ptr(else_addr, else_result_addr, size);
+            self.emit(TackyInstr::Label(end_label));
+            return Ok((result, then_type));
+        }
         if then_type == CType::Pointer && matches!(then_ft, FullType::Pointer(_)) {
             let else_exp_for_type = else_exp.clone();
             let result = self.fresh_tmp_full(&then_ft);
@@ -2223,6 +2337,43 @@ impl TackyGen {
         });
         self.emit(TackyInstr::Label(end2_label));
         Ok((result, common))
+    }
+
+    /// Address of an aggregate (complex/vector) operand of type `target_ft`;
+    /// a scalar operand is first widened into a temporary of that type.
+    fn aggregate_operand_addr(
+        &mut self,
+        val: TackyVal,
+        val_type: CType,
+        target_ft: &FullType,
+    ) -> TackyResult<TackyVal> {
+        let val_ft = self.val_full_type(&val);
+        if val_ft.is_vector() {
+            return Ok(self.get_struct_addr(val));
+        }
+        if matches!(&val_ft, FullType::Pointer(inner) if inner.is_vector()) {
+            // Already the address of the aggregate.
+            return Ok(val);
+        }
+        let FullType::Vector { elem, .. } = target_ft.clone() else {
+            return Err("internal error: expected vector conditional arm".to_string());
+        };
+        let tmp = self.fresh_tmp_full(target_ft);
+        let TackyVal::Var(ref tmp_name) = tmp else {
+            return Err("internal error: conditional arm must be addressable".to_string());
+        };
+        let size = target_ft
+            .checked_byte_size_with(&self.struct_defs)
+            .ok_or_else(|| "conditional arm is too large".to_string())?;
+        self.array_sizes.insert(tmp_name.clone(), size);
+        self.zero_init_local(tmp_name, size);
+        let real = self.convert_to(val, val_type, elem.to_ctype());
+        self.emit(TackyInstr::CopyToOffset {
+            src: real,
+            dst_name: tmp_name.clone(),
+            offset: 0,
+        });
+        Ok(self.get_struct_addr(tmp))
     }
 
     pub(super) fn emit_condition_value(&mut self, condition: Exp) -> TackyResult<TackyVal> {
@@ -2722,7 +2873,7 @@ impl TackyGen {
         };
         let elem_type = elem.to_ctype();
         let calc_type = match elem_type {
-            CType::UChar | CType::UShort => CType::UInt,
+            CType::UnsignedPlainChar | CType::UChar | CType::UShort => CType::UInt,
             CType::Char | CType::SChar | CType::Short | CType::Bool => CType::Int,
             _ => elem_type,
         };
@@ -2851,7 +3002,7 @@ impl TackyGen {
             };
             if let Some(width) = mem.bit_width {
                 let ptr = self.emit_dot_address(&inner)?;
-                let unit = self.fresh_tmp(mem.member_type);
+                let unit = self.fresh_tmp(Self::bit_field_storage_type(&mem));
                 self.emit(TackyInstr::Load {
                     src_ptr: ptr.clone(),
                     dst: unit.clone(),
@@ -3252,6 +3403,14 @@ impl TackyGen {
         }
     }
 
+    pub(super) fn bit_field_storage_type(mem: &StructMember) -> CType {
+        if mem.member_type == CType::Bool {
+            CType::UChar
+        } else {
+            mem.member_type
+        }
+    }
+
     pub(super) fn bit_field_promoted_type(mem: &StructMember, width: u8) -> CType {
         if width < 32 {
             CType::Int
@@ -3325,7 +3484,7 @@ impl TackyGen {
             unit
         };
         if mem.bit_offset > 0 {
-            let shifted = self.fresh_tmp(mem.member_type);
+            let shifted = self.fresh_tmp(Self::bit_field_storage_type(mem));
             self.emit(TackyInstr::Binary {
                 op: TackyBinaryOp::ShiftRight,
                 left: value,
@@ -3336,13 +3495,13 @@ impl TackyGen {
         }
         if width as i32 == mem.member_type.size() * 8 {
             let promoted_type = Self::bit_field_promoted_type(mem, width);
-            let value = self.convert_to(value, mem.member_type, promoted_type);
+            let value = self.convert_to(value, Self::bit_field_storage_type(mem), promoted_type);
             if !mem.member_type.is_signed() {
                 self.mark_bit_precision(&value, width);
             }
             return Ok(value);
         }
-        let masked = self.fresh_tmp(mem.member_type);
+        let masked = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseAnd,
             left: value,
@@ -3351,7 +3510,7 @@ impl TackyGen {
         });
         let value = self.sign_extend_bit_field_value(masked, mem, width);
         let promoted_type = Self::bit_field_promoted_type(mem, width);
-        let value = self.convert_to(value, mem.member_type, promoted_type);
+        let value = self.convert_to(value, Self::bit_field_storage_type(mem), promoted_type);
         if !mem.member_type.is_signed() {
             self.mark_bit_precision(&value, width);
         }
@@ -3464,7 +3623,7 @@ impl TackyGen {
         let Some(width) = mem.bit_width else {
             return Err("store_bit_field_to_offset called for non-bit-field".to_string());
         };
-        let unit = self.fresh_tmp(mem.member_type);
+        let unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::CopyFromOffset {
             src_name: dst_name.clone(),
             offset,
@@ -3475,7 +3634,7 @@ impl TackyGen {
         } else {
             unit
         };
-        let rhs_masked = self.fresh_tmp(mem.member_type);
+        let rhs_masked = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseAnd,
             left: rhs,
@@ -3483,7 +3642,7 @@ impl TackyGen {
             dst: rhs_masked.clone(),
         });
         let inserted = if mem.bit_offset > 0 {
-            let shifted = self.fresh_tmp(mem.member_type);
+            let shifted = self.fresh_tmp(Self::bit_field_storage_type(mem));
             self.emit(TackyInstr::Binary {
                 op: TackyBinaryOp::ShiftLeft,
                 left: rhs_masked.clone(),
@@ -3495,14 +3654,14 @@ impl TackyGen {
             rhs_masked.clone()
         };
         let field_mask = Self::bit_mask(width) << mem.bit_offset;
-        let cleared = self.fresh_tmp(mem.member_type);
+        let cleared = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseAnd,
             left: unit,
             right: TackyVal::Constant(!field_mask),
             dst: cleared.clone(),
         });
-        let new_unit = self.fresh_tmp(mem.member_type);
+        let new_unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseOr,
             left: cleared,
@@ -3531,7 +3690,7 @@ impl TackyGen {
         let Some(width) = mem.bit_width else {
             return Err("store_bit_field_to_ptr called for non-bit-field".to_string());
         };
-        let unit = self.fresh_tmp(mem.member_type);
+        let unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Load {
             src_ptr: dst_ptr.clone(),
             dst: unit.clone(),
@@ -3541,7 +3700,7 @@ impl TackyGen {
         } else {
             unit
         };
-        let rhs_masked = self.fresh_tmp(mem.member_type);
+        let rhs_masked = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseAnd,
             left: rhs,
@@ -3549,7 +3708,7 @@ impl TackyGen {
             dst: rhs_masked.clone(),
         });
         let inserted = if mem.bit_offset > 0 {
-            let shifted = self.fresh_tmp(mem.member_type);
+            let shifted = self.fresh_tmp(Self::bit_field_storage_type(mem));
             self.emit(TackyInstr::Binary {
                 op: TackyBinaryOp::ShiftLeft,
                 left: rhs_masked.clone(),
@@ -3561,14 +3720,14 @@ impl TackyGen {
             rhs_masked.clone()
         };
         let field_mask = Self::bit_mask(width) << mem.bit_offset;
-        let cleared = self.fresh_tmp(mem.member_type);
+        let cleared = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseAnd,
             left: unit,
             right: TackyVal::Constant(!field_mask),
             dst: cleared.clone(),
         });
-        let new_unit = self.fresh_tmp(mem.member_type);
+        let new_unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::BitwiseOr,
             left: cleared,
@@ -3638,7 +3797,7 @@ impl TackyGen {
         } else {
             // Scalar member: load the value
             let result = if mem.bit_width.is_some() {
-                self.fresh_tmp(mem.member_type)
+                self.fresh_tmp(Self::bit_field_storage_type(&mem))
             } else {
                 self.fresh_tmp_full(&mem_ft)
             };
@@ -3743,6 +3902,56 @@ impl TackyGen {
     }
 
     /// Emit struct copy from src address to dst address (both pointers)
+    /// Copies a complex object into a fresh temporary of its synthetic ABI
+    /// struct type (see `complex_abi_struct_name`).
+    pub(super) fn complex_to_abi_struct(
+        &mut self,
+        complex_addr: TackyVal,
+        complex_ft: &FullType,
+    ) -> TackyResult<Option<TackyVal>> {
+        let Some(tag) = self.complex_abi_struct_tag(complex_ft) else {
+            return Ok(None);
+        };
+        let size = complex_ft
+            .checked_byte_size_with(&self.struct_defs)
+            .ok_or_else(|| "complex object is too large".to_string())?;
+        let result = self.fresh_tmp_full(&FullType::Struct(tag));
+        let result_addr = self.fresh_tmp(CType::Pointer);
+        self.emit(TackyInstr::GetAddress {
+            src: result.clone(),
+            dst: result_addr.clone(),
+        });
+        self.emit_struct_copy_ptr_to_ptr(complex_addr, result_addr, size);
+        Ok(Some(result))
+    }
+
+    /// Copies a value returned in the synthetic ABI struct into a complex temporary.
+    pub(super) fn abi_struct_to_complex(
+        &mut self,
+        struct_val: TackyVal,
+        complex_ft: &FullType,
+    ) -> TackyResult<TackyVal> {
+        let size = complex_ft
+            .checked_byte_size_with(&self.struct_defs)
+            .ok_or_else(|| "complex object is too large".to_string())?;
+        let result = self.fresh_tmp_full(complex_ft);
+        if let TackyVal::Var(ref name) = result {
+            self.array_sizes.insert(name.clone(), size);
+        }
+        let src_addr = self.fresh_tmp(CType::Pointer);
+        self.emit(TackyInstr::GetAddress {
+            src: struct_val,
+            dst: src_addr.clone(),
+        });
+        let dst_addr = self.fresh_tmp(CType::Pointer);
+        self.emit(TackyInstr::GetAddress {
+            src: result.clone(),
+            dst: dst_addr.clone(),
+        });
+        self.emit_struct_copy_ptr_to_ptr(src_addr, dst_addr, size);
+        Ok(result)
+    }
+
     pub(super) fn emit_struct_copy_ptr_to_ptr(
         &mut self,
         src_addr: TackyVal,
@@ -4388,7 +4597,7 @@ impl TackyGen {
             };
             let elem_type = elem.to_ctype();
             let calc_type = match elem_type {
-                CType::UChar | CType::UShort => CType::UInt,
+                CType::UnsignedPlainChar | CType::UChar | CType::UShort => CType::UInt,
                 CType::Char | CType::SChar | CType::Short | CType::Bool => CType::Int,
                 _ => elem_type,
             };
@@ -4678,6 +4887,24 @@ impl TackyGen {
     // --------------------------------------------------------
 
     pub(super) fn emit_statement(&mut self, stmt: Statement) -> TackyResult<()> {
+        let is_return = matches!(stmt, Statement::Return(_));
+        let start = self.instructions.len();
+        self.emit_statement_inner(stmt)?;
+        if is_return && self.cleanup_scopes.iter().any(|scope| !scope.is_empty()) {
+            // Run pending cleanups after the return value is computed but before
+            // each emitted return.
+            let tail: Vec<TackyInstr> = self.instructions.split_off(start);
+            for instr in tail {
+                if matches!(instr, TackyInstr::Return(_)) {
+                    self.emit_cleanup_calls(0)?;
+                }
+                self.instructions.push(instr);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_statement_inner(&mut self, stmt: Statement) -> TackyResult<()> {
         match stmt {
             Statement::Return(exp) => {
                 let ret_type = self
@@ -4782,6 +5009,45 @@ impl TackyGen {
                             .cloned()
                             .unwrap_or(FullType::Scalar(ret_type));
                         let val_ft = self.val_full_type(&val);
+                        if ret_ft.is_complex() && Self::complex_abi_struct_name(&ret_ft).is_some() {
+                            let complex_addr = if val_ft.is_complex() {
+                                self.get_struct_addr(val.clone())
+                            } else {
+                                let tmp = self.fresh_tmp_full(&ret_ft);
+                                let TackyVal::Var(ref tmp_name) = tmp else {
+                                    return Err(
+                                        "internal error: complex return value must be addressable"
+                                            .to_string(),
+                                    );
+                                };
+                                self.zero_init_local(
+                                    tmp_name,
+                                    ret_ft
+                                        .checked_byte_size_with(&self.struct_defs)
+                                        .ok_or_else(|| {
+                                            "complex return object is too large".to_string()
+                                        })?,
+                                );
+                                let FullType::Vector { elem, .. } = ret_ft.clone() else {
+                                    return Err(
+                                        "internal error: expected complex return type".to_string()
+                                    );
+                                };
+                                let real = self.convert_to(val.clone(), val_type, elem.to_ctype());
+                                self.emit(TackyInstr::CopyToOffset {
+                                    src: real,
+                                    dst_name: tmp_name.clone(),
+                                    offset: 0,
+                                });
+                                self.get_struct_addr(tmp)
+                            };
+                            if let Some(result) =
+                                self.complex_to_abi_struct(complex_addr, &ret_ft)?
+                            {
+                                self.emit(TackyInstr::Return(result));
+                                return Ok(());
+                            }
+                        }
                         if let (FullType::Struct(ref ret_tag), FullType::Pointer(ref pointee)) =
                             (&ret_ft, &val_ft)
                         {
@@ -4885,6 +5151,8 @@ impl TackyGen {
                 body,
                 label,
             } => {
+                self.cleanup_loop_depth
+                    .insert(label.clone(), self.cleanup_scopes.len());
                 let continue_label = format!("continue_{}", label);
                 let break_label = format!("break_{}", label);
                 self.emit(TackyInstr::Label(continue_label.clone()));
@@ -4899,6 +5167,8 @@ impl TackyGen {
                 condition,
                 label,
             } => {
+                self.cleanup_loop_depth
+                    .insert(label.clone(), self.cleanup_scopes.len());
                 let start_label = format!("start_{}", label);
                 let continue_label = format!("continue_{}", label);
                 let break_label = format!("break_{}", label);
@@ -4916,6 +5186,8 @@ impl TackyGen {
                 body,
                 label,
             } => {
+                self.cleanup_loop_depth
+                    .insert(label.clone(), self.cleanup_scopes.len());
                 let start_label = format!("start_{}", label);
                 let continue_label = format!("continue_{}", label);
                 let break_label = format!("break_{}", label);
@@ -4943,9 +5215,15 @@ impl TackyGen {
                 self.emit(TackyInstr::Label(break_label));
             }
             Statement::Break(label) => {
+                if let Some(&depth) = self.cleanup_loop_depth.get(&label) {
+                    self.emit_cleanup_calls(depth)?;
+                }
                 self.emit(TackyInstr::Jump(format!("break_{}", label)));
             }
             Statement::Continue(label) => {
+                if let Some(&depth) = self.cleanup_loop_depth.get(&label) {
+                    self.emit_cleanup_calls(depth)?;
+                }
                 self.emit(TackyInstr::Jump(format!("continue_{}", label)));
             }
             Statement::Goto(label) => {
@@ -4989,6 +5267,8 @@ impl TackyGen {
                 label,
                 cases,
             } => {
+                self.cleanup_loop_depth
+                    .insert(label.clone(), self.cleanup_scopes.len());
                 let break_label = format!("break_{}", label);
                 let (control_val, ctrl_type) = self.emit_exp(control)?;
                 // Integer promotion for switch control

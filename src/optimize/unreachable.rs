@@ -3,11 +3,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) fn unreachable_code_elimination(
     instructions: Vec<TackyInstr>,
+    external_labels: &HashSet<String>,
 ) -> (Vec<TackyInstr>, bool) {
     let mut result = instructions;
     let mut changed = false;
     loop {
-        let (next, did_change) = unreachable_code_pass(result);
+        let (next, did_change) = unreachable_code_pass(result, external_labels);
         result = next;
         if !did_change {
             break;
@@ -17,7 +18,16 @@ pub(super) fn unreachable_code_elimination(
     (result, changed)
 }
 
-fn unreachable_code_pass(instructions: Vec<TackyInstr>) -> (Vec<TackyInstr>, bool) {
+fn unreachable_code_pass(
+    instructions: Vec<TackyInstr>,
+    external_labels: &HashSet<String>,
+) -> (Vec<TackyInstr>, bool) {
+    let mut addressed = external_labels.clone();
+    for instr in &instructions {
+        if let TackyInstr::LoadLabelAddress(label, _) = instr {
+            addressed.insert(label.clone());
+        }
+    }
     let (threaded, threaded_changed) = thread_jump_chains(instructions);
     let cfg = crate::cfg::Cfg::build(threaded);
     let mut reachable_blocks = HashSet::with_capacity(cfg.blocks.len());
@@ -25,6 +35,13 @@ fn unreachable_code_pass(instructions: Vec<TackyInstr>) -> (Vec<TackyInstr>, boo
     if !cfg.blocks.is_empty() {
         reachable_blocks.insert(0usize);
         worklist.push_back(0usize);
+    }
+    for block in &cfg.blocks {
+        if matches!(block.instructions.first(), Some(TackyInstr::Label(label)) if addressed.contains(label))
+            && reachable_blocks.insert(block.id)
+        {
+            worklist.push_back(block.id);
+        }
     }
     while let Some(block_id) = worklist.pop_front() {
         for successor in &cfg.blocks[block_id].successors {
@@ -79,8 +96,7 @@ fn remove_redundant_fallthrough_jumps(instructions: Vec<TackyInstr>) -> (Vec<Tac
 }
 
 fn thread_jump_chains(instructions: Vec<TackyInstr>) -> (Vec<TackyInstr>, bool) {
-    let label_positions = label_positions(&instructions);
-    let resolved_targets = resolved_jump_targets(&instructions, &label_positions);
+    let resolved_targets = resolved_jump_targets(&instructions);
     let mut threaded = Vec::with_capacity(instructions.len());
     let mut changed = false;
 
@@ -105,51 +121,54 @@ fn thread_jump_chains(instructions: Vec<TackyInstr>) -> (Vec<TackyInstr>, bool) 
     (threaded, changed)
 }
 
-fn resolved_jump_targets(
-    instructions: &[TackyInstr],
-    label_positions: &HashMap<String, usize>,
-) -> HashMap<String, String> {
-    let mut resolved = HashMap::new();
-    for label in label_positions.keys() {
-        if let Some(target) = resolve_jump_target(label, label_positions, instructions) {
-            resolved.insert(label.clone(), target);
-        }
-    }
-    resolved
-}
-
-fn label_positions(instructions: &[TackyInstr]) -> HashMap<String, usize> {
-    let mut positions = HashMap::new();
-    for (idx, instr) in instructions.iter().enumerate() {
+fn resolved_jump_targets(instructions: &[TackyInstr]) -> HashMap<String, String> {
+    // Record the first non-label instruction after each label in one reverse
+    // pass.  Long runs of case labels otherwise cause quadratic rescanning.
+    let mut next_instruction: Option<&TackyInstr> = None;
+    let mut jumps: HashMap<&str, Option<&str>> = HashMap::new();
+    for instr in instructions.iter().rev() {
         if let TackyInstr::Label(label) = instr {
-            positions.entry(label.clone()).or_insert(idx);
+            let target = match next_instruction {
+                Some(TackyInstr::Jump(target)) => Some(target.as_str()),
+                _ => None,
+            };
+            // Reverse traversal overwrites duplicate labels with the first
+            // occurrence, matching the previous lookup behavior.
+            jumps.insert(label.as_str(), target);
+        } else {
+            next_instruction = Some(instr);
         }
     }
-    positions
-}
 
-fn resolve_jump_target(
-    target: &str,
-    label_positions: &HashMap<String, usize>,
-    instructions: &[TackyInstr],
-) -> Option<String> {
-    let mut visited = HashSet::<&str>::new();
-    let mut current = target;
-
-    loop {
-        if !visited.insert(current) {
-            return None;
+    let mut memo: HashMap<&str, Option<&str>> = HashMap::with_capacity(jumps.len());
+    for &label in jumps.keys() {
+        if memo.contains_key(label) {
+            continue;
         }
-        let &label_idx = label_positions.get(current)?;
-        let mut next_idx = label_idx + 1;
-        while matches!(instructions.get(next_idx), Some(TackyInstr::Label(_))) {
-            next_idx += 1;
-        }
-        let Some(TackyInstr::Jump(next_target)) = instructions.get(next_idx) else {
-            return Some(current.to_string());
+        let mut path = Vec::new();
+        let mut visited = HashSet::new();
+        let mut current = label;
+        let target = loop {
+            if let Some(&cached) = memo.get(current) {
+                break cached;
+            }
+            if !visited.insert(current) {
+                break None;
+            }
+            path.push(current);
+            match jumps.get(current) {
+                Some(Some(next)) => current = next,
+                Some(None) => break Some(current),
+                None => break None,
+            }
         };
-        current = next_target.as_str();
+        for name in path {
+            memo.insert(name, target);
+        }
     }
+    memo.into_iter()
+        .filter_map(|(label, target)| target.map(|target| (label.to_string(), target.to_string())))
+        .collect()
 }
 
 fn jump_target(instr: &TackyInstr) -> Option<&str> {
@@ -164,6 +183,21 @@ fn jump_target(instr: &TackyInstr) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_threading_handles_many_consecutive_labels() {
+        let mut instructions = vec![TackyInstr::Jump("case.0".to_string())];
+        for index in 0..10_000 {
+            instructions.push(TackyInstr::Label(format!("case.{index}")));
+        }
+        instructions.push(TackyInstr::Jump("done".to_string()));
+        instructions.push(TackyInstr::Label("done".to_string()));
+        instructions.push(TackyInstr::Return(crate::types::TackyVal::Constant(42)));
+
+        let (optimized, changed) = thread_jump_chains(instructions);
+        assert!(changed);
+        assert!(matches!(&optimized[0], TackyInstr::Jump(label) if label == "done"));
+    }
 
     #[test]
     fn jump_threading_terminates_on_cyclic_label_chain() {

@@ -68,6 +68,8 @@ impl Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CType {
     Char,
+    /// Plain char on targets where it has unsigned representation.
+    UnsignedPlainChar,
     SChar,
     UChar,
     Short,
@@ -140,9 +142,25 @@ pub fn c_string_truncate_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 impl CType {
+    pub fn plain_char_for(target: Target) -> Self {
+        if target.arch == Arch::AArch64 && target.os == TargetOs::Linux {
+            CType::UnsignedPlainChar
+        } else {
+            CType::Char
+        }
+    }
+
+    pub fn wchar_for(target: Target) -> Self {
+        if target.arch == Arch::AArch64 && target.os == TargetOs::Linux {
+            CType::UInt
+        } else {
+            CType::Int
+        }
+    }
+
     pub fn size(self) -> i32 {
         match self {
-            CType::Char | CType::SChar | CType::UChar | CType::Bool => 1,
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => 1,
             CType::Short | CType::UShort => 2,
             CType::Int | CType::UInt | CType::Float => 4,
             CType::Long | CType::ULong | CType::Double | CType::Pointer => 8,
@@ -160,13 +178,22 @@ impl CType {
     }
 
     pub fn is_char(self) -> bool {
-        matches!(self, CType::Char | CType::SChar | CType::UChar)
+        matches!(
+            self,
+            CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar
+        )
     }
 
     pub fn is_small_integer(self) -> bool {
         matches!(
             self,
-            CType::Char | CType::SChar | CType::UChar | CType::Short | CType::UShort | CType::Bool
+            CType::Char
+                | CType::SChar
+                | CType::UnsignedPlainChar
+                | CType::UChar
+                | CType::Short
+                | CType::UShort
+                | CType::Bool
         )
     }
 
@@ -804,6 +831,7 @@ impl StructDef {
                     FullType::Scalar(
                         CType::Char
                             | CType::SChar
+                            | CType::UnsignedPlainChar
                             | CType::UChar
                             | CType::Bool
                             | CType::Short
@@ -1117,11 +1145,18 @@ pub enum Token {
     ULongLiteral(i64),
     UInt128Literal(u128),
     DoubleLiteral(f64),
+    FloatLiteral(f64),
     LongDoubleLiteral(f64),
     ImaginaryIntLiteral(i64),
     ImaginaryDoubleLiteral(f64),
     CharLiteral(i64),
+    HighByteCharLiteral(i64),
+    WideCharLiteral(i64),
+    Utf8CharLiteral(i64),
+    Utf16CharLiteral(i64),
+    Utf32CharLiteral(i64),
     StringLiteral(String),
+    StringLiteralWithWideForm(String, String),
     WideStringLiteral(String),
     Utf16StringLiteral(String),
     Utf32StringLiteral(String),
@@ -1181,6 +1216,12 @@ pub enum Token {
     AttributeNoInstrumentFunction,
     AttributeDeprecated(Option<String>),
     AttributeAlias(String),
+    /// GNU `cleanup(function)` variable attribute.
+    AttributeCleanup(String),
+    /// GNU `constructor` (false) or `destructor` (true) function attribute.
+    AttributeInitFunction(bool),
+    /// GNU `weak` symbol attribute.
+    AttributeWeak,
     AttributeMode(String),
     AttributeVectorSize(String),
     AttributeScalarStorageOrderReverse,
@@ -1503,6 +1544,8 @@ pub struct VarDeclaration {
     pub storage_class: Option<StorageClass>,
     pub alignment: Option<std::num::NonZeroUsize>,
     pub alias: Option<String>,
+    /// GNU `cleanup` function run when the variable goes out of scope.
+    pub cleanup: Option<String>,
 }
 
 #[derive(Debug, Clone)]

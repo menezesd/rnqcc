@@ -10,9 +10,13 @@ single target.
   `int`, `long`, signed and unsigned variants; `long long` suffixes are
   accepted as aliases for the 64-bit `long` model; C23 digit separators are
   accepted between digits in integer and floating constants
-- decimal and hexadecimal floating literals for `float`/`double` expressions
+- decimal and hexadecimal floating literals with distinct `float` and `double`
+  types; hexadecimal `float` and `double` constants are rounded directly to
+  their respective precisions
 - `_Bool`, pointers, arrays, inferred first dimensions for initialized arrays,
   string literals with common C byte escapes, and pointer arithmetic
+- ordinary, wide, UTF-8, UTF-16, and UTF-32 character literals, including
+  target-specific wide-character signedness and typed UTF character constants
 - `_Alignas` / `alignas` on objects and struct members; `_Alignof` / `alignof`
   and GNU `__alignof__` for type names and expressions
 - local variables, globals, static storage, and static local variables; static
@@ -77,6 +81,12 @@ assembly/linking.
   `__attribute__((noreturn))`, and MSVC `__declspec(noreturn)` are tracked on
   direct function declarations for missing-return and unreachable-statement
   analysis.
+- GNU `__attribute__((cleanup(fn)))` runs `fn(&var)` when the variable's block
+  ends normally or is left through `return`, `break`, or `continue`; leaving a
+  scope with `goto` does not run cleanups.
+- GNU `__attribute__((constructor))` / `__attribute__((destructor))` register
+  functions in the init/fini sections (Mach-O destructors register through
+  `atexit`); priorities are ignored and `weak` is accepted but has no effect.
 - GNU `__attribute__((aligned(n)))` and MSVC `__declspec(align(n))` alignment
   annotations are honored for object declarations and struct/union members when
   `n` is an integer constant expression.
@@ -121,6 +131,10 @@ assembly/linking.
   `__typeof_unqual__` are accepted for type-name and expression operands; rnqcc
   does not model C qualifiers, so the unqualified form shares the same internal
   representation as `typeof`.
+- C23 `constexpr` objects are treated as const; integer-typed ones with constant
+  initializers also act as integer constant expressions (array bounds,
+  `static_assert`). `bool` is accepted as `_Bool` unless a typedef or object
+  named `bool` is visible.
 - C23 `nullptr` and the Clang/GNU-compatible `__nullptr` spelling are accepted
   as null pointer constants when not shadowed by a visible object.
 - C23 `_BitInt(N)` is accepted only for widths that map exactly to existing
@@ -144,6 +158,12 @@ assembly/linking.
   return forms.
   `__atomic_thread_fence`, `__atomic_signal_fence`, and `__sync_synchronize`
   emit full backend memory fences.
+- `_Complex float` and `_Complex double` results are returned like a two-member
+  struct (`xmm0:xmm1` on x86-64, `d0:d1` on AArch64) so they interoperate with
+  libm's `cexp`, `casin`, ...; `_Complex long double` still returns through a
+  hidden pointer. Known gap: AArch64 passes/returns `float` homogeneous
+  aggregates (`struct { float x, y; }`, `_Complex float`) packed in one register
+  rather than one `s` register per member, which mismatches external AAPCS64 code.
 - GCC-style builtin floating names are parsed as compatibility aliases, not as
   separate IEEE formats.
 - C99 `_Complex` / GNU `__complex__` type specifiers are parsed as compatibility
@@ -217,8 +237,10 @@ assembly/linking.
   and signedness, constant folding with unsigned modulo behavior at result
   widths, cast/assignment truncation and sign extension, TACKY value metadata,
   static initializer handling, and backend lowering for non-native widths.
-- AArch64 code generation favors correctness over register allocation quality and
-  currently emits stack-heavy assembly.
+- AArch64 code generation register-allocates 32/64-bit integer and pointer values
+  in x0-x6 only; floating-point, byte/halfword, wide-integer and aggregate values
+  and anything live across a call stay in stack slots. `RNQCC_AARCH64_REGALLOC=0`
+  disables allocation and `=temps` restricts it to compiler temporaries.
 
 ## Real Project Compatibility Work
 

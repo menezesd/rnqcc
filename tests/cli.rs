@@ -7093,6 +7093,7 @@ fn aarch64_runtime_smoke_or_cross_assembly() {
 
     if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
         let output = Command::new(rnqcc())
+            .env("RNQCC_AARCH64_REGALLOC", "0")
             .args(["--target", target, "-o"])
             .arg(&exe)
             .arg(&src)
@@ -7104,6 +7105,7 @@ fn aarch64_runtime_smoke_or_cross_assembly() {
         assert_eq!(run.code(), Some(42));
     } else {
         let output = Command::new(rnqcc())
+            .env("RNQCC_AARCH64_REGALLOC", "0")
             .args(["--target", target, "-S", "-o"])
             .arg(&out)
             .arg(&src)
@@ -7387,6 +7389,7 @@ fn matches_tacky_simple_expr_snapshot() {
 fn emits_aarch64_assembly_for_locals_and_arithmetic() {
     let out = temp_file("aarch64-locals-arithmetic", "s");
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg("tests/variables.c")
@@ -7407,6 +7410,7 @@ fn emits_aarch64_assembly_for_locals_and_arithmetic() {
 fn emits_aarch64_assembly_for_integer_if_else() {
     let out = temp_file("aarch64-if-else", "s");
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg("tests/if_else.c")
@@ -7457,6 +7461,7 @@ fn emits_aarch64_assembly_for_direct_integer_call() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7506,6 +7511,7 @@ fn emits_aarch64_assembly_for_double_arithmetic() {
         .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7530,6 +7536,7 @@ fn emits_aarch64_assembly_for_double_comparison() {
         .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7539,7 +7546,7 @@ fn emits_aarch64_assembly_for_double_comparison() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("fcmp d9, d10"));
-    assert!(asm.contains("cset w0, lt"));
+    assert!(asm.contains("cset w0, lo"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -7556,6 +7563,7 @@ fn emits_aarch64_assembly_for_eight_double_arguments() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7584,6 +7592,7 @@ fn emits_aarch64_assembly_for_stack_double_argument() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7683,6 +7692,7 @@ fn emits_aarch64_assembly_for_double_negation_and_logical_not() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7710,6 +7720,7 @@ fn emits_aarch64_assembly_for_mixed_integer_and_double_arguments() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7753,9 +7764,8 @@ double f(void) {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    assert!(asm.contains("\tmovn x9, #0"), "{asm}");
-    assert!(asm.contains("\tldr x0, [sp]"), "{asm}");
-    assert!(asm.contains("\tucvtf d0, x9"), "{asm}");
+    assert!(asm.contains("\tmovn x0, #0"), "{asm}");
+    assert!(asm.contains("\tucvtf d0, x0"), "{asm}");
     assert!(!asm.contains("\tmovz w0, #65535"), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -7774,6 +7784,7 @@ fn emits_aarch64_assembly_for_ninth_integer_argument() -> Result<(), String> {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7842,6 +7853,7 @@ fn emits_aarch64_assembly_for_multiple_stack_arguments() -> Result<(), String> {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7884,6 +7896,7 @@ fn emits_aarch64_assembly_for_pointer_stack_argument() -> Result<(), String> {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7989,6 +8002,7 @@ fn emits_aarch64_assembly_for_function_designator_decay() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -8019,6 +8033,7 @@ fn emits_aarch64_assembly_for_function_designator_argument() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -8797,6 +8812,7 @@ fn emits_aarch64_assembly_for_integer_division_and_shifts() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -8973,6 +8989,7 @@ fn emits_aarch64_assembly_for_unsigned_division_and_shift() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -8999,6 +9016,7 @@ fn emits_aarch64_assembly_for_integer_remainder() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9454,6 +9472,7 @@ fn emits_aarch64_macos_assembly_for_global_address() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-macos", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9540,6 +9559,7 @@ fn emits_aarch64_assembly_for_address_of_and_load() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9568,6 +9588,7 @@ fn emits_aarch64_assembly_for_pointer_store() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9912,10 +9933,12 @@ fn emits_aarch64_assembly_for_large_stack_struct_argument() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    assert!(asm.contains("ldr x9, [sp, #64]"));
-    assert!(asm.contains("sub sp, sp, #32"));
-    assert!(asm.contains("str x9, [sp, #16]"));
-    assert!(asm.contains("bl f"));
+    // The 24-byte aggregate is copied into the outgoing stack argument area.
+    assert!(asm.contains("sub sp, sp, #32"), "{asm}");
+    assert!(asm.contains("ldp x10, x14, [x11], #16"), "{asm}");
+    assert!(asm.contains("stp x10, x14, [x12], #16"), "{asm}");
+    assert!(asm.contains("str x10, [x12], #8"), "{asm}");
+    assert!(asm.contains("bl f"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -9998,6 +10021,7 @@ fn emits_aarch64_assembly_for_large_struct_return_via_hidden_pointer() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -14257,6 +14281,488 @@ fn internal_cpp_mp_emits_phony_dependency_targets() {
 }
 
 #[test]
+fn external_cpp_emits_header_dependencies_for_all_dependency_modes() {
+    let dir = temp_file("external-cpp-dependencies", "dir");
+    let user_dir = dir.join("user dir");
+    let sys_dir = dir.join("system dir");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::create_dir_all(&sys_dir).unwrap();
+    let user = user_dir.join("user #$ name.h");
+    let system = sys_dir.join("sysdep.h");
+    let src = dir.join("main.c");
+    let dep = dir.join("output.d");
+    std::fs::write(&user, "#define USER_VALUE 40\n").unwrap();
+    std::fs::write(&system, "#define SYS_VALUE 2\n").unwrap();
+    std::fs::write(
+        &src,
+        "#include \"user #$ name.h\"\n#include <sysdep.h>\nint value = USER_VALUE + SYS_VALUE;\n",
+    )
+    .unwrap();
+    for (flag, user_only, side_effect) in [
+        ("-M", false, false),
+        ("-MM", true, false),
+        ("-MD", false, true),
+        ("-MMD", true, true),
+    ] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-MP")
+            .arg("-MF")
+            .arg(&dep)
+            .arg("-I")
+            .arg(&user_dir)
+            .arg("--isystem")
+            .arg(&sys_dir)
+            .arg("-E")
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let text = std::fs::read_to_string(&dep).expect("failed to read dependencies");
+        let quoted_user = user
+            .to_string_lossy()
+            .replace(' ', "\\ ")
+            .replace('#', "\\#")
+            .replace('$', "$$");
+        assert!(text.contains(&quoted_user), "{flag}: {text}");
+        assert!(
+            text.contains(&format!("\n{quoted_user}:\n")),
+            "{flag}: {text}"
+        );
+        assert_eq!(text.contains("sysdep.h"), !user_only, "{flag}: {text}");
+        if side_effect {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("int value = 40 + 2;"));
+        }
+    }
+    if Command::new("make").arg("--version").output().is_ok() {
+        let target = dir.join("main.o");
+        let file = std::fs::File::create(&target).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        std::fs::write(dir.join("Makefile"), "include output.d\n").unwrap();
+        let check_make = || {
+            Command::new("make")
+                .current_dir(&dir)
+                .args(["-q", "-f", "Makefile"])
+                .arg(&target)
+                .output()
+                .expect("failed to run make")
+        };
+        let output = check_make();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(output));
+        std::fs::remove_file(&user).unwrap();
+        let output = check_make();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(output));
+    }
+    std::fs::write(&src, "#include \"generated.h\"\nint value;\n").unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-M", "-MG"])
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(stdout(output).contains("generated.h"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dependency_side_effects_follow_explicit_output_and_respect_overrides() {
+    let dir = temp_file("deps-custom-output", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("source.c");
+    std::fs::write(dir.join("header.h"), "#define VALUE 0\n").unwrap();
+    std::fs::write(
+        &source,
+        "#include \"header.h\"\nint main(void) { return VALUE; }\n",
+    )
+    .unwrap();
+    for cpp in [&[][..], &["--internal-cpp"][..]] {
+        for (stage, output_name) in [
+            (Some("-c"), "custom file.o"),
+            (Some("-S"), "custom file.s"),
+            (Some("-E"), "custom file.i"),
+            (None, "custom executable"),
+        ] {
+            let output_file = dir.join(output_name);
+            let dep = output_file.with_extension("d");
+            let mut command = Command::new(rnqcc());
+            command.args(cpp).arg("-MMD");
+            if let Some(stage) = stage {
+                command.arg(stage);
+            }
+            let result = command
+                .arg("-o")
+                .arg(&output_file)
+                .arg(&source)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                result.status.success(),
+                "{cpp:?} {stage:?}: {}",
+                stderr(result)
+            );
+            let contents =
+                std::fs::read_to_string(&dep).expect("missing output-based dependency file");
+            let target = output_file.to_string_lossy().replace(' ', "\\ ");
+            assert!(
+                contents.starts_with(&format!("{target}: ")),
+                "{cpp:?} {stage:?}: {contents}"
+            );
+            assert!(contents.contains("header.h"), "{contents}");
+            assert!(!source.with_extension("d").exists());
+            let _ = std::fs::remove_file(&dep);
+            let _ = std::fs::remove_file(&output_file);
+        }
+        let object = dir.join("override.o");
+        let dep = dir.join("explicit.d");
+        let result = Command::new(rnqcc())
+            .args(cpp)
+            .args(["-MMD", "-c", "-MF"])
+            .arg(&dep)
+            .args(["-MQ", "named target.o", "-o"])
+            .arg(&object)
+            .arg(&source)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(result.status.success(), "{cpp:?}: {}", stderr(result));
+        let contents = std::fs::read_to_string(&dep).unwrap();
+        assert!(contents.starts_with("named\\ target.o: "), "{contents}");
+        assert!(!object.with_extension("d").exists());
+        let _ = std::fs::remove_file(&object);
+        let _ = std::fs::remove_file(&dep);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dependency_only_output_option_writes_rule_and_respects_mf() {
+    let dir = temp_file("deps-only-output", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("source.c");
+    let header = dir.join("header.h");
+    let output = dir.join("requested.d");
+    let explicit = dir.join("explicit.d");
+    std::fs::write(&header, "#define VALUE 1\n").unwrap();
+    std::fs::write(&source, "#include \"header.h\"\nint value = VALUE;\n").unwrap();
+    for cpp in [&[][..], &["--internal-cpp"][..]] {
+        for mode in ["-M", "-MM"] {
+            let result = Command::new(rnqcc())
+                .args(cpp)
+                .arg(mode)
+                .arg("-o")
+                .arg(&output)
+                .arg(&source)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                result.status.success(),
+                "{cpp:?} {mode}: {}",
+                stderr(result)
+            );
+            assert!(
+                result.stdout.is_empty(),
+                "{cpp:?} {mode}: {:?}",
+                result.stdout
+            );
+            let text = std::fs::read_to_string(&output).expect("missing dependency output");
+            assert!(
+                text.contains("source.o:")
+                    && text.contains("source.c")
+                    && text.contains("header.h"),
+                "{text}"
+            );
+            std::fs::remove_file(&output).unwrap();
+
+            let result = Command::new(rnqcc())
+                .args(cpp)
+                .arg(mode)
+                .arg("-o")
+                .arg(&output)
+                .arg("-MF")
+                .arg(&explicit)
+                .arg(&source)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                result.status.success(),
+                "{cpp:?} {mode}: {}",
+                stderr(result)
+            );
+            assert!(explicit.exists());
+            assert!(!output.exists());
+            std::fs::remove_file(&explicit).unwrap();
+
+            let result = Command::new(rnqcc())
+                .current_dir(&dir)
+                .args(cpp)
+                .arg(mode)
+                .args(["-o", "-"])
+                .arg(&source)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                result.status.success(),
+                "{cpp:?} {mode}: {}",
+                stderr(result)
+            );
+            assert!(stdout(result).contains("header.h"));
+            assert!(!dir.join("-").exists());
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn preprocess_and_side_effect_dependencies_can_write_to_stdout() {
+    let dir = temp_file("dependency-stdout-routing", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let src = dir.join("source.c");
+    let object = dir.join("result.o");
+    let preprocessed = dir.join("result.i");
+    std::fs::write(dir.join("header.h"), "#define VALUE 42\n").unwrap();
+    std::fs::write(&src, "#include \"header.h\"\nint value = VALUE;\n").unwrap();
+    for cpp in [&[][..], &["--internal-cpp"][..]] {
+        let result = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(cpp)
+            .args(["-E", "-o", "-"])
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(result.status.success(), "{cpp:?}: {}", stderr(result));
+        assert!(stdout(result).contains("int value = 42;"));
+        assert!(!dir.join("-").exists());
+
+        for output_stdout in [false, true] {
+            let mut command = Command::new(rnqcc());
+            command
+                .current_dir(&dir)
+                .args(cpp)
+                .args(["-E", "-MMD", "-MF", "-"]);
+            if output_stdout {
+                command.args(["-o", "-"]);
+            }
+            let result = command.arg(&src).output().expect("failed to run rnqcc");
+            assert!(result.status.success(), "{cpp:?}: {}", stderr(result));
+            let text = stdout(result);
+            let body = text
+                .find("int value = 42;")
+                .expect("missing preprocessed source");
+            let deps = text.find("header.h").expect("missing header dependency");
+            assert!(body < deps, "{cpp:?}: {text}");
+            assert!(!dir.join("-").exists());
+        }
+        for (stage, path) in [("-c", &object), ("-E", &preprocessed)] {
+            let result = Command::new(rnqcc())
+                .current_dir(&dir)
+                .args(cpp)
+                .args([stage, "-MMD", "-MF", "-", "-o"])
+                .arg(path)
+                .arg(&src)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                result.status.success(),
+                "{cpp:?} {stage}: {}",
+                stderr(result)
+            );
+            assert!(stdout(result).contains("header.h"));
+            assert!(path.exists());
+            assert!(!dir.join("-").exists());
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn assembly_and_object_outputs_can_be_written_to_stdout() {
+    let dir = temp_file("compiler-stdout-output", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let src = dir.join("source.c");
+    let object = dir.join("captured.o");
+    let exe = dir.join("captured.bin");
+    std::fs::write(dir.join("header.h"), "#define VALUE 0\n").unwrap();
+    std::fs::write(
+        &src,
+        "#include \"header.h\"\nint main(void) { return VALUE; }\n",
+    )
+    .unwrap();
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let result = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(["--internal-cpp", "--target", target, "-S", "-o", "-"])
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(result.status.success(), "{target}: {}", stderr(result));
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("main"),
+            "{target}"
+        );
+        assert!(!dir.join("-").exists());
+    }
+    for cpp in [&[][..], &["--internal-cpp"][..]] {
+        let result = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(cpp)
+            .args(["-S", "-MMD", "-MF", "-", "-o", "-"])
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(result.status.success(), "{cpp:?}: {}", stderr(result));
+        let text = stdout(result);
+        assert!(
+            text.find("main").unwrap() < text.find("header.h").unwrap(),
+            "{text}"
+        );
+        assert!(!dir.join("-").exists());
+
+        let result = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(cpp)
+            .args(["-c", "-o", "-"])
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(
+            result.status.success(),
+            "{cpp:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!result.stdout.is_empty());
+        std::fs::write(&object, result.stdout).unwrap();
+        let result = Command::new("cc")
+            .arg(&object)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("failed to link object");
+        assert!(result.status.success(), "{}", stderr(result));
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+        assert!(!dir.join("-").exists());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_object_stdout_does_not_publish_partial_bytes_or_leave_spool() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_file("failed-object-stdout", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let asm = dir.join("input.s");
+    let driver = dir.join("failing-cc");
+    std::fs::write(&asm, "ignored\n").unwrap();
+    std::fs::write(
+        &driver,
+        "#!/bin/sh\nprintf partial-object\nprintf 'assembler failed\\n' >&2\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(rnqcc())
+        .env("TMPDIR", &dir)
+        .arg("--cc")
+        .arg(&driver)
+        .args(["-c", "-o", "-"])
+        .arg(&asm)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("assembler failed"));
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dependency_paths_with_make_pattern_characters_work_with_make() {
+    if Command::new("make").arg("--version").output().is_err() {
+        return;
+    }
+    let root = temp_file("make-pattern-dependencies", "dir");
+    std::fs::create_dir(&root).unwrap();
+    for (index, name) in [
+        "pct%h.h",
+        "star*h.h",
+        "ques?h.h",
+        "br[ac]k.h",
+        "back\\slash.h",
+        "back\\ space.h",
+        "back\\#hash.h",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = root.join(index.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let header = dir.join(name);
+        let src = dir.join("input.c");
+        let dep = dir.join("deps.d");
+        let target = dir.join("input.o");
+        std::fs::write(&header, "#define X 1\n").unwrap();
+        std::fs::write(&src, format!("#include \"{name}\"\nint x = X;\n")).unwrap();
+        std::fs::write(dir.join("Makefile"), "include deps.d\n").unwrap();
+        let target_file = std::fs::File::create(&target).unwrap();
+        target_file
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        for flags in [&[][..], &["--internal-cpp"][..]] {
+            // Some host preprocessors normalize backslashes as path separators.
+            if name.contains('\\') && flags.is_empty() {
+                continue;
+            }
+            let output = Command::new(rnqcc())
+                .args(flags)
+                .args(["-MM", "-MP", "-MF"])
+                .arg(&dep)
+                .arg(&src)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(
+                output.status.success(),
+                "{flags:?} {name}: {}",
+                stderr(output)
+            );
+            let check = || {
+                Command::new("make")
+                    .current_dir(&dir)
+                    .args(["-q", "-f", "Makefile"])
+                    .arg(&target)
+                    .output()
+                    .expect("failed to run make")
+            };
+            let output = check();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{flags:?} {name}: {}",
+                stderr(output)
+            );
+            std::fs::remove_file(&header).unwrap();
+            let output = check();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{flags:?} {name}: {}",
+                stderr(output)
+            );
+            std::fs::write(&header, "#define X 1\n").unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn internal_cpp_mm_mp_phony_targets_follow_user_dependency_filtering() {
     let dir = temp_file("internal-cpp-mm-mp-filtered-phony-deps", "d");
     std::fs::create_dir(&dir).expect("failed to create dep dir");
@@ -15318,6 +15824,9 @@ fn internal_cpp_accepts_c23_integer_suffixes_in_if_expressions() {
          #endif\n\
          #if 7wb == 7 && 8uwb == 8 && 9UWB == 9\n\
          int bitint_suffix_value = 13;\n\
+         #endif\n\
+         #if 1ull == 1 && 1LLU == 1 && 1uLL == 1 && 1llU == 1\n\
+         int long_long_suffix_value = 17;\n\
          #endif\n",
     )
     .expect("failed to write source");
@@ -15334,6 +15843,10 @@ fn internal_cpp_accepts_c23_integer_suffixes_in_if_expressions() {
     let stdout = stdout(output);
     assert!(stdout.contains("int size_suffix_value = 11;"), "{stdout}");
     assert!(stdout.contains("int bitint_suffix_value = 13;"), "{stdout}");
+    assert!(
+        stdout.contains("int long_long_suffix_value = 17;"),
+        "{stdout}"
+    );
 
     let _ = std::fs::remove_file(src);
 }
@@ -15379,6 +15892,10 @@ fn internal_cpp_rejects_malformed_integer_suffixes_in_if_expressions() {
         ("internal-cpp-bad-if-suffix-long-z", "1llz"),
         ("internal-cpp-bad-if-suffix-duplicate-u", "1uuwb"),
         ("internal-cpp-bad-if-suffix-trailing-b", "1b"),
+        ("internal-cpp-bad-if-suffix-split-long-long", "1lUl"),
+        ("internal-cpp-bad-if-suffix-mixed-long-case", "1lL"),
+        ("internal-cpp-bad-if-suffix-mixed-long-case-u", "1ULl"),
+        ("internal-cpp-bad-if-suffix-mixed-bitint-case", "1UwB"),
     ] {
         let src = temp_file(name, "c");
         std::fs::write(&src, format!("#if {expr}\nint value = 1;\n#endif\n"))
@@ -15438,6 +15955,51 @@ fn internal_cpp_short_circuits_if_expressions() {
     assert!(stdout.contains("int ternary_true_value = 6;"), "{stdout}");
     assert!(stdout.contains("int ternary_false_value = 7;"), "{stdout}");
 
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn internal_cpp_if_conditions_handle_types_and_character_escapes() {
+    let src = temp_file("internal-cpp-conditional-types", "c");
+    std::fs::write(
+        &src,
+        "#if (1 ? -1 : 1U) < 0 || (0 ? 1U : -1) < 0\n\
+         #error conditional must convert to unsigned\n\
+         #endif\n\
+         #if (1 ? -1 : -(1U / 0)) < 0 || (1 ? -1 : (0 | (1U / 0))) < 0\n\
+         #error unevaluated arithmetic must retain unsigned type\n\
+         #endif\n\
+         #if (1 ? -1 : (0 ? 1 : (0U / 0))) < 0\n\
+         #error nested conditional must retain unsigned type\n\
+         #endif\n\
+         #if (1 ? -1 : (0U && (1 / 0))) >= 0\n\
+         #error logical operators produce signed int\n\
+         #endif\n\
+         #if '\\101' != 65 || '\\x41' != 65 || '\\012' != 10\n\
+         #error numeric character escapes must be decoded\n\
+         #endif\n\
+         #if u'\\u1234' != 0x1234 || U'\\U0001f600' != 0x1f600\n\
+         #error universal character escapes must be decoded\n\
+         #endif\n\
+         #if (u'\\u1234' - 0x1235) < 0 || (U'\\u1234' - 0x1235) < 0 || (u8'A' - 66) < 0\n\
+         #error unicode character constants must use unsigned preprocessor arithmetic\n\
+         #endif\n\
+         #if (L'\\u1234' - 0x1235) >= 0\n\
+         #error wide character constants must use signed preprocessor arithmetic\n\
+         #endif\n\
+         int conditional_types_ok;\n",
+    )
+    .expect("failed to write source");
+
+    let output = Command::new(rnqcc())
+        .arg("--internal-cpp")
+        .arg("-nostdinc")
+        .arg("-E")
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(stdout(output).contains("int conditional_types_ok;"));
     let _ = std::fs::remove_file(src);
 }
 
@@ -17408,6 +17970,90 @@ fn internal_cpp_assert_h_honors_ndebug() {
 }
 
 #[test]
+fn internal_cpp_limits_provides_integer_limits_and_widths() {
+    let src = temp_file("internal-cpp-integer-limits", "c");
+    let asm = temp_file("internal-cpp-integer-limits", "s");
+    std::fs::write(&src, "#include <limits.h>\n\
+         #if LLONG_MIN != LONG_MIN || LLONG_MAX != LONG_MAX || ULLONG_MAX != ULONG_MAX\n\
+         #error integer limits are inconsistent\n\
+         #endif\n\
+         #ifdef __CHAR_UNSIGNED__\n\
+         _Static_assert(CHAR_MIN == 0 && CHAR_MAX == 255, \"unsigned plain char limits\");\n\
+         #else\n\
+         _Static_assert(CHAR_MIN == -128 && CHAR_MAX == 127, \"signed plain char limits\");\n\
+         #endif\n\
+         _Static_assert(LLONG_MIN == (-9223372036854775807LL - 1LL), \"long long minimum\");\n\
+         _Static_assert(LLONG_MAX == 9223372036854775807LL && ULLONG_MAX == 18446744073709551615ULL, \"long long maximum\");\n\
+         _Static_assert(BOOL_WIDTH == 1 && CHAR_WIDTH == 8 && SCHAR_WIDTH == 8 && UCHAR_WIDTH == 8, \"character widths\");\n\
+         _Static_assert(SHRT_WIDTH == 16 && USHRT_WIDTH == 16 && INT_WIDTH == 32 && UINT_WIDTH == 32, \"integer widths\");\n\
+         _Static_assert(LONG_WIDTH == 64 && ULONG_WIDTH == 64 && LLONG_WIDTH == 64 && ULLONG_WIDTH == 64, \"long widths\");\n\
+         #ifdef __APPLE__\n\
+         _Static_assert(MB_LEN_MAX == 6, \"darwin multibyte limit\");\n\
+         #else\n\
+         _Static_assert(MB_LEN_MAX == 16, \"linux multibyte limit\");\n\
+         #endif\n\
+         int main(void) { return 0; }\n").expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn internal_cpp_assert_has_void_type_and_reacts_to_ndebug_on_reinclude() {
+    let src = temp_file("internal-cpp-assert-reinclude", "c");
+    let exe = temp_file("internal-cpp-assert-reinclude", "bin");
+    std::fs::write(
+        &src,
+        "#include <assert.h>\n\
+         _Static_assert(__builtin_types_compatible_p(__typeof__(assert(1)), void), \"enabled assert type\");\n\
+         int enabled(void) { int n = 0; assert(++n); return n; }\n\
+         #define NDEBUG\n\
+         #include <assert.h>\n\
+         _Static_assert(__builtin_types_compatible_p(__typeof__(assert(1)), void), \"disabled assert type\");\n\
+         int disabled(void) { int n = 0; assert(++n); return n; }\n\
+         #undef NDEBUG\n\
+         #include <assert.h>\n\
+         int reenabled(void) { int n = 0; assert(++n); return n; }\n\
+         int main(void) { return enabled() == 1 && disabled() == 0 && reenabled() == 1 ? 42 : 1; }\n",
+    )
+    .expect("failed to write source");
+
+    let output = Command::new(rnqcc())
+        .arg("--internal-cpp")
+        .arg("-nostdinc")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
 fn internal_cpp_provides_stdatomic_virtual_header() {
     let src = temp_file("internal-cpp-stdatomic-header", "c");
     let exe = temp_file("internal-cpp-stdatomic-header", "bin");
@@ -17460,6 +18106,115 @@ fn internal_cpp_provides_stdatomic_virtual_header() {
         .expect("failed to run executable");
     assert_eq!(status.code(), Some(42));
 
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn internal_cpp_atomic_flag_uses_byte_sized_layout_and_accesses() {
+    let src = temp_file("internal-cpp-atomic-flag-byte", "c");
+    let exe = temp_file("internal-cpp-atomic-flag-byte", "bin");
+    let asm = temp_file("internal-cpp-atomic-flag-byte", "s");
+    let host_src = temp_file("internal-cpp-atomic-flag-host", "c");
+    let host_obj = temp_file("internal-cpp-atomic-flag-host", "o");
+    std::fs::write(
+        &host_src,
+        "#include <stdatomic.h>\n\
+         struct Flags { unsigned char before; atomic_flag flag; unsigned char after; };\n\
+         int host_set(struct Flags *f) { return atomic_flag_test_and_set(&f->flag); }\n\
+         int host_check(struct Flags *f) { return sizeof(*f) == 3 && f->before == 42 && f->after == 99; }\n",
+    )
+    .expect("failed to write host source");
+    let output = Command::new("cc")
+        .arg("-c")
+        .arg(&host_src)
+        .arg("-o")
+        .arg(&host_obj)
+        .output()
+        .expect("failed to run host compiler");
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(
+        &src,
+        "#include <stdatomic.h>\n\
+         #include <stddef.h>\n\
+         struct Flags { unsigned char before; atomic_flag flag; unsigned char after; };\n\
+         int host_set(struct Flags *);\n\
+         int host_check(struct Flags *);\n\
+         _Static_assert(sizeof(atomic_flag) == 1, \"flag size\");\n\
+         _Static_assert(_Alignof(atomic_flag) == 1, \"flag alignment\");\n\
+         _Static_assert(offsetof(struct Flags, flag) == 1 && offsetof(struct Flags, after) == 2, \"flag layout\");\n\
+         int main(void) {\n\
+             struct Flags f = { 42, ATOMIC_FLAG_INIT, 99 };\n\
+             int first = atomic_flag_test_and_set(&f.flag);\n\
+             int second = atomic_flag_test_and_set_explicit(&f.flag, memory_order_relaxed);\n\
+             atomic_flag_clear_explicit(&f.flag, memory_order_release);\n\
+             int third = atomic_flag_test_and_set(&f.flag);\n\
+             atomic_flag_clear(&f.flag);\n\
+             int host_first = host_set(&f);\n\
+             int local_after_host = atomic_flag_test_and_set(&f.flag);\n\
+             return first == 0 && second == 1 && third == 0 && host_first == 0 && local_after_host == 1 && host_check(&f) && f.before == 42 && f.after == 99 ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-nostdinc", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .arg(&host_obj)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+    let _ = std::fs::remove_file(host_src);
+    let _ = std::fs::remove_file(host_obj);
+}
+
+#[test]
+fn optimized_union_reads_preserve_member_widths() {
+    let src = temp_file("optimized-union-member-widths", "c");
+    let exe = temp_file("optimized-union-member-widths", "bin");
+    std::fs::write(&src, "union U { int i; unsigned char c; };\n\
+        int main(void) { union U x; x.i = 0x12345678; unsigned char a = x.c; int b = x.i; return a != 0x78 || b != 0x12345678; }\n")
+        .expect("failed to write source");
+    for flag in ["--propagate-copies", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(0),
+            "{flag}"
+        );
+    }
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
 }
@@ -18838,6 +19593,272 @@ fn internal_cpp_provides_stdint_virtual_header() {
 }
 
 #[test]
+fn internal_cpp_stdint_fast_types_match_target_and_predefined_macros() {
+    let src = temp_file("internal-cpp-stdint-fast-types", "c");
+    let asm = temp_file("internal-cpp-stdint-fast-types", "s");
+    std::fs::write(&src, "#include <stdint.h>\n\
+        _Static_assert(__builtin_types_compatible_p(int_fast8_t, __INT_FAST8_TYPE__), \"fast8\");\n\
+        _Static_assert(__builtin_types_compatible_p(uint_fast8_t, __UINT_FAST8_TYPE__), \"ufast8\");\n\
+        _Static_assert(__builtin_types_compatible_p(int_fast16_t, __INT_FAST16_TYPE__), \"fast16\");\n\
+        _Static_assert(__builtin_types_compatible_p(uint_fast16_t, __UINT_FAST16_TYPE__), \"ufast16\");\n\
+        _Static_assert(__builtin_types_compatible_p(int_fast32_t, __INT_FAST32_TYPE__), \"fast32\");\n\
+        _Static_assert(__builtin_types_compatible_p(uint_fast32_t, __UINT_FAST32_TYPE__), \"ufast32\");\n\
+        _Static_assert(INT_FAST8_MAX == __INT_FAST8_MAX__ && UINT_FAST8_MAX == __UINT_FAST8_MAX__, \"fast8 limits\");\n\
+        _Static_assert(INT_FAST16_MAX == __INT_FAST16_MAX__ && UINT_FAST16_MAX == __UINT_FAST16_MAX__, \"fast16 limits\");\n\
+        _Static_assert(INT_FAST32_MAX == __INT_FAST32_MAX__ && UINT_FAST32_MAX == __UINT_FAST32_MAX__, \"fast32 limits\");\n\
+        #ifdef __APPLE__\n\
+        _Static_assert(sizeof(int_fast16_t) == 2 && sizeof(int_fast32_t) == 4, \"Darwin ABI\");\n\
+        #else\n\
+        _Static_assert(sizeof(int_fast16_t) == 8 && sizeof(int_fast32_t) == 8, \"Linux ABI\");\n\
+        #endif\n\
+        int main(void) { return 0; }\n").expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn internal_cpp_wide_types_and_limits_match_target_abi() {
+    let src = temp_file("internal-cpp-wide-types", "c");
+    let asm = temp_file("internal-cpp-wide-types", "s");
+    std::fs::write(&src, "#include <stddef.h>\n\
+         #include <wchar.h>\n\
+         #include <stdint.h>\n\
+         #include <signal.h>\n\
+         _Static_assert(__builtin_types_compatible_p(wchar_t, __WCHAR_TYPE__), \"wchar type\");\n\
+         _Static_assert(__builtin_types_compatible_p(wint_t, __WINT_TYPE__), \"wint type\");\n\
+         _Static_assert(SIG_ATOMIC_MIN < 0 && SIG_ATOMIC_MAX == 2147483647 && sizeof(sig_atomic_t) == 4, \"signal limits\");\n\
+         _Static_assert(WCHAR_MAX == __WCHAR_MAX__ && WINT_MAX == __WINT_MAX__, \"wide max\");\n\
+         #if defined(__aarch64__) && defined(__linux__)\n\
+         _Static_assert(__builtin_types_compatible_p(wchar_t, unsigned int) && WCHAR_MIN == 0, \"aarch64 linux wchar\");\n\
+         #if (L'A' - 66) < 0\n\
+         #error wide character should be unsigned\n\
+         #endif\n\
+         #else\n\
+         _Static_assert(__builtin_types_compatible_p(wchar_t, int) && WCHAR_MIN < 0, \"signed wchar\");\n\
+         #if (L'A' - 66) >= 0\n\
+         #error wide character should be signed\n\
+         #endif\n\
+         #endif\n\
+         #ifdef __APPLE__\n\
+         _Static_assert(__builtin_types_compatible_p(wint_t, int) && WINT_MIN < 0, \"darwin wint\");\n\
+         #else\n\
+         _Static_assert(__builtin_types_compatible_p(wint_t, unsigned int) && WINT_MIN == 0, \"linux wint\");\n\
+         #endif\n\
+         int main(void) { return 0; }\n").expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn wide_string_element_type_matches_wchar_on_each_target() {
+    let src = temp_file("wide-string-element-type", "c");
+    let asm = temp_file("wide-string-element-type", "s");
+    let exe = temp_file("wide-string-element-type", "bin");
+    std::fs::write(&src, "#include <wchar.h>\n\
+        _Static_assert(_Generic(L\"x\"[0], wchar_t: 1, default: 0), \"wide element type\");\n\
+        _Static_assert(_Generic(L\"x\", wchar_t *: 1, default: 0), \"wide decay type\");\n\
+        wchar_t *global = L\"abc\";\n\
+        int main(void) { wchar_t *local = L\"abc\"; return global[1] != L'b' || local[2] != L'c'; }\n")
+        .expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "-nostdinc"])
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn prefixed_character_literals_have_target_correct_types() {
+    let src = temp_file("prefixed-character-literal-types", "c");
+    let asm = temp_file("prefixed-character-literal-types", "s");
+    let exe = temp_file("prefixed-character-literal-types", "bin");
+    std::fs::write(
+        &src,
+        "_Static_assert(_Generic('A', int: 1, default: 0), \"ordinary\");\n\
+         _Static_assert(_Generic(u8'A', unsigned char: 1, default: 0), \"utf8\");\n\
+         _Static_assert(_Generic(u'A', unsigned short: 1, default: 0), \"utf16\");\n\
+         _Static_assert(_Generic(U'A', unsigned int: 1, default: 0), \"utf32\");\n\
+         _Static_assert(sizeof(u8'A') == 1 && sizeof(u'A') == 2 && sizeof(U'A') == 4, \"sizes\");\n\
+         _Static_assert(__builtin_constant_p(u'A'), \"constant\");\n\
+         #if defined(__aarch64__) && defined(__linux__)\n\
+         _Static_assert(_Generic(L'A', unsigned int: 1, default: 0), \"unsigned wide\");\n\
+         _Static_assert(L'A' - 66 > 0, \"unsigned arithmetic\");\n\
+         #else\n\
+         _Static_assert(_Generic(L'A', int: 1, default: 0), \"signed wide\");\n\
+         _Static_assert(L'A' - 66 < 0, \"signed arithmetic\");\n\
+         #endif\n\
+         int main(void) { return u'A' != 65 || U'A' != 65 || u8'A' != 65; }\n",
+    )
+    .expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "-nostdinc"])
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(0),
+            "{flags:?}"
+        );
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn ordinary_character_escapes_follow_target_byte_signedness() {
+    let src = temp_file("character-escape-signedness", "c");
+    let asm = temp_file("character-escape-signedness", "s");
+    let exe = temp_file("character-escape-signedness", "bin");
+    std::fs::write(
+        &src,
+        "#if defined(__aarch64__) && defined(__linux__)\n\
+         #if '\\377' != 255 || '\\xff' != 255\n#error unsigned character escape\n#endif\n\
+         _Static_assert('\\377' == 255 && '\\xff' == 255, \"unsigned escape\");\n\
+         #else\n\
+         #if '\\377' != -1 || '\\xff' != -1\n#error signed character escape\n#endif\n\
+         _Static_assert('\\377' == -1 && '\\xff' == -1, \"signed escape\");\n\
+         #endif\n\
+         #if '\\0\\377' != 255\n#error multichar value\n#endif\n\
+         _Static_assert('\\0\\377' == 255, \"multichar is not a single byte\");\n\
+         int main(void) { return !__builtin_constant_p('\\377') || ('\\377' != (int)'\\xff'); }\n",
+    )
+    .expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--internal-cpp",
+                "-nostdinc",
+                "--target",
+                target,
+                "-S",
+                "-o",
+            ])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-nostdinc", "--optimize", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
 fn internal_cpp_provides_inttypes_virtual_header() {
     let src = temp_file("internal-cpp-inttypes-header", "c");
     std::fs::write(
@@ -18871,6 +19892,53 @@ fn internal_cpp_provides_inttypes_virtual_header() {
     assert!(stdout.contains("uintmax_t d = 10UL;"), "{stdout}");
 
     let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn internal_cpp_inttypes_format_macros_match_integer_types() {
+    let src = temp_file("internal-cpp-inttypes-formats", "c");
+    let exe = temp_file("internal-cpp-inttypes-formats", "bin");
+    std::fs::write(&src, "#include <inttypes.h>\n\
+        #include <stdio.h>\n\
+        #include <string.h>\n\
+        const char *fast16_format = SCNdFAST16;\n\
+        struct Input { int8_t a; unsigned char guard; uint_fast8_t b; int_least16_t c; int_fast16_t d; };\n\
+        int main(void) {\n\
+          struct Input in = { 0, 77, 0, 0, 0 };\n\
+          char buf[100];\n\
+          int n = sscanf(\"-12 250 12345 99\", \"%\" SCNd8 \" %\" SCNuFAST8 \" %\" SCNdLEAST16 \" %\" SCNdFAST16, &in.a, &in.b, &in.c, &in.d);\n\
+          snprintf(buf, sizeof(buf), \"%\" PRId8 \" %\" PRIuFAST8 \" %\" PRIdLEAST16 \" %\" PRIdFAST16, in.a, in.b, in.c, in.d);\n\
+          return n == 4 && in.guard == 77 && strcmp(buf, \"-12 250 12345 99\") == 0 ? 0 : 1;\n\
+        }\n").expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-nostdinc", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+
+    for (target, expected) in [
+        ("x86_64-linux", "\"ld\""),
+        ("aarch64-linux", "\"ld\""),
+        ("x86_64-macos", "\"hd\""),
+        ("aarch64-macos", "\"hd\""),
+    ] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "-nostdinc", "--target", target, "-E"])
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+        let marker = format!("const char *fast16_format = {expected};");
+        assert!(
+            stdout(output).contains(&marker),
+            "{target}: expected {marker}"
+        );
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
 }
 
 #[test]
@@ -21019,6 +22087,93 @@ fn compiles_hex_and_octal_string_escapes_as_bytes() {
         .expect("failed to run executable");
     assert_eq!(status.code(), Some(42));
 
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn unicode_string_characters_and_byte_escapes_remain_distinct() {
+    let src = temp_file("unicode-string-bytes", "c");
+    let exe = temp_file("unicode-string-bytes", "bin");
+    std::fs::write(
+        &src,
+        "static char global[] = \"é\";\n\
+        static char escaped[] = \"\\xe9\";\n\
+        int main(void) {\n\
+          char local[] = \"\\u00e9\";\n\
+          char *utf8 = u8\"é\";\n\
+          unsigned int *mixed = U\"π\" \"é\";\n\
+          unsigned int *split = \"\\xc3\" \"\\xa9\" U\"x\";\n\
+          __WCHAR_TYPE__ *wide_escapes = L\"\\xc3\\xa9\";\n\
+          __WCHAR_TYPE__ *wide_unicode = L\"é\";\n\
+          return sizeof(global) != 3 || sizeof(local) != 3 || sizeof(escaped) != 2 ||\n\
+                 (unsigned char)global[0] != 0xc3 || (unsigned char)global[1] != 0xa9 ||\n\
+                 (unsigned char)local[0] != 0xc3 || (unsigned char)local[1] != 0xa9 ||\n\
+                 (unsigned char)escaped[0] != 0xe9 || (unsigned char)utf8[0] != 0xc3 ||\n\
+                 mixed[0] != 0x3c0 || mixed[1] != 0xe9 || mixed[2] != 0 ||\n\
+                 split[0] != 0xc3 || split[1] != 0xa9 || split[2] != 'x' || split[3] != 0 ||\n\
+                 wide_escapes[0] != 0xc3 || wide_escapes[1] != 0xa9 || wide_escapes[2] != 0 ||\n\
+                 wide_unicode[0] != 0xe9 || wide_unicode[1] != 0;\n\
+        }\n",
+    )
+    .expect("failed to write source");
+    for flags in [
+        &[][..],
+        &["--internal-cpp"][..],
+        &["--internal-cpp", "--optimize"][..],
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(0),
+            "{flags:?}"
+        );
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn unicode_function_names_are_utf8_in_func_strings() {
+    let src = temp_file("unicode-function-name-string", "c");
+    let exe = temp_file("unicode-function-name-string", "bin");
+    std::fs::write(
+        &src,
+        "int café(void) {\n\
+        const unsigned char *s = (const unsigned char *)__func__;\n\
+        const unsigned char *f = (const unsigned char *)__FUNCTION__;\n\
+        return sizeof(__func__) != 6 || s[0] != 'c' || s[1] != 'a' || s[2] != 'f' ||\n\
+               s[3] != 0xc3 || s[4] != 0xa9 || s[5] != 0 || f[3] != 0xc3 || f[4] != 0xa9;\n\
+        }\n\
+        int main(void) { return café(); }\n",
+    )
+    .expect("failed to write source");
+    for flags in [
+        &[][..],
+        &["--internal-cpp"][..],
+        &["--internal-cpp", "--optimize"][..],
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(0),
+            "{flags:?}"
+        );
+    }
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
 }
@@ -24021,8 +25176,15 @@ fn internal_cpp_accepts_raw_non_utf8_source_bytes() {
     let exe = temp_file("internal-cpp-raw-byte", "bin");
     let mut source = b"static const unsigned char g[] = \"\\0".to_vec();
     source.push(0xff);
-    source.extend_from_slice(b"\";\nint main(void) { return sizeof g != 3 || g[1] != 255; }\n");
+    source.extend_from_slice(b"\";\nstatic const unsigned char utf8[] = \"\xc3\xa9\";\nint main(void) { return sizeof g != 3 || g[1] != 255 || sizeof utf8 != 3 || utf8[0] != 0xc3 || utf8[1] != 0xa9; }\n");
     std::fs::write(&src, source).expect("failed to write source");
+
+    let preprocessed = Command::new(rnqcc())
+        .args(["--internal-cpp", "-E"])
+        .arg(&src)
+        .output()
+        .expect("failed to preprocess");
+    assert!(preprocessed.status.success(), "{}", stderr(preprocessed));
 
     let output = Command::new(rnqcc())
         .arg("--internal-cpp")
@@ -24036,6 +25198,27 @@ fn internal_cpp_accepts_raw_non_utf8_source_bytes() {
     let run = Command::new(&exe).status().expect("failed to run output");
     assert_eq!(run.code(), Some(0));
 
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn raw_bytes_after_spliced_comment_delimiters_are_preserved() {
+    let src = temp_file("raw-byte-spliced-comment", "c");
+    let exe = temp_file("raw-byte-spliced-comment", "bin");
+    let mut source =
+        b"/\\\n/ \" ignored\n/\\\n* '\\n *\\\n/ static const unsigned char s[] = \"".to_vec();
+    source.push(0xff);
+    source.extend_from_slice(b"\";\nint main(void) { return sizeof s != 2 || s[0] != 255; }\n");
+    std::fs::write(&src, source).expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-nostdinc", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
 }
@@ -24065,6 +25248,184 @@ fn internal_cpp_reads_c_source_from_stdin() {
 
     assert!(output.status.success(), "{}", stderr(output));
     assert!(stdout(output).contains("int value = 9;"));
+}
+
+#[test]
+fn preprocessors_read_large_raw_input_from_stdin() {
+    use std::io::Write;
+
+    let exe = temp_file("internal-cpp-raw-stdin", "bin");
+    let mut source = b"/*".to_vec();
+    source.extend(std::iter::repeat_n(b'x', 2 * 64 * 1024));
+    source.extend_from_slice(b"*/\nstatic unsigned char raw[] = \"");
+    source.push(0xff);
+    source.extend_from_slice(b"\"; static unsigned char utf8[] = \"\xc3\xa9\"; int main(void) { return sizeof raw != 2 || raw[0] != 255 || sizeof utf8 != 3 || utf8[0] != 0xc3 || utf8[1] != 0xa9; }\n");
+    for flags in [&[][..], &["--internal-cpp"][..]] {
+        let mut child = Command::new(rnqcc())
+            .args(flags)
+            .args(["-nostdinc", "-x", "c", "-o"])
+            .arg(&exe)
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn rnqcc");
+        child
+            .stdin
+            .take()
+            .expect("missing stdin")
+            .write_all(&source)
+            .expect("failed to write stdin");
+        let output = child.wait_with_output().expect("failed to wait for rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    }
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn preprocess_stdout_preserves_non_utf8_bytes() {
+    use std::io::Write;
+
+    let src = temp_file("preprocessed-raw-bytes", "i");
+    std::fs::write(&src, b"char s[] = \"\xff\";\n").expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-E")
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"char s[] = \"\xff\";\n");
+
+    let mut child = Command::new(rnqcc())
+        .args(["-x", "c", "-E", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to run rnqcc");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"char s[] = \"\xff\";\n")
+        .expect("failed to write stdin");
+    let output = child.wait_with_output().expect("failed to wait for rnqcc");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.contains(&0xff), "{:?}", output.stdout);
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn stdout_streaming_preserves_bytes_across_chunk_boundaries() {
+    let src = temp_file("streamed-preprocessed-output", "i");
+    let asm = temp_file("streamed-assembly-output", "s");
+    let mut bytes: Vec<u8> = (0..(2 * 64 * 1024 + 7)).map(|i| (i % 251) as u8).collect();
+    *bytes.last_mut().unwrap() = 0xff;
+    std::fs::write(&src, &bytes).unwrap();
+    std::fs::write(&asm, &bytes).unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-E")
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut expected = bytes.clone();
+    expected.push(b'\n');
+    assert_eq!(output.stdout, expected);
+    let output = Command::new(rnqcc())
+        .args(["-S", "-o", "-"])
+        .arg(&asm)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, bytes);
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn stdin_uses_logical_name_and_current_directory_for_includes() {
+    use std::io::Write;
+
+    let dir = temp_file("internal-cpp-stdin-includes", "dir");
+    std::fs::create_dir(&dir).expect("failed to create directory");
+    std::fs::write(dir.join("local.h"), "int included_from_cwd = 42;\n")
+        .expect("failed to write header");
+    for flags in [&[][..], &["--internal-cpp"][..]] {
+        let mut child = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(flags)
+            .args(["-nostdinc", "-x", "c", "-E", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn rnqcc");
+        child.stdin.take().unwrap().write_all(
+            b"#include \"local.h\"\nconst char *file = __FILE__;\nconst char *base = __BASE_FILE__;\nint line = __LINE__;\n#line 71 \"remapped.c\"\nconst char *remapped = __FILE__;\nconst char *still_base = __BASE_FILE__;\n",
+        ).expect("failed to write stdin");
+        let output = child.wait_with_output().expect("failed to wait for rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        let output = stdout(output);
+        for expected in [
+            "int included_from_cwd = 42;",
+            "const char *file = \"<stdin>\";",
+            "const char *base = \"<stdin>\";",
+            "int line = 4;",
+            "const char *remapped = \"remapped.c\";",
+        ] {
+            assert!(
+                output.contains(expected),
+                "{flags:?}: missing {expected}: {output}"
+            );
+        }
+        if !flags.is_empty() {
+            assert!(
+                output.contains("const char *still_base = \"<stdin>\";"),
+                "{output}"
+            );
+        }
+
+        let mut child = Command::new(rnqcc())
+            .current_dir(&dir)
+            .args(flags)
+            .args(["-nostdinc", "-x", "c", "-MM", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn rnqcc");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"#include \"local.h\"\nint value;\n")
+            .unwrap();
+        let output = child.wait_with_output().expect("failed to wait for rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        let output = stdout(output);
+        assert!(output.contains("local.h"), "{flags:?}: {output}");
+        assert!(!output.contains("stdin-0.c"), "{flags:?}: {output}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -26238,6 +27599,7 @@ int getneg(int *p) { return p[-2]; }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -26302,6 +27664,7 @@ char *advance_byte(char *p, long i) { return p + i; }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -26614,6 +27977,7 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -26651,8 +28015,7 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     assert!(modshiftl.contains("\tasr x11, x9, #63"), "{modshiftl}");
     assert!(modshiftl.contains("\tand x11, x11, #7"), "{modshiftl}");
     assert!(modshiftl.contains("\tlsl x11, x11, #3"), "{modshiftl}");
-    assert!(modshiftl.contains("\tsub x9, x9, x11"), "{modshiftl}");
-    assert!(modshiftl.contains("\tmov x0, x9"), "{modshiftl}");
+    assert!(modshiftl.contains("\tsub x0, x9, x11"), "{modshiftl}");
     assert!(!modshiftl.contains("\tsdiv "), "{modshiftl}");
     for (name, condition) in [("eq128", "eq"), ("ne128", "ne")] {
         let body = body(name);
@@ -32819,4 +34182,1063 @@ int f(signed char a, signed char b, short c, short d)
     assert!(asm_text.contains("idivl"), "{asm_text}");
     assert!(!asm_text.contains("idivb"), "{asm_text}");
     assert!(!asm_text.contains("idivw"), "{asm_text}");
+}
+
+#[test]
+fn plain_char_matches_target_abi_and_remains_a_distinct_type() {
+    let src = temp_file("plain-char-target", "c");
+    let asm = temp_file("plain-char-target", "s");
+    std::fs::write(
+        &src,
+        r#"
+#include <limits.h>
+_Static_assert(__builtin_types_compatible_p(char, char), "plain char identity");
+_Static_assert(!__builtin_types_compatible_p(char, signed char), "distinct signed char");
+_Static_assert(!__builtin_types_compatible_p(char, unsigned char), "distinct unsigned char");
+_Static_assert(__builtin_types_compatible_p(__typeof__("a"[0]), char), "string element type");
+#ifdef __CHAR_UNSIGNED__
+_Static_assert(CHAR_MIN == 0 && CHAR_MAX == 255, "unsigned limits");
+_Static_assert((char)255 == 255, "unsigned cast");
+#else
+_Static_assert(CHAR_MIN == -128 && CHAR_MAX == 127, "signed limits");
+_Static_assert((char)255 == -1, "signed cast");
+#endif
+char stored = 255;
+char *text = "a";
+int load(char *p) { return *p; }
+int literal(void) { return "\377"[0]; }
+typedef char char_vector __attribute__((vector_size(4)));
+char_vector divide(char_vector a, char_vector b) { return a / b; }
+"#,
+    )
+    .expect("failed to write source");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        for optimize in [false, true] {
+            let mut command = Command::new(rnqcc());
+            command
+                .args([
+                    "--internal-cpp",
+                    "-nostdinc",
+                    "--target",
+                    target,
+                    "-S",
+                    "-o",
+                ])
+                .arg(&asm)
+                .arg(&src);
+            if optimize {
+                command.arg("--optimize");
+            }
+            let output = command.output().expect("failed to run rnqcc");
+            assert!(
+                output.status.success(),
+                "{target} optimize={optimize}: {}",
+                stderr(output)
+            );
+            if target.starts_with("aarch64-") && !optimize {
+                let assembly = std::fs::read_to_string(&asm).expect("failed to read assembly");
+                if target == "aarch64-linux" {
+                    assert!(
+                        !assembly.contains("ldrsb"),
+                        "unsigned plain char must zero-extend: {assembly}"
+                    );
+                    assert!(
+                        assembly.contains("udiv"),
+                        "unsigned plain-char vector division: {assembly}"
+                    );
+                } else {
+                    assert!(
+                        assembly.contains("ldrsb"),
+                        "signed plain char must sign-extend: {assembly}"
+                    );
+                    assert!(
+                        assembly.contains("sdiv"),
+                        "signed plain-char vector division: {assembly}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn static_small_unsigned_operands_promote_before_comparison() {
+    let src = temp_file("static-small-unsigned-promotion", "c");
+    let exe = temp_file("static-small-unsigned-promotion", "bin");
+    std::fs::write(
+        &src,
+        r#"
+_Static_assert((unsigned char)255 > -1, "small integer promotion");
+_Static_assert((unsigned int)1 > -1L, "usual arithmetic conversions");
+_Static_assert((-4L >> 1U) == -2L, "shift uses promoted left operand");
+enum { enum_comparison = (unsigned char)255 > -1 };
+int array_bound[((unsigned char)255 > -1) ? 1 : -1];
+volatile int uchar_cmp = (unsigned char)255 > -1;
+volatile int ushort_cmp = (unsigned short)65535 > -1;
+volatile int uchar_sum = (unsigned char)255 + -256;
+volatile long mixed_sum = 1U - 2L;
+volatile long shifted = -4L >> 1U;
+volatile unsigned long narrowed_scalar = (unsigned long)((short)63 - (signed char)256);
+static int pointer_elements[512];
+volatile int narrowed_pointer_diff = (signed char)(&pointer_elements[300] - &pointer_elements[0]);
+volatile unsigned long wrapped_pointer_diff = (unsigned int)(&pointer_elements[0] - &pointer_elements[1]) + 1U;
+volatile unsigned long wide_pointer_diff = (unsigned int)(&pointer_elements[0] - &pointer_elements[1]) + sizeof(char);
+volatile unsigned long narrowed_subtractions[] = {
+    (unsigned long)((short)63 - (signed char)256),
+    (unsigned long)((unsigned int)128 - (short)65535),
+    (unsigned long)((short)1 - (unsigned int)127)
+};
+volatile __int128 wide_cmp = ((unsigned char)255 > -1);
+int main(void) {
+    switch (1) { case (unsigned char)255 > -1: break; default: return 2; }
+    return enum_comparison == 1 && uchar_cmp == 1 && ushort_cmp == 1 && uchar_sum == -1 && mixed_sum == -1 && shifted == -2 && wide_cmp == 1 &&
+        narrowed_scalar == 63 && narrowed_pointer_diff == 44 && wrapped_pointer_diff == 0 && wide_pointer_diff == 4294967296UL && narrowed_subtractions[0] == 63 && narrowed_subtractions[1] == 129 && narrowed_subtractions[2] == 4294967170UL ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for optimize in [false, true] {
+        let mut command = Command::new(rnqcc());
+        command.arg("-o").arg(&exe).arg(&src);
+        if optimize {
+            command.arg("--optimize");
+        }
+        let output = command.output().expect("failed to run rnqcc");
+        assert!(output.status.success(), "{}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "optimize={optimize}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn optimized_bool_bit_fields_preserve_neighboring_bits() {
+    let src = temp_file("bool-bit-field-storage", "c");
+    let exe = temp_file("bool-bit-field-storage", "bin");
+    std::fs::write(
+        &src,
+        r#"
+struct Flags { _Bool first:1, second:1, third:1; } flags;
+void set_second(struct Flags *p, _Bool value) { p->second = value; }
+int main(void) {
+    flags.first = 1;
+    flags.third = 1;
+    set_second(&flags, 1);
+    if (!flags.first || !flags.second || !flags.third) return 1;
+    set_second(&flags, 0);
+    if (!flags.first || flags.second || !flags.third) return 2;
+    flags.second = 1;
+    flags.second ^= 1;
+    return flags.first && !flags.second && flags.third ? 42 : 3;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in ["--fold-constants", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn optimized_loop_keeps_comparison_value_after_branch() {
+    let src = temp_file("comparison-live-after-branch", "c");
+    let exe = temp_file("comparison-live-after-branch", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int main(void) {
+    int i;
+    for (i = 0; i < 10; ++i) continue;
+    return i < 10 ? 1 : 42;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in ["--cse", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag}");
+    }
+    let asm = temp_file("comparison-live-after-branch", "s");
+    let output = Command::new(rnqcc())
+        .args(["--cse", "--target", "aarch64-linux", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("failed to compile cross-target assembly");
+    assert!(output.status.success(), "{}", stderr(output));
+    let assembly = std::fs::read_to_string(&asm).expect("failed to read assembly");
+    assert!(
+        assembly.contains("cset"),
+        "live comparison must be materialized: {assembly}"
+    );
+    let _ = std::fs::remove_file(asm);
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn ipcp_keeps_loop_parameter_updates() {
+    let src = temp_file("ipcp-loop-parameter", "c");
+    let exe = temp_file("ipcp-loop-parameter", "bin");
+    std::fs::write(
+        &src,
+        r#"
+static int count_down(int value) {
+    int limit = 0;
+    while (value && limit++ < 4) --value;
+    return value;
+}
+int main(void) { return count_down(2) == 0 ? 42 : 1; }
+"#,
+    )
+    .expect("failed to write input");
+    for flag in ["--ipcp", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn aarch64_float_comparisons_preserve_operand_order_and_unordered_results() {
+    let src = temp_file("float-zero-and-nan-comparisons", "c");
+    let exe = temp_file("float-zero-and-nan-comparisons", "bin");
+    std::fs::write(
+        &src,
+        r#"
+volatile double zero;
+volatile double one = 1.0;
+int less(double a, double b) { return a < b; }
+int less_equal(double a, double b) { return a <= b; }
+int main(void) {
+    double n = zero / zero;
+    double z = 0.0;
+    if (z > one || !(z < one) || !(one > z) || one < z) return 1;
+    if (n < z || n <= z || n > z || n >= z || n == z || !(n != z)) return 2;
+    if (less(n, z) || less_equal(n, z) || less(z, n) || less_equal(z, n)) return 3;
+    return 42;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in ["--propagate-copies", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn licm_does_not_treat_loop_backedge_as_entry_preheader() {
+    let src = temp_file("licm-entry-loop", "c");
+    let exe = temp_file("licm-entry-loop", "bin");
+    std::fs::write(
+        &src,
+        r#"
+char dst[] = "12345";
+char src[] = "12345";
+void copy(char *out, char *in) {
+    for (;;) {
+        switch (*out++ = *in++) {
+        case 0: goto done;
+        case '"': case '\\': out[-1] = '\\'; *out++ = in[-1];
+        }
+    }
+ done:
+    if (dst - out != src - in) dst[0] = 0;
+}
+int main(void) { copy(dst, src); return dst[0] == '1' ? 42 : 1; }
+"#,
+    )
+    .expect("failed to write input");
+    for flags in [
+        &["--licm", "--eliminate-unreachable-code"][..],
+        &["--optimize"][..],
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flags:?}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn optimized_aarch64_stores_full_width_integer_constants() {
+    let src = temp_file("wide-constant-aggregate", "c");
+    let exe = temp_file("wide-constant-aggregate", "bin");
+    std::fs::write(
+        &src,
+        r#"
+typedef unsigned __int128 U;
+typedef U V __attribute__((vector_size(16)));
+void set(U *out) { *out = ((U)1 << 100) | 5; }
+int main(void) {
+    V v = { ((U)1 << 100) | 5 };
+    U value = 0;
+    set(&value);
+    return v[0] == value && value == (((U)1 << 100) | 5) ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    let output = Command::new(rnqcc())
+        .args(["--optimize", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let run = Command::new(&exe).status().expect("failed to run output");
+    assert_eq!(run.code(), Some(42));
+    let asm = temp_file("wide-constant-aggregate", "s");
+    let output = Command::new(rnqcc())
+        .args(["--optimize", "--target", "aarch64-linux", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("failed to compile cross-target assembly");
+    assert!(output.status.success(), "{}", stderr(output));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn optimized_code_keeps_unreachable_addressed_labels() {
+    let src = temp_file("optimized-addressed-labels", "c");
+    let exe = temp_file("optimized-addressed-labels", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int f(void) {
+    static long offsets[] = { &&last - &&first };
+    void *p = &&last;
+    if (!p) return 1;
+ first:
+    return 42 + (offsets[0] == -1);
+ last:
+    return 0;
+}
+int main(void) { return f(); }
+"#,
+    )
+    .expect("failed to write input");
+    for flag in ["--eliminate-unreachable-code", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn static_wide_integer_arrays_accept_constant_initializers() {
+    let src = temp_file("static-wide-array", "c");
+    let exe = temp_file("static-wide-array", "bin");
+    std::fs::write(
+        &src,
+        r#"
+typedef unsigned __int128 U;
+typedef U V __attribute__((vector_size(16)));
+V vector = { ((U)1 << 100) | 5 };
+volatile U narrow_wrap = (U)(1UL - 0xffffffffU);
+volatile U narrow_complement = (U)~0U;
+volatile U narrow_equality = (U)(0xffffffffU == -1);
+volatile U values[] = { 0, ((U)1 << 100) | 5, ~(U)0 };
+static __int128 signed_values[2] = { -1, -((__int128)1 << 90) };
+int main(void) {
+    return narrow_wrap == (U)0xffffffff00000002UL && narrow_complement == (U)0xffffffffU && narrow_equality == 1 &&
+        sizeof values / sizeof values[0] == 3 && values[0] == 0 &&
+        values[1] == (((U)1 << 100) | 5) && vector[0] == values[1] && values[2] == ~(U)0 &&
+        signed_values[0] == -1 && signed_values[1] == -((__int128)1 << 90) ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn conditional_constant_expressions_use_common_type() {
+    let src = temp_file("conditional-constant-type", "c");
+    let exe = temp_file("conditional-constant-type", "bin");
+    std::fs::write(&src, r#"
+typedef unsigned __int128 U;
+_Static_assert((1 ? -1 : 1U) > 0, "conditional common type");
+_Static_assert(_Generic((1 ? (unsigned char)0 : (unsigned char)1), int: 1, default: 0), "unsigned char arms promote");
+_Static_assert(_Generic((1 ? (_Bool)0 : (_Bool)1), int: 1, default: 0), "bool arms promote");
+_Static_assert(sizeof(1 ? (short)0 : (short)1) == sizeof(int), "short arms promote");
+enum { flag = (1 ? -1 : 1U) > 0 };
+volatile unsigned long narrow = 1 ? -1 : 1U;
+volatile U wide = (U)(1 ? -1 : 1UL);
+volatile U guarded = (U)(1 ? -1 : (1UL / 0));
+volatile U float_wide = (U)(1 ? 16777217 : 1.0f);
+volatile __int128 negative_wide = (__int128)-42.75;
+int main(void) {
+    switch (1) {
+        case (1 ? -1 : 1U) > 0: break;
+        default: return 1;
+    }
+    return flag == 1 && narrow == 4294967295UL && wide == (U)18446744073709551615UL && guarded == wide && float_wide == 16777216 && negative_wide == -42 ? 42 : 2;
+}
+"#).expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn float_literal_suffix_preserves_type_and_rounding() {
+    let src = temp_file("float-literal-suffix", "c");
+    let exe = temp_file("float-literal-suffix", "bin");
+    std::fs::write(
+        &src,
+        r#"
+_Static_assert(_Generic(1.0f, float: 1, default: 0), "decimal float");
+_Static_assert(_Generic(.5F, float: 1, default: 0), "leading-dot float");
+_Static_assert(_Generic(0x1.8p1f, float: 1, default: 0), "hex float");
+_Static_assert(_Generic(1.0, double: 1, default: 0), "unsuffixed double");
+_Static_assert(sizeof(1.0f) == sizeof(float), "float size");
+volatile double rounded = 1 ? 16777217 : 1.0f;
+volatile double literal = 16777217.0f;
+volatile float hex_above_midpoint = 0x1.0000010000000001p0f;
+volatile double double_above_midpoint = 0x1.0000000000000800000000000001p0;
+volatile int float_condition = 0.5 ? 1 : 2;
+int main(void) {
+    return rounded == 16777216.0 && literal == 16777216.0 && hex_above_midpoint > 1.0f && double_above_midpoint > 1.0 && float_condition == 1 ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("--internal-cpp")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    let asm = temp_file("float-literal-suffix", "s");
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "--target", target, "-S", "-o"])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to compile target");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn static_floating_arithmetic_converts_unsigned_operands() {
+    let src = temp_file("static-unsigned-float-arithmetic", "c");
+    let exe = temp_file("static-unsigned-float-arithmetic", "bin");
+    std::fs::write(
+        &src,
+        r#"
+volatile double left_double = 18446744073709551615UL + 0.0;
+volatile double right_double = 0.0 + 18446744073709551615UL;
+volatile float left_float = 18446744073709551615UL + 0.0f;
+volatile float right_float = 0.0f + 18446744073709551615UL;
+volatile int comparison = 18446744073709551615UL > 0.0;
+volatile float cast_rounding = (float)9223372586610589697UL;
+volatile float conditional_rounding = 1 ? 9223372586610589697UL : 0.0f;
+volatile float arithmetic_rounding = 9223372586610589697UL + 0.0f;
+volatile int not_zero = !-0.0;
+volatile int not_nonzero = !0.5f;
+volatile int bool_fraction = (_Bool)0.5;
+volatile int bool_negative_zero = (_Bool)-0.0;
+volatile double negated_float_arithmetic = -16777216.0f - 1.0f;
+volatile double wide_unsigned = (double)(unsigned __int128)-1;
+volatile double wide_implicit = (unsigned __int128)-1;
+volatile double wide_arithmetic = (unsigned __int128)-1 + 0.0;
+volatile double wide_conditional = 1 ? (unsigned __int128)-1 : 0.0;
+volatile double wide_condition = ((unsigned __int128)1 << 100) ? 1.0 : 2.0;
+volatile double wide_comparison = (((unsigned __int128)1 << 64) == 0) ? 1.0 : 2.0;
+volatile double wide_not = !((unsigned __int128)1 << 64);
+volatile int wide_bool = (_Bool)((unsigned __int128)1 << 64);
+volatile _Bool wide_bool_implicit = (unsigned __int128)1 << 64;
+volatile float wide_float = (float)((unsigned __int128)1 << 100);
+volatile double wide_signed = (double)-((__int128)1 << 100);
+int main(void) {
+    return left_double == 0x1p64 && right_double == 0x1p64 &&
+           left_float == 0x1p64f && right_float == 0x1p64f && comparison &&
+           cast_rounding == 0x1.000002p63f && conditional_rounding == 0x1.000002p63f &&
+           arithmetic_rounding == 0x1.000002p63f && not_zero && !not_nonzero &&
+           bool_fraction && !bool_negative_zero &&
+           negated_float_arithmetic == -16777216.0 && wide_unsigned == 0x1p128 &&
+           wide_implicit == 0x1p128 && wide_arithmetic == 0x1p128 &&
+           wide_conditional == 0x1p128 && wide_condition == 1.0 &&
+           wide_comparison == 2.0 && wide_not == 0.0 && wide_bool && wide_bool_implicit &&
+           wide_float == 0x1p100f && wide_signed == -0x1p100 ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("--internal-cpp")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn runtime_int128_to_float_conversions() {
+    let src = temp_file("runtime-int128-to-float", "c");
+    let exe = temp_file("runtime-int128-to-float", "bin");
+    let asm = temp_file("runtime-int128-to-float", "s");
+    std::fs::write(
+        &src,
+        r#"
+volatile unsigned long high = 1UL << 36;
+volatile unsigned long low = 0;
+int main(void) {
+    unsigned __int128 u = ((unsigned __int128)high << 64) | low;
+    __int128 s = -(__int128)u;
+    double ud = (double)u, sd = (double)s;
+    float uf = (float)u, sf = (float)s;
+    return ud == 0x1p100 && sd == -0x1p100 &&
+           uf == 0x1p100f && sf == -0x1p100f ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("--internal-cpp")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "--target", target, "-S", "-o"])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to compile target");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn variadic_calls_promote_float_arguments_to_double() {
+    let src = temp_file("variadic-float-promotion", "c");
+    let exe = temp_file("variadic-float-promotion", "bin");
+    let asm = temp_file("variadic-float-promotion", "s");
+    std::fs::write(
+        &src,
+        r#"
+#include <stdarg.h>
+double old_style();
+double call_old_style(float x) { return old_style(x); }
+double old_style(double x) { return x; }
+double sum(int n, ...) {
+    va_list args;
+    va_start(args, n);
+    double a = va_arg(args, double);
+    double b = va_arg(args, double);
+    va_end(args);
+    return a + b;
+}
+int main(void) {
+    volatile float f = 1.25f;
+    double (*indirect)(int, ...) = sum;
+    return sum(2, f, 2.5f) == 3.75 && indirect(2, f, 2.5f) == 3.75 &&
+           call_old_style(f) == 1.25 ? 42 : 1;
+}
+"#,
+    )
+    .expect("failed to write input");
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command
+            .arg("--internal-cpp")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        let run = Command::new(&exe).status().expect("failed to run output");
+        assert_eq!(run.code(), Some(42), "{flag:?}");
+    }
+    for target in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+    ] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "--target", target, "-S", "-o"])
+            .arg(&asm)
+            .arg(&src)
+            .output()
+            .expect("failed to compile target");
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn thread_local_access_preserves_pending_call_arguments() {
+    let src = temp_file("tls-in-call-args", "c");
+    let exe = temp_file("tls-in-call-args", "bin");
+    std::fs::write(
+        &src,
+        "extern int snprintf(char *, unsigned long, const char *, ...);\n\
+         extern int strcmp(const char *, const char *);\n\
+         _Thread_local int tl = 4;\n\
+         int main(void) {\n\
+             char buf[16];\n\
+             snprintf(buf, sizeof buf, \"%d\", tl);\n\
+             return strcmp(buf, \"4\") == 0 ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn gnu_cleanup_attribute_runs_at_scope_exit_return_break_and_continue() {
+    let src = temp_file("gnu-cleanup-attribute", "c");
+    let exe = temp_file("gnu-cleanup-attribute", "bin");
+    std::fs::write(
+        &src,
+        "static int log_sum;\n\
+         static int log_count;\n\
+         static void note(int *p) { log_sum = log_sum * 10 + *p; log_count++; }\n\
+         static int f(int n) {\n\
+             int a __attribute__((cleanup(note))) = 1;\n\
+             __attribute__((cleanup(note))) int b = 2;\n\
+             if (n == 1) return 7;\n\
+             for (int i = 3; i < 6; i++) {\n\
+                 int c __attribute__((cleanup(note))) = i;\n\
+                 if (i == 4) continue;\n\
+                 if (i == 5) break;\n\
+             }\n\
+             return 8;\n\
+         }\n\
+         int main(void) {\n\
+             int r = f(1);\n\
+             if (r != 7 || log_sum != 21 || log_count != 2) return 1;\n\
+             log_sum = 0; log_count = 0;\n\
+             r = f(2);\n\
+             if (r != 8 || log_sum != 34521 || log_count != 5) return 2;\n\
+             { int d __attribute__((cleanup(note))) = 9; }\n\
+             return log_sum == 345219 ? 0 : 3;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn fortified_snprintf_and_c11_atomics_link_without_builtin_symbols() {
+    let src = temp_file("fortified-c11-atomics", "c");
+    let exe = temp_file("fortified-c11-atomics", "bin");
+    std::fs::write(
+        &src,
+        "#include <stdio.h>\n\
+         #include <stdatomic.h>\n\
+         #include <string.h>\n\
+         int main(void) {\n\
+             char buf[16];\n\
+             _Atomic int ai = 5;\n\
+             atomic_fetch_add(&ai, 3);\n\
+             snprintf(buf, sizeof buf, \"%d\", atomic_load(&ai));\n\
+             return strcmp(buf, \"8\") == 0 ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn gnu_constructor_and_destructor_attributes_run_around_main() {
+    let src = temp_file("gnu-constructor-destructor", "c");
+    let exe = temp_file("gnu-constructor-destructor", "bin");
+    let marker = temp_file("gnu-constructor-destructor-marker", "txt");
+    std::fs::write(
+        &src,
+        format!(
+            "extern void *fopen(const char *, const char *);\n\
+             extern int fputs(const char *, void *);\n\
+             extern int fclose(void *);\n\
+             static int counter;\n\
+             __attribute__((constructor)) static void init(void) {{ counter = 7; }}\n\
+             void early(void) __attribute__((constructor));\n\
+             void early(void) {{ counter += 1; }}\n\
+             __attribute__((destructor)) static void fini(void) {{\n\
+                 void *f = fopen(\"{}\", \"w\");\n\
+                 fputs(\"done\", f);\n\
+                 fclose(f);\n\
+             }}\n\
+             int main(void) {{ return counter; }}\n",
+            marker.display()
+        ),
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(8));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default(), "done");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(marker);
+}
+
+#[test]
+fn c23_constexpr_integers_are_constant_expressions_and_bool_is_a_type() {
+    let src = temp_file("c23-constexpr-bool", "c");
+    let exe = temp_file("c23-constexpr-bool", "bin");
+    std::fs::write(
+        &src,
+        "constexpr int N = 3;\n\
+         _Static_assert(N == 3, \"constexpr value\");\n\
+         int main(void) {\n\
+             constexpr int M = N + 1;\n\
+             int arr[M] = {1, 2, 3, 4};\n\
+             bool ok = arr[3] == M;\n\
+             return ok ? arr[0] + arr[1] + arr[2] + arr[3] - 10 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("--internal-cpp")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn old_style_float_parameters_arrive_promoted_to_double() {
+    let src = temp_file("old-style-float-param", "c");
+    let exe = temp_file("old-style-float-param", "bin");
+    std::fs::write(
+        &src,
+        "float scale(x, n) float x; int n; { return x * n; }\n\
+         int main(void) {\n\
+             float scale();\n\
+             float v = 1.5f;\n\
+             return scale(v, 4) == 6.0f ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn compound_assignment_through_pointer_to_pointer_scales_by_pointee_size() {
+    let src = temp_file("deref-pointer-compound-assign", "c");
+    let exe = temp_file("deref-pointer-compound-assign", "bin");
+    std::fs::write(
+        &src,
+        "typedef struct { int a; double d; } T;\n\
+         void f1(int **t, int n) { *t += n; }\n\
+         void f2(T **t, int n) { *t += n; }\n\
+         void f3(T **t, int n) { (*t) -= n; }\n\
+         int main(void) {\n\
+             int ia[32]; T ta[32];\n\
+             int *ip = ia; T *tp = ta;\n\
+             f1(&ip, 5); f2(&tp, 7); f3(&tp, 2);\n\
+             return (ip - ia == 5 && tp - ta == 5) ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn parenthesized_function_name_call_and_plain_inline_internal_linkage() {
+    let a = temp_file("paren-call-a", "c");
+    let b = temp_file("paren-call-b", "c");
+    let exe = temp_file("paren-call", "bin");
+    std::fs::write(
+        &a,
+        "inline int twice(int x) { return 2 * x; }\n\
+         int helper(int x);\n\
+         #define helper(x) 0\n\
+         int main(void) { return (helper)(3) + twice(2) - 7; }\n",
+    )
+    .expect("failed to write source");
+    std::fs::write(
+        &b,
+        "inline int twice(int x) { return 2 * x; }\n\
+         int helper(int x) { return x + twice(0); }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(a);
+    let _ = std::fs::remove_file(b);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn complex_double_returns_use_register_abi_and_conditionals_copy_both_lanes() {
+    let src = temp_file("complex-abi-conditional", "c");
+    let exe = temp_file("complex-abi-conditional", "bin");
+    std::fs::write(
+        &src,
+        "double _Complex csqrt(double _Complex);\n\
+         static double _Complex id(double _Complex z) { return z; }\n\
+         static double _Complex neg(double _Complex z) { return -z; }\n\
+         int main(void) {\n\
+             volatile int flag = 1;\n\
+             double _Complex a = 1.0 + 2.0i;\n\
+             double _Complex p = flag ? id(a) : neg(a);\n\
+             flag = 0;\n\
+             double _Complex q = flag ? a : -a;\n\
+             double _Complex r = csqrt(-4.0 + 0.0i);\n\
+             if (__real__ p != 1.0 || __imag__ p != 2.0) return 1;\n\
+             if (__real__ q != -1.0 || __imag__ q != -2.0) return 2;\n\
+             if (__real__ r != 0.0 || __imag__ r != 2.0) return 3;\n\
+             return 0;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe)
+        .status()
+        .expect("failed to run executable");
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
 }

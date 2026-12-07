@@ -26,6 +26,18 @@ fn licm_once(
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
 ) -> bool {
+    // Every cycle in a graph ordered by block number contains an edge to an
+    // earlier (or the same) block.  Skip the expensive dominator analysis
+    // entirely for acyclic functions, including very large switch tables.
+    let has_backward_edge = cfg.blocks.iter().any(|block| {
+        block
+            .successors
+            .iter()
+            .any(|successor| matches!(successor, crate::cfg::NodeId::Block(id) if *id <= block.id))
+    });
+    if !has_backward_edge {
+        return false;
+    }
     let dominators = compute_dominators(cfg);
     let mut backedges = Vec::with_capacity(cfg.blocks.len());
 
@@ -205,6 +217,11 @@ fn loop_preheader(
 ) -> Option<usize> {
     let mut preheader = None;
     for pred in &cfg.blocks[header].predecessors {
+        if *pred == crate::cfg::NodeId::Entry {
+            // Function entry reaches this header without passing through any
+            // block, so no existing predecessor can serve as its preheader.
+            return None;
+        }
         let crate::cfg::NodeId::Block(id) = pred else {
             continue;
         };

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 mod constant_folding;
 mod cse;
 mod inline;
-mod instr_utils;
+pub(crate) mod instr_utils;
 mod ipcp;
 mod licm;
 mod unreachable;
@@ -100,10 +100,50 @@ pub fn optimize_program(program: &mut TackyProgram, flags: &OptimizationFlags) {
     if flags.interprocedural_constant_propagation {
         interprocedural_constant_propagation(program);
     }
+    let mut external_labels = HashSet::new();
+    if flags.eliminate_unreachable_code {
+        for top in &program.top_level {
+            let inits: &[StaticInit] = match top {
+                TackyTopLevel::StaticVar(var) => &var.init_values,
+                TackyTopLevel::StaticConstant(constant) => std::slice::from_ref(&constant.init),
+                _ => continue,
+            };
+            for init in inits {
+                match init {
+                    StaticInit::PointerInit(label) | StaticInit::PointerInitOffset(label, _) => {
+                        external_labels.insert(label.clone());
+                    }
+                    StaticInit::LabelDiffInit(left, right, _) => {
+                        external_labels.insert(left.clone());
+                        external_labels.insert(right.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !external_labels.is_empty() {
+            let referenced_labels: HashSet<String> = program
+                .top_level
+                .iter()
+                .filter_map(|top| match top {
+                    TackyTopLevel::Function(func) => Some(&func.body),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|instr| match instr {
+                    TackyInstr::Label(label) if external_labels.contains(label) => {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            external_labels = referenced_labels;
+        }
+    }
     let types = &program.symbol_types;
     for top in &mut program.top_level {
         if let TackyTopLevel::Function(func) = top {
-            optimize_function(func, flags, types, &static_var_names);
+            optimize_function(func, flags, types, &static_var_names, &external_labels);
         }
     }
 }
@@ -113,6 +153,7 @@ fn optimize_function(
     flags: &OptimizationFlags,
     types: &indexmap::IndexMap<String, CType>,
     static_var_names: &HashSet<String>,
+    external_labels: &HashSet<String>,
 ) {
     if func.body.is_empty() {
         return;
@@ -120,14 +161,14 @@ fn optimize_function(
 
     let static_vars = referenced_static_vars(&func.body, static_var_names);
 
-    run_post_transform_cleanup(func, flags, types);
+    run_post_transform_cleanup(func, flags, types, external_labels);
 
     if flags.propagate_copies && !func.body.is_empty() {
         let aliased_vars = function_aliased_vars(func, &static_vars);
         run_copy_propagation(func, types, &aliased_vars);
-        func.body = cse_copy_from_offset(std::mem::take(&mut func.body));
+        func.body = cse_copy_from_offset(std::mem::take(&mut func.body), types);
 
-        run_post_transform_cleanup(func, flags, types);
+        run_post_transform_cleanup(func, flags, types, external_labels);
     }
 
     if flags.eliminate_common_subexpressions && !func.body.is_empty() {
@@ -140,7 +181,7 @@ fn optimize_function(
             let aliased_vars = function_aliased_vars(func, &static_vars);
             run_copy_propagation(func, types, &aliased_vars);
         }
-        run_post_transform_cleanup(func, flags, types);
+        run_post_transform_cleanup(func, flags, types, external_labels);
     }
 
     if flags.licm && !func.body.is_empty() {
@@ -153,14 +194,14 @@ fn optimize_function(
             let aliased_vars = function_aliased_vars(func, &static_vars);
             run_copy_propagation(func, types, &aliased_vars);
         }
-        run_post_transform_cleanup(func, flags, types);
+        run_post_transform_cleanup(func, flags, types, external_labels);
     }
 
     if flags.eliminate_dead_stores && !func.body.is_empty() {
         let aliased_vars = function_aliased_vars(func, &static_vars);
         let dse_changed = run_dead_store_elimination(func, &aliased_vars, &static_vars);
         if dse_changed && (flags.fold_constants || flags.eliminate_unreachable_code) {
-            run_post_transform_cleanup(func, flags, types);
+            run_post_transform_cleanup(func, flags, types, external_labels);
         }
     }
 
@@ -169,7 +210,7 @@ fn optimize_function(
         run_copy_propagation(func, types, &aliased_vars);
 
         if flags.fold_constants || flags.eliminate_unreachable_code {
-            run_post_transform_cleanup(func, flags, types);
+            run_post_transform_cleanup(func, flags, types, external_labels);
         }
     }
 }
@@ -188,6 +229,7 @@ fn run_post_transform_cleanup(
     func: &mut TackyFunction,
     flags: &OptimizationFlags,
     types: &indexmap::IndexMap<String, CType>,
+    external_labels: &HashSet<String>,
 ) {
     if !flags.fold_constants && !flags.eliminate_unreachable_code {
         return;
@@ -202,7 +244,8 @@ fn run_post_transform_cleanup(
             changed |= did_change;
         }
         if flags.eliminate_unreachable_code && !func.body.is_empty() {
-            let (body, did_change) = unreachable_code_elimination(std::mem::take(&mut func.body));
+            let (body, did_change) =
+                unreachable_code_elimination(std::mem::take(&mut func.body), external_labels);
             func.body = body;
             changed |= did_change;
         }

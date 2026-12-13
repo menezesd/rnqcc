@@ -1552,9 +1552,7 @@ fn invert_condition(cc: &CondCode) -> CondCode {
     }
 }
 
-/// Fuse `cmp; mov $0; setcc; test; j{e,ne}` when the boolean has no other
-/// use.  The zeroing move preserves the flags for `setcc`; the final test only
-/// branches on that 0/1 result, so the original comparison can branch directly.
+/// Branch on the original flags while preserving the materialized boolean.
 fn fused_setcc_branch(instrs: &[AsmInstr], index: usize) -> Option<(CondCode, String)> {
     if !matches!(instrs.get(index), Some(AsmInstr::Cmp(..))) {
         return None;
@@ -1605,6 +1603,8 @@ fn emit_function(w: &mut dyn Write, func: &AsmFunction, platform: &Target) -> st
         let instr = &instrs[idx];
         if let Some((cc, label)) = fused_setcc_branch(instrs, idx) {
             emit_instruction(w, instr, platform)?;
+            emit_instruction(w, &instrs[idx + 1], platform)?;
+            emit_instruction(w, &instrs[idx + 2], platform)?;
             emit_instruction(w, &AsmInstr::JmpCC(cc, label), platform)?;
             idx += 5;
             continue;
@@ -2099,7 +2099,7 @@ mod tests {
 
         assert!(asm.contains("\tcmpl $1, %eax\n"), "{asm}");
         assert!(asm.contains("\tjg .Lfalse\n"), "{asm}");
-        assert!(!asm.contains("setle"), "{asm}");
+        assert!(asm.contains("setle"), "{asm}");
         assert!(!asm.contains("testl %edx, %edx"), "{asm}");
     }
 

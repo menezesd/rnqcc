@@ -363,6 +363,8 @@ pub struct TackyGen {
     cleanup_scopes: Vec<Vec<(String, String)>>,
     /// Number of cleanup scopes open when each breakable statement started.
     cleanup_loop_depth: HashMap<String, usize>,
+    /// Number of cleanup scopes open at each label in the current function.
+    label_cleanup_depth: HashMap<String, usize>,
     inline_va_arg_pack_functions: IndexMap<String, FunctionDeclaration>,
     nested_capture_slots: HashMap<String, Vec<NestedCaptureSlot>>,
     current_nonlocal_label_envs: HashMap<String, String>,
@@ -421,6 +423,7 @@ impl TackyGen {
             no_instrument_functions: std::collections::HashSet::new(),
             cleanup_scopes: Vec::new(),
             cleanup_loop_depth: HashMap::new(),
+            label_cleanup_depth: HashMap::new(),
             inline_va_arg_pack_functions: IndexMap::new(),
             nested_capture_slots: HashMap::new(),
             current_nonlocal_label_envs: HashMap::new(),
@@ -464,6 +467,7 @@ impl TackyGen {
                 stack_arg_indices: std::collections::HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 2,
                 hidden_return: false,
@@ -1110,6 +1114,7 @@ impl TackyGen {
                 stack_arg_indices: std::collections::HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 3,
                 hidden_return: false,
@@ -1194,6 +1199,11 @@ impl TackyGen {
                 .struct_defs
                 .get(tag)
                 .map(|def| {
+                    if self.target.arch == Arch::AArch64
+                        && def.hfa_fields_with(&self.struct_defs).is_some()
+                    {
+                        return false;
+                    }
                     matches!(
                         def.classify_with(&self.struct_defs).as_slice(),
                         [ParamClass::Memory]
@@ -1332,6 +1342,7 @@ impl TackyGen {
             stack_arg_indices: std::collections::HashSet::new(),
             memory_arg_blocks: Vec::new(),
             struct_arg_groups: Vec::new(),
+            hfa_arg_groups: Vec::new(),
             variadic: false,
             fixed_flat_arg_count: 3,
             hidden_return: false,
@@ -2335,7 +2346,15 @@ impl TackyGen {
                 FullType::Scalar(CType::Int)
             }
             Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _) => {
-                if let Some(ft) = self.func_full_types.get(name) {
+                if matches!(
+                    name.as_str(),
+                    "__builtin_va_start"
+                        | "__builtin_c23_va_start"
+                        | "__builtin_va_copy"
+                        | "__va_copy"
+                ) {
+                    FullType::Scalar(CType::Void)
+                } else if let Some(ft) = self.func_full_types.get(name) {
                     ft.clone()
                 } else {
                     let ret_type = self
@@ -2718,6 +2737,7 @@ impl TackyGen {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2770,6 +2790,7 @@ impl TackyGen {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,

@@ -6076,6 +6076,13 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 } else {
                     Vec::new()
                 };
+                if invocation.src == "-" {
+                    // GCC diagnoses changes to this predefined macro; do not
+                    // turn our own stdin normalization into a -Werror failure.
+                    args.push(OsString::from("-Wno-builtin-macro-redefined"));
+                    args.push(OsString::from("-U__BASE_FILE__"));
+                    args.push(OsString::from("-D__BASE_FILE__=\"<stdin>\""));
+                }
                 args.push(OsString::from("-U__SIZEOF_LONG_DOUBLE__"));
                 args.push(OsString::from(format!(
                     "-D__SIZEOF_LONG_DOUBLE__={}",

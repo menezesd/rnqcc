@@ -3942,6 +3942,58 @@ impl TackyGen {
         }
     }
 
+    /// Record the cleanup-scope depth at each label so a `goto` can run the
+    /// cleanups of every scope it leaves.  The function body is emitted as the
+    /// first cleanup scope, matching `emit_block`.
+    pub(super) fn collect_label_cleanup_depths_block(
+        block: &Block,
+        depth: usize,
+        depths: &mut HashMap<String, usize>,
+    ) {
+        for item in block {
+            if let BlockItem::Statement(stmt) = item {
+                Self::collect_label_cleanup_depths_stmt(stmt, depth, depths);
+            }
+        }
+    }
+
+    pub(super) fn collect_label_cleanup_depths_stmt(
+        stmt: &Statement,
+        depth: usize,
+        depths: &mut HashMap<String, usize>,
+    ) {
+        match stmt {
+            Statement::Label(name, body) => {
+                depths.insert(name.clone(), depth);
+                Self::collect_label_cleanup_depths_stmt(body, depth, depths);
+            }
+            Statement::Block(block) => {
+                Self::collect_label_cleanup_depths_block(block, depth + 1, depths);
+            }
+            Statement::If(_, then_stmt, else_stmt) => {
+                Self::collect_label_cleanup_depths_stmt(then_stmt, depth, depths);
+                if let Some(else_stmt) = else_stmt {
+                    Self::collect_label_cleanup_depths_stmt(else_stmt, depth, depths);
+                }
+            }
+            Statement::While { body, .. }
+            | Statement::DoWhile { body, .. }
+            | Statement::For { body, .. }
+            | Statement::Switch { body, .. }
+            | Statement::Case { body, .. }
+            | Statement::Default { body, .. } => {
+                Self::collect_label_cleanup_depths_stmt(body, depth, depths);
+            }
+            Statement::Return(_)
+            | Statement::Expression(_)
+            | Statement::Break(_)
+            | Statement::Continue(_)
+            | Statement::Goto(_)
+            | Statement::IndirectGoto(_)
+            | Statement::Null => {}
+        }
+    }
+
     pub(super) fn collect_block_labels(block: &Block, labels: &mut HashSet<String>) {
         for item in block {
             if let BlockItem::Statement(stmt) = item {
@@ -4375,6 +4427,8 @@ impl TackyGen {
         Self::collect_block_label_bodies(&body, &mut self.current_label_bodies);
         let saved_escaped_functions = std::mem::take(&mut self.current_escaped_functions);
         Self::collect_escaped_function_refs_block(&body, &mut self.current_escaped_functions);
+        self.label_cleanup_depth.clear();
+        Self::collect_label_cleanup_depths_block(&body, 1, &mut self.label_cleanup_depth);
         self.local_label_stack.push(local_labels);
         let saved_deprecated_vars = std::mem::take(&mut self.deprecated_vars);
         let saved_warned_deprecated_vars = std::mem::take(&mut self.warned_deprecated_vars);
@@ -4398,12 +4452,39 @@ impl TackyGen {
             None
         };
         let hidden_ret_ptr_name = self.hidden_ret_ptr.clone();
+        let return_hfa = match &func.return_full_type {
+            Some(FullType::Struct(tag)) => self
+                .struct_defs
+                .get(tag)
+                .and_then(|def| def.hfa_layout_with(&self.struct_defs)),
+            Some(ft) if ft.is_complex() => match ft {
+                FullType::Vector {
+                    elem,
+                    complex: true,
+                    ..
+                } => match elem.as_ref() {
+                    FullType::Scalar(CType::Float) => Some(HfaLayout {
+                        elem: CType::Float,
+                        count: 2,
+                    }),
+                    FullType::Scalar(CType::Double) => Some(HfaLayout {
+                        elem: CType::Double,
+                        count: 2,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
 
         // Register params — decompose struct params into eightbytes
         let mut tacky_params = Vec::new();
         let mut stack_params = std::collections::HashSet::new();
         let mut memory_param_blocks = Vec::new();
         let mut struct_param_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        let mut hfa_param_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
+        let mut hfa_param_fixups: Vec<(String, Vec<(String, i64)>)> = Vec::new();
         let mut complex_param_fixups: Vec<(String, usize)> = Vec::new();
         if let Some(ref ret_ptr) = hidden_ret_ptr_name {
             tacky_params.push(ret_ptr.clone());
@@ -4439,7 +4520,35 @@ impl TackyGen {
             if let FullType::Struct(ref tag) = ft {
                 if let Some(def) = self.struct_defs.get(tag).cloned() {
                     let classes = def.classify_with(&self.struct_defs);
-                    if classes.len() == 1 && classes[0] == ParamClass::Memory {
+                    let hfa_fields = if self.target.arch == Arch::AArch64 {
+                        def.hfa_fields_with(&self.struct_defs)
+                    } else {
+                        None
+                    };
+                    let is_hfa_param = hfa_fields.is_some();
+                    if let Some(fields) = hfa_fields {
+                        // AAPCS64: pass each HFA member in its own SIMD/FP
+                        // register, so decompose the struct into member-typed
+                        // params and reassemble them afterwards.
+                        let group_start = tacky_params.len();
+                        let hfa_elem = fields[0].1;
+                        let mut fixups = Vec::with_capacity(fields.len());
+                        for (member_index, (offset, member_type)) in fields.into_iter().enumerate()
+                        {
+                            let param_name = format!("{}_hfa{}", name, member_index);
+                            self.var_types.insert(param_name.clone(), member_type);
+                            self.symbol_types.insert(param_name.clone(), member_type);
+                            tacky_params.push(param_name.clone());
+                            let offset = i64::try_from(offset).map_err(|_| {
+                                "aggregate parameter offset is too large".to_string()
+                            })?;
+                            fixups.push((param_name, offset));
+                        }
+                        let count = fixups.len();
+                        struct_param_groups.push((group_start, count, vec![true; count]));
+                        hfa_param_groups.push((group_start, count, hfa_elem, count));
+                        hfa_param_fixups.push((name.clone(), fixups));
+                    } else if classes.len() == 1 && classes[0] == ParamClass::Memory {
                         let param_name = format!("{}_mem", name);
                         let param_idx = tacky_params.len();
                         self.var_types.insert(param_name.clone(), CType::Pointer);
@@ -4469,7 +4578,9 @@ impl TackyGen {
                     // Register the original struct var — allocate enough for eightbyte storage
                     let classes = def.classify_with(&self.struct_defs);
                     let alloc_size = std::cmp::max(def.size, classes.len() * 8);
-                    struct_param_fixups.push((name.clone(), tag.clone(), def));
+                    if !is_hfa_param {
+                        struct_param_fixups.push((name.clone(), tag.clone(), def));
+                    }
                     self.register_var(name, ft.clone());
                     self.array_sizes.insert(name.clone(), alloc_size);
                     continue;
@@ -4553,6 +4664,17 @@ impl TackyGen {
             }
         }
 
+        // Reassemble AArch64 HFA params from their per-member registers.
+        for (name, members) in &hfa_param_fixups {
+            for (param_name, offset) in members {
+                self.emit(TackyInstr::CopyToOffset {
+                    src: TackyVal::Var(param_name.clone()),
+                    dst_name: name.clone(),
+                    offset: *offset,
+                });
+            }
+        }
+
         for (name, elem_size) in &complex_param_fixups {
             for eb_idx in 0usize..2 {
                 let param_name = format!("{}_eb{}", name, eb_idx);
@@ -4591,6 +4713,8 @@ impl TackyGen {
             stack_params,
             memory_param_blocks,
             struct_param_groups,
+            hfa_param_groups,
+            return_hfa,
         }))
     }
 }

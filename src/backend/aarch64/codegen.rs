@@ -24,7 +24,7 @@ const FP_ARG_REGS: [XmmReg; 8] = [
     XmmReg::XMM7,
 ];
 const RETURN_GP_REGS: [Reg; 2] = [Reg::AX, Reg::DI];
-const RETURN_FP_REGS: [XmmReg; 2] = [XmmReg::XMM0, XmmReg::XMM1];
+const RETURN_FP_REGS: [XmmReg; 4] = [XmmReg::XMM0, XmmReg::XMM1, XmmReg::XMM2, XmmReg::XMM3];
 const STACK_ALIGNMENT: i32 = 16;
 const STACK_SLOT_SIZE: i32 = 8;
 const MIN_STACK_SLOT_SIZE: i32 = 4;
@@ -2390,6 +2390,82 @@ fn emit_aggregate_copy_chunk(
     Ok(())
 }
 
+/// AAPCS64 homogeneous floating-point aggregate members of a struct-valued
+/// temporary, with their byte offsets.
+fn hfa_fields_for_val(
+    val: &TackyVal,
+    var_struct_tags: &HashMap<String, String>,
+    struct_defs: &IndexMap<String, StructDef>,
+) -> Option<Vec<(usize, CType)>> {
+    let TackyVal::Var(name) = val else {
+        return None;
+    };
+    let tag = var_struct_tags.get(name)?;
+    struct_defs.get(tag)?.hfa_fields_with(struct_defs)
+}
+
+fn hfa_elem_asm_type(ctype: CType) -> Option<AsmType> {
+    match ctype {
+        CType::Float => Some(AsmType::Float),
+        CType::Double => Some(AsmType::Double),
+        _ => None,
+    }
+}
+
+fn move_hfa_to_return_regs(
+    instructions: &mut Vec<AsmInstr>,
+    val: &TackyVal,
+    fields: &[(usize, CType)],
+    stack_slots: &HashMap<String, i32>,
+    global_vars: &HashSet<String>,
+) -> Result<(), String> {
+    let TackyVal::Var(name) = val else {
+        return Err("AArch64 backend can only return struct variables".to_string());
+    };
+    for (index, &(offset, ctype)) in fields.iter().enumerate() {
+        let Some(reg) = RETURN_FP_REGS.get(index) else {
+            return Err("AArch64 backend HFA return has too many members".to_string());
+        };
+        let ty = hfa_elem_asm_type(ctype)
+            .ok_or_else(|| "AArch64 backend HFA return has a non-floating member".to_string())?;
+        let offset = i64::try_from(offset)
+            .map_err(|_| format!("AArch64 backend aggregate offset too large: {name}"))?;
+        instructions.push(AsmInstr::Mov(
+            ty,
+            stack_or_data_operand(name, offset, stack_slots, global_vars)?,
+            AsmOperand::Xmm(*reg),
+        ));
+    }
+    Ok(())
+}
+
+fn move_return_regs_to_hfa(
+    instructions: &mut Vec<AsmInstr>,
+    dst: &TackyVal,
+    fields: &[(usize, CType)],
+    stack_slots: &HashMap<String, i32>,
+    global_vars: &HashSet<String>,
+) -> Result<(), String> {
+    let TackyVal::Var(name) = dst else {
+        return Err("AArch64 backend can only store struct returns into variables".to_string());
+    };
+    for (index, &(offset, ctype)) in fields.iter().enumerate() {
+        let Some(reg) = RETURN_FP_REGS.get(index) else {
+            return Err("AArch64 backend HFA return has too many members".to_string());
+        };
+        let ty = hfa_elem_asm_type(ctype)
+            .ok_or_else(|| "AArch64 backend HFA return has a non-floating member".to_string())?;
+        let offset = i64::try_from(offset)
+            .map_err(|_| format!("AArch64 backend aggregate offset too large: {name}"))?;
+        instructions.push(AsmInstr::Mov(
+            ty,
+            AsmOperand::Xmm(*reg),
+            stack_or_data_operand(name, offset, stack_slots, global_vars)?,
+        ));
+    }
+    Ok(())
+}
+
 fn move_struct_to_return_regs(
     instructions: &mut Vec<AsmInstr>,
     val: &TackyVal,
@@ -3263,6 +3339,7 @@ fn compute_register_candidates(
             stack_arg_indices,
             memory_arg_blocks,
             struct_arg_groups,
+            hfa_arg_groups: _,
             variadic,
             hidden_return,
             ..
@@ -3344,6 +3421,16 @@ fn compute_ret_regs(
         }
         let tag = var_struct_tags.get(name)?;
         let def = struct_defs.get(tag)?;
+        if let Some(fields) = def.hfa_fields_with(struct_defs) {
+            return Some(
+                fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, _)| RETURN_FP_REGS.get(index).copied())
+                    .map(RegId::Xmm)
+                    .collect(),
+            );
+        }
         let classes = def.classify_with(struct_defs);
         if !struct_classes_return_in_registers(&classes) {
             return Some(vec![RegId::Gp(Reg::AX)]);
@@ -3684,6 +3771,11 @@ fn convert_function(
     for (start, count, is_sse) in &function.struct_param_groups {
         param_groups.insert(*start, (*count, is_sse.as_slice()));
     }
+    let mut hfa_param_groups: HashMap<usize, (usize, CType)> =
+        HashMap::with_capacity(function.hfa_param_groups.len());
+    for (start, count, elem, _) in &function.hfa_param_groups {
+        hfa_param_groups.insert(*start, (*count, *elem));
+    }
     let mut memory_param_blocks: HashMap<usize, (&String, usize)> =
         HashMap::with_capacity(function.memory_param_blocks.len());
     for (index, name, size) in &function.memory_param_blocks {
@@ -3706,6 +3798,43 @@ fn convert_function(
             )?;
             stack_param_count += size.div_ceil(STACK_SLOT_SIZE as usize);
             param_index += 1;
+            continue;
+        }
+        if let Some((count, elem)) = hfa_param_groups.get(&param_index).copied() {
+            let elem_ty = hfa_elem_asm_type(elem).ok_or_else(|| {
+                "AArch64 backend HFA parameter has a non-floating member".to_string()
+            })?;
+            let size = count
+                .checked_mul(elem.size() as usize)
+                .ok_or_else(|| "AArch64 HFA parameter size overflow".to_string())?;
+            let fits_registers = fp_param_count + count <= FP_ARG_REGS.len();
+            for member_index in 0..count {
+                let param = &function.params[param_index + member_index];
+                let dst = val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?;
+                let src = if fits_registers {
+                    let src = AsmOperand::Xmm(FP_ARG_REGS[fp_param_count]);
+                    fp_param_count += 1;
+                    src
+                } else {
+                    let byte_offset = i32::try_from(
+                        member_index
+                            .checked_mul(elem.size() as usize)
+                            .ok_or_else(|| "AArch64 HFA parameter size overflow".to_string())?,
+                    )
+                    .map_err(|_| "AArch64 HFA parameter offset is too large".to_string())?;
+                    let offset = stack_arg_offset(frame_size, stack_param_count)?
+                        .checked_add(byte_offset)
+                        .ok_or_else(|| "AArch64 incoming argument offset overflow".to_string())?;
+                    AsmOperand::Stack(i64::from(offset))
+                };
+                instructions.push(AsmInstr::Mov(elem_ty, src, dst));
+            }
+            if !fits_registers {
+                stack_param_count = stack_param_count
+                    .checked_add(size.div_ceil(STACK_SLOT_SIZE as usize))
+                    .ok_or_else(|| "AArch64 incoming stack slot count overflow".to_string())?;
+            }
+            param_index += count;
             continue;
         }
         if let Some((count, is_sse)) = param_groups.get(&param_index) {
@@ -4816,6 +4945,22 @@ fn convert_function(
             }
             TackyInstr::Return(val) => {
                 if val_ctype(val, types) == Some(CType::Struct) {
+                    if let Some(fields) = hfa_fields_for_val(val, var_struct_tags, struct_defs) {
+                        move_hfa_to_return_regs(
+                            &mut instructions,
+                            val,
+                            &fields,
+                            &stack_slots,
+                            global_vars,
+                        )?;
+                        emit_epilogue(
+                            &mut instructions,
+                            frame_size,
+                            large_stack_size,
+                            link_register_offset,
+                        );
+                        continue;
+                    }
                     let classes = struct_classes_for_val(val, var_struct_tags, struct_defs)
                         .ok_or_else(|| {
                             "AArch64 backend missing struct class for return value".to_string()
@@ -5459,6 +5604,7 @@ fn convert_function(
                 stack_arg_indices,
                 memory_arg_blocks,
                 struct_arg_groups,
+                hfa_arg_groups,
                 variadic,
                 fixed_flat_arg_count,
                 hidden_return,
@@ -5469,6 +5615,11 @@ fn convert_function(
                 for (start, count, is_sse) in struct_arg_groups {
                     arg_groups.insert(*start, (*count, is_sse.as_slice()));
                 }
+                let mut hfa_groups: HashMap<usize, (usize, CType)> =
+                    HashMap::with_capacity(hfa_arg_groups.len());
+                for (start, count, elem, _) in hfa_arg_groups {
+                    hfa_groups.insert(*start, (*count, *elem));
+                }
                 let mut memory_blocks: HashMap<usize, (usize, usize)> =
                     HashMap::with_capacity(memory_arg_blocks.len());
                 for (index, size, align) in memory_arg_blocks {
@@ -5476,6 +5627,11 @@ fn convert_function(
                 }
                 enum StackArg<'a> {
                     Scalar(AsmType, &'a TackyVal),
+                    Hfa {
+                        vals: &'a [TackyVal],
+                        elem: CType,
+                        size: usize,
+                    },
                     MemoryBlock {
                         src_ptr: &'a TackyVal,
                         size: usize,
@@ -5488,6 +5644,7 @@ fn convert_function(
                         match self {
                             StackArg::Scalar(AsmType::Octword | AsmType::LongDouble, _) => 2,
                             StackArg::Scalar(_, _) => 1,
+                            StackArg::Hfa { size, .. } => size.div_ceil(STACK_SLOT_SIZE as usize),
                             StackArg::MemoryBlock { size, .. } => {
                                 size.div_ceil(STACK_SLOT_SIZE as usize)
                             }
@@ -5497,6 +5654,7 @@ fn convert_function(
                     fn slot_alignment(&self) -> usize {
                         match self {
                             StackArg::Scalar(AsmType::Octword | AsmType::LongDouble, _) => 2,
+                            StackArg::Hfa { .. } => 1,
                             StackArg::MemoryBlock { align, .. } if *align >= 16 => 2,
                             _ => 1,
                         }
@@ -5515,6 +5673,37 @@ fn convert_function(
                             align,
                         });
                         arg_index += 1;
+                        continue;
+                    }
+                    if let Some((count, elem)) = hfa_groups.get(&arg_index).copied() {
+                        let Some(members) = args.get(arg_index..arg_index + count) else {
+                            return Err(
+                                "AArch64 backend HFA argument group is out of range".to_string()
+                            );
+                        };
+                        let elem_ty = hfa_elem_asm_type(elem).ok_or_else(|| {
+                            "AArch64 backend HFA argument has a non-floating member".to_string()
+                        })?;
+                        let size = count
+                            .checked_mul(elem.size() as usize)
+                            .ok_or_else(|| "AArch64 HFA argument size overflow".to_string())?;
+                        if fp_arg_count + count <= FP_ARG_REGS.len() {
+                            for member in members {
+                                instructions.push(AsmInstr::Mov(
+                                    elem_ty,
+                                    val_operand(member, &stack_slots, global_vars)?,
+                                    AsmOperand::Xmm(FP_ARG_REGS[fp_arg_count]),
+                                ));
+                                fp_arg_count += 1;
+                            }
+                        } else {
+                            stack_args.push(StackArg::Hfa {
+                                vals: members,
+                                elem,
+                                size,
+                            });
+                        }
+                        arg_index += count;
                         continue;
                     }
                     if let Some((count, is_sse)) = arg_groups.get(&arg_index) {
@@ -5668,6 +5857,34 @@ fn convert_function(
                                 ));
                                 stack_index += arg.slot_count();
                             }
+                            StackArg::Hfa { vals, elem, .. } => {
+                                let elem_ty = hfa_elem_asm_type(*elem).ok_or_else(|| {
+                                    "AArch64 backend HFA argument has a non-floating member"
+                                        .to_string()
+                                })?;
+                                let base = stack_arg_offset(0, stack_index)?;
+                                for (member_index, val) in vals.iter().enumerate() {
+                                    let byte_offset = i32::try_from(
+                                        member_index.checked_mul(elem.size() as usize).ok_or_else(
+                                            || "AArch64 HFA argument size overflow".to_string(),
+                                        )?,
+                                    )
+                                    .map_err(|_| {
+                                        "AArch64 HFA argument offset is too large".to_string()
+                                    })?;
+                                    let offset =
+                                        base.checked_add(byte_offset).ok_or_else(|| {
+                                            "AArch64 outgoing argument offset overflow".to_string()
+                                        })?;
+                                    instructions.push(AsmInstr::AArch64StoreOutgoingArg(
+                                        elem_ty,
+                                        val_operand(val, &stack_slots, global_vars)?,
+                                        offset,
+                                        outgoing_bytes,
+                                    ));
+                                }
+                                stack_index += arg.slot_count();
+                            }
                             StackArg::MemoryBlock { src_ptr, size, .. } => {
                                 emit_copy_pointer_to_outgoing_arg(
                                     &mut instructions,
@@ -5751,6 +5968,28 @@ fn convert_function(
                     continue;
                 }
                 if val_ctype(dst, types) == Some(CType::Struct) {
+                    if let Some(fields) = hfa_fields_for_val(dst, var_struct_tags, struct_defs) {
+                        if is_returned_local(dst, next_instr, global_vars)
+                            && matches!(function.return_type, CType::Struct)
+                        {
+                            emit_epilogue(
+                                &mut instructions,
+                                frame_size,
+                                large_stack_size,
+                                link_register_offset,
+                            );
+                            body_iter.next();
+                            continue;
+                        }
+                        move_return_regs_to_hfa(
+                            &mut instructions,
+                            dst,
+                            &fields,
+                            &stack_slots,
+                            global_vars,
+                        )?;
+                        continue;
+                    }
                     let returns_via_memory =
                         struct_size_for_val(dst, array_sizes, var_struct_tags, struct_defs)
                             .is_some_and(|size| size > 16);
@@ -6239,6 +6478,8 @@ mod tests {
             stack_params: HashSet::new(),
             memory_param_blocks: Vec::new(),
             struct_param_groups: Vec::new(),
+            hfa_param_groups: Vec::new(),
+            return_hfa: None,
         }
     }
 

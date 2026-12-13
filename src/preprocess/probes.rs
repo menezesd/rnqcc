@@ -132,6 +132,7 @@ const VARARG_BUILTIN_PROBES: &[&str] = &[
     "__builtin_setjmp",
     "__builtin_longjmp",
     "__builtin_va_start",
+    "__builtin_c23_va_start",
     "__builtin_va_end",
     "__builtin_va_copy",
     "__builtin_va_arg",

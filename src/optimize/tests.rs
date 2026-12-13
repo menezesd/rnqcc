@@ -169,6 +169,8 @@ fn empty_function(body: Vec<TackyInstr>) -> TackyFunction {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     }
 }
 
@@ -2509,6 +2511,8 @@ fn inline_functions_expands_small_straight_line_callee() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2523,6 +2527,7 @@ fn inline_functions_expands_small_straight_line_callee() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2533,6 +2538,8 @@ fn inline_functions_expands_small_straight_line_callee() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2577,6 +2584,8 @@ fn inline_functions_leaves_global_callee_unchanged() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2591,6 +2600,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2601,6 +2611,8 @@ fn inline_functions_leaves_global_callee_unchanged() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2631,6 +2643,7 @@ fn inline_functions_leaves_self_call_unchanged() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 0,
                 hidden_return: false,
@@ -2641,6 +2654,8 @@ fn inline_functions_leaves_self_call_unchanged() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let mut program = program_with_functions(vec![recursive], int_types(&["__rnqcc_tmp.0"]));
 
@@ -2672,6 +2687,8 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2686,6 +2703,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 2,
                 hidden_return: false,
@@ -2696,6 +2714,8 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2724,6 +2744,8 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2738,6 +2760,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2750,6 +2773,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2760,6 +2784,8 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         stack_params: HashSet::new(),
         memory_param_blocks: Vec::new(),
         struct_param_groups: Vec::new(),
+        hfa_param_groups: Vec::new(),
+        return_hfa: None,
     };
     let mut program = program_with_functions(
         vec![callee, caller],

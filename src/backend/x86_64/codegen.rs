@@ -2827,6 +2827,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
             stack_arg_indices,
             memory_arg_blocks,
             struct_arg_groups,
+            hfa_arg_groups: _,
             variadic,
             fixed_flat_arg_count,
             hidden_return,
@@ -2909,7 +2910,34 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
     let static_doubles = &mut *ctx.static_doubles;
     let var_struct_tags = ctx.var_struct_tags;
     let struct_defs = ctx.struct_defs;
-    let use_shadow_varargs = ctx.variadic && !indirect && ctx.local_function_names.contains(name);
+    // An indirect variadic call can target either an rnqcc function (which
+    // reads shadow arguments) or an external function (which reads ABI
+    // registers). Supply both when all arguments fit in registers, so the
+    // shadow area does not displace any platform ABI stack arguments.
+    let dual_indirect_varargs = ctx.variadic
+        && indirect
+        && memory_arg_blocks.is_empty()
+        && stack_arg_indices.is_empty()
+        && struct_arg_groups.is_empty()
+        && args
+            .iter()
+            .all(|arg| val_type(arg, types) != AsmType::LongDouble)
+        && args
+            .iter()
+            .map(|arg| match val_type(arg, types) {
+                AsmType::Float | AsmType::Double => 0,
+                AsmType::Octword => 2,
+                _ => 1,
+            })
+            .sum::<usize>()
+            <= 6
+        && args
+            .iter()
+            .filter(|arg| matches!(val_type(arg, types), AsmType::Float | AsmType::Double))
+            .count()
+            <= 8;
+    let use_shadow_varargs = ctx.variadic
+        && (dual_indirect_varargs || (!indirect && ctx.local_function_names.contains(name)));
     let libc_va_list_arg = if !indirect && !ctx.local_function_names.contains(name) {
         x86_64_libc_va_list_arg(name)
     } else {
@@ -2962,6 +2990,12 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                     if sim_xmm < 8 {
                         sim_xmm += 1;
                     }
+                } else if t == AsmType::Octword {
+                    // A 128-bit scalar takes two integer registers, or goes
+                    // entirely on the stack if fewer than two remain.
+                    if sim_int + 1 < 6 {
+                        sim_int += 2;
+                    }
                 } else {
                     if sim_int < 6 {
                         sim_int += 1;
@@ -3013,11 +3047,11 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 continue;
             }
             if force_stack_args.contains(&arg_idx) {
-                if val_type(arg, types) == AsmType::LongDouble {
-                    stack_args_list.push(StackArg::LongDouble(arg));
-                } else {
-                    stack_args_list.push(StackArg::Scalar(arg));
-                }
+                stack_args_list.push(match val_type(arg, types) {
+                    AsmType::LongDouble => StackArg::LongDouble(arg),
+                    AsmType::Octword => StackArg::WideScalar(arg),
+                    _ => StackArg::Scalar(arg),
+                });
                 continue;
             }
             let t = val_type(arg, types);
@@ -3031,7 +3065,9 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 } else {
                     stack_args_list.push(StackArg::Scalar(arg));
                 }
-                continue;
+                if !dual_indirect_varargs {
+                    continue;
+                }
             }
             if t == AsmType::LongDouble {
                 stack_args_list.push(StackArg::LongDouble(arg));
@@ -3275,7 +3311,7 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
         }
         out.push(AsmInstr::Call(
             name.to_string(),
-            int_reg_args.len(),
+            int_idx,
             xmm_reg_args.len(),
             indirect,
             !indirect && ctx.local_function_names.contains(name),
@@ -4292,6 +4328,10 @@ fn convert_function(
                     sim_xmm_idx += 1;
                 }
                 // else overflow
+            } else if t == AsmType::Octword {
+                if sim_int_idx + 1 < 6 {
+                    sim_int_idx += 2;
+                }
             } else {
                 if sim_int_idx < 6 {
                     sim_int_idx += 1;
@@ -4481,9 +4521,8 @@ fn convert_function(
     })
 }
 
-/// Remove the temporary boolean in `cmp; mov $0; setcc; cmp $0; j{e,ne}`
-/// before register allocation. The intervening instructions preserve the
-/// comparison flags, and the temporary is used only by the following branch.
+/// Reuse comparison flags for the branch while retaining the boolean value,
+/// which can be live on either successor or a later loop iteration.
 fn fuse_setcc_branches(func: &mut AsmFunction) {
     fn invert_condition(cc: CondCode) -> CondCode {
         match cc {
@@ -4538,6 +4577,8 @@ fn fuse_setcc_branches(func: &mut AsmFunction) {
         };
         if let Some((cc, label)) = fused_branch {
             instructions.push(old_instructions[index].clone());
+            instructions.push(old_instructions[index + 1].clone());
+            instructions.push(old_instructions[index + 2].clone());
             instructions.push(AsmInstr::JmpCC(cc, label.clone()));
             index += 5;
         } else {
@@ -5974,6 +6015,8 @@ mod tests {
             stack_params: HashSet::new(),
             memory_param_blocks: Vec::new(),
             struct_param_groups: Vec::new(),
+            hfa_param_groups: Vec::new(),
+            return_hfa: None,
         }
     }
 
@@ -6016,11 +6059,13 @@ mod tests {
 
         fuse_setcc_branches(&mut function);
 
-        assert_eq!(function.instructions.len(), 4);
+        assert_eq!(function.instructions.len(), 6);
         assert!(matches!(
             function.instructions.as_slice(),
             [
                 AsmInstr::Cmp(AsmType::Longword, AsmOperand::Imm(1), AsmOperand::Pseudo(_)),
+                AsmInstr::Mov(..),
+                AsmInstr::SetCC(..),
                 AsmInstr::JmpCC(CondCode::G, label),
                 AsmInstr::Label(_),
                 AsmInstr::Ret,

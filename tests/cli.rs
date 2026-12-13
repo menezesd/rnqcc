@@ -9900,13 +9900,11 @@ fn emits_aarch64_assembly_for_float_struct_argument_and_return() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    // Aggregate SSE eightbytes are materialized through the compiler's
-    // double-width temporary representation; the physical FP register is
-    // still the correct ABI channel for the float aggregate.
-    assert!(asm.contains("str d0, [sp]"));
-    assert!(asm.contains("ldr d0, [sp"));
+    // A one-float homogeneous aggregate uses the single-precision ABI register.
+    assert!(asm.contains("str s0, [sp]"));
+    assert!(asm.contains("ldr s0, [sp"));
     assert!(asm.contains("bl id"));
-    assert!(asm.contains("str d0, [sp"));
+    assert!(asm.contains("str s0, [sp"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -25425,6 +25423,22 @@ fn stdin_uses_logical_name_and_current_directory_for_includes() {
         assert!(output.contains("local.h"), "{flags:?}: {output}");
         assert!(!output.contains("stdin-0.c"), "{flags:?}: {output}");
     }
+    let mut child = Command::new(rnqcc())
+        .current_dir(&dir)
+        .args(["-Wp,-Werror", "-nostdinc", "-x", "c", "-E", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rnqcc");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"__BASE_FILE__\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -34924,6 +34938,36 @@ int main(void) {
 }
 
 #[test]
+fn indirect_variadic_calls_can_target_libc() {
+    let src = temp_file("indirect-variadic-libc", "c");
+    let exe = temp_file("indirect-variadic-libc", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int snprintf(char *, unsigned long, const char *, ...);
+int strcmp(const char *, const char *);
+int main(void) {
+    int (*format)(char *, unsigned long, const char *, ...) = snprintf;
+    char buffer[32];
+    format(buffer, sizeof buffer, "%d %.2f", 42, 1.25);
+    return strcmp(buffer, "42 1.25");
+}
+"#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
 fn thread_local_access_preserves_pending_call_arguments() {
     let src = temp_file("tls-in-call-args", "c");
     let exe = temp_file("tls-in-call-args", "bin");
@@ -35232,6 +35276,7 @@ fn complex_double_returns_use_register_abi_and_conditionals_copy_both_lanes() {
         .arg("-o")
         .arg(&exe)
         .arg(&src)
+        .arg("-lm")
         .output()
         .expect("failed to run rnqcc");
     assert!(output.status.success(), "{}", stderr(output));
@@ -35241,4 +35286,241 @@ fn complex_double_returns_use_register_abi_and_conditionals_copy_both_lanes() {
     assert_eq!(status.code(), Some(0));
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn c23_va_start_and_generic_atomic_load_are_lowered() {
+    let src = temp_file("c23-va-start-generic-atomic", "c");
+    let exe = temp_file("c23-va-start-generic-atomic", "bin");
+    let asm = temp_file("c23-va-start-generic-atomic", "s");
+    std::fs::write(
+        &src,
+        r#"
+int take(int n, ...) {
+    __builtin_va_list ap;
+    __builtin_c23_va_start(ap, n);
+    int x = __builtin_va_arg(ap, int);
+    __builtin_va_end(ap);
+    return x;
+}
+
+int main(void) {
+    int x = take(1, 42), y = 0, order = 0;
+    __atomic_load(&x, &y, ++order);
+    return y == 42 && order == 1 &&
+        __builtin_types_compatible_p(__typeof__(__atomic_load(&x, &y, 5)), void) ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+    let result = Command::new(rnqcc())
+        .args(["--internal-cpp", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(result));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    let result = Command::new(rnqcc())
+        .args(["--internal-cpp", "--target", "x86_64-linux", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(result));
+    let assembly = std::fs::read_to_string(&asm).unwrap();
+    assert!(
+        !assembly.contains("call __builtin_c23_va_start"),
+        "{assembly}"
+    );
+    assert!(!assembly.contains("call __atomic_load"), "{assembly}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn generic_atomic_load_rejects_aggregate_instead_of_tearing_it() {
+    let src = temp_file("atomic-load-aggregate", "c");
+    std::fs::write(
+        &src,
+        "struct pair { long x, y; }; void f(struct pair *p, struct pair *out) { __atomic_load(p, out, 5); }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-S"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(output).contains("__atomic_load currently supports scalar objects up to 8 bytes")
+    );
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn atomic_builtin_control_arguments_are_evaluated_once() {
+    let src = temp_file("atomic-control-side-effects", "c");
+    let exe = temp_file("atomic-control-side-effects", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int main(void) {
+    int value = 7, load_order = 0, store_order = 0, exchange_order = 0;
+    int weak = 0, success_order = 0, failure_order = 0, fetch_order = 0;
+    int thread_order = 0, signal_order = 0, expected = 11;
+    int loaded = __atomic_load_n(&value, ++load_order);
+    __atomic_store_n(&value, 9, ++store_order);
+    int exchanged = __atomic_exchange_n(&value, 11, ++exchange_order);
+    int ok = __atomic_compare_exchange_n(&value, &expected, 13, ++weak,
+                                          ++success_order, ++failure_order);
+    int old = __atomic_fetch_add(&value, 2, ++fetch_order);
+    __atomic_thread_fence(++thread_order);
+    __atomic_signal_fence(++signal_order);
+    return !(loaded == 7 && exchanged == 9 && ok && old == 13 && value == 15 &&
+             load_order == 1 && store_order == 1 && exchange_order == 1 &&
+             weak == 1 && success_order == 1 && failure_order == 1 &&
+             fetch_order == 1 && thread_order == 1 && signal_order == 1 &&
+             __builtin_types_compatible_p(__typeof__(__atomic_store_n(&value, 0, 5)), void) &&
+             __builtin_types_compatible_p(__typeof__(__atomic_thread_fence(5)), void));
+}
+"#,
+    )
+    .unwrap();
+    for flag in [None, Some("--optimize")] {
+        let mut command = Command::new(rnqcc());
+        command.arg("--internal-cpp");
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command.arg("-o").arg(&exe).arg(&src).output().unwrap();
+        assert!(output.status.success(), "{flag:?}: {}", stderr(output));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(0),
+            "{flag:?}"
+        );
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn variadic_control_builtins_have_void_type() {
+    let src = temp_file("variadic-control-void-type", "c");
+    let exe = temp_file("variadic-control-void-type", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int take(int n, ...) {
+    __builtin_va_list a, b;
+    int types_ok =
+        __builtin_types_compatible_p(__typeof__(__builtin_va_start(a, n)), void) &&
+        __builtin_types_compatible_p(__typeof__(__builtin_c23_va_start(a)), void) &&
+        __builtin_types_compatible_p(__typeof__(__builtin_va_copy(b, a)), void) &&
+        __builtin_types_compatible_p(__typeof__(__builtin_va_end(a)), void);
+    __builtin_va_start(a, n);
+    __builtin_va_copy(b, a);
+    int x = __builtin_va_arg(a, int);
+    int y = __builtin_va_arg(b, int);
+    __builtin_va_end(a);
+    __builtin_va_end(b);
+    return types_ok && x == 42 && y == 42 ? 0 : 1;
+}
+int main(void) { return take(1, 42); }
+"#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--internal-cpp", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn x86_int128_register_accounting_matches_system_struct_abi() {
+    let dir = temp_file("int128-struct-abi", "dir");
+    std::fs::create_dir(&dir).unwrap();
+    let callee = dir.join("callee.c");
+    let caller = dir.join("caller.c");
+    let callee_obj = dir.join("callee.o");
+    let caller_obj = dir.join("caller.o");
+    let exe = dir.join("test.bin");
+    std::fs::write(&callee, r#"
+struct pair { long a, b; };
+struct single { long a; };
+long check_pair(__int128 wide, long a, long b, long c, struct pair p) {
+    return wide == (((__int128)1 << 80) + 7) && a == 2 && b == 3 && c == 4 && p.a == 10 && p.b == 20;
+}
+long check_single(long a, long b, long c, long d, long e, __int128 wide, struct single s) {
+    return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && wide == (((__int128)1 << 80) + 7) && s.a == 42;
+}
+"#).unwrap();
+    std::fs::write(
+        &caller,
+        r#"
+struct pair { long a, b; };
+struct single { long a; };
+long check_pair(__int128, long, long, long, struct pair);
+long check_single(long, long, long, long, long, __int128, struct single);
+int main(void) {
+    struct pair p = {10, 20};
+    struct single s = {42};
+    __int128 wide = ((__int128)1 << 80) + 7;
+    return !(check_pair(wide, 2, 3, 4, p) && check_single(1, 2, 3, 4, 5, wide, s));
+}
+"#,
+    )
+    .unwrap();
+    for rnqcc_caller in [false, true] {
+        for optimized in [false, true] {
+            let (rnqcc_src, rnqcc_obj, cc_src, cc_obj) = if rnqcc_caller {
+                (&caller, &caller_obj, &callee, &callee_obj)
+            } else {
+                (&callee, &callee_obj, &caller, &caller_obj)
+            };
+            let mut compiler = Command::new(rnqcc());
+            if optimized {
+                compiler.arg("--optimize");
+            }
+            let output = compiler
+                .args(["--internal-cpp", "-c"])
+                .arg(rnqcc_src)
+                .arg("-o")
+                .arg(rnqcc_obj)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            let output = Command::new("cc")
+                .arg("-c")
+                .arg(cc_src)
+                .arg("-o")
+                .arg(cc_obj)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            let output = Command::new("cc")
+                .arg(&caller_obj)
+                .arg(&callee_obj)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            assert_eq!(
+                Command::new(&exe).status().unwrap().code(),
+                Some(0),
+                "rnqcc_caller={rnqcc_caller} optimized={optimized}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

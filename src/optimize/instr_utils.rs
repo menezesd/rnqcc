@@ -412,6 +412,7 @@ mod tests {
                 stack_arg_indices: HashSet::new(),
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
+                hfa_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,

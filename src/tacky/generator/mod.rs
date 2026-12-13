@@ -2457,6 +2457,7 @@ impl TackyGen {
             Exp::StatementExpr(_, _, Some(full_type)) => full_type.clone(),
             Exp::StatementExpr(_, _, None) => FullType::Scalar(CType::Void),
             Exp::AtomicFence => FullType::Scalar(CType::Int),
+            Exp::AtomicOrdered(inner) => self.typeof_exp(inner),
             Exp::Unreachable => FullType::Scalar(CType::Void),
             Exp::AtomicFetch { ptr, .. } => match self.typeof_exp(ptr) {
                 FullType::Pointer(inner) => inner.as_ref().clone(),
@@ -2940,6 +2941,12 @@ impl TackyGen {
             Exp::AtomicFence => {
                 self.emit(TackyInstr::AtomicFence);
                 Ok((TackyVal::Constant(0), CType::Int))
+            }
+            Exp::AtomicOrdered(inner) => {
+                self.emit(TackyInstr::AtomicFence);
+                let value = self.emit_exp(*inner)?;
+                self.emit(TackyInstr::AtomicFence);
+                Ok(value)
             }
             Exp::AtomicFetch {
                 op,
@@ -5026,6 +5033,7 @@ impl TackyGen {
                     || args.iter().any(Self::exp_contains_va_arg_pack)
             }
             Exp::Cast(_, _, inner)
+            | Exp::AtomicOrdered(inner)
             | Exp::Unary(_, inner)
             | Exp::SizeOf(inner)
             | Exp::Dot(inner, _)
@@ -5201,6 +5209,9 @@ impl TackyGen {
                 ft,
                 Box::new(Self::substitute_inline_locals_exp(*inner, locals)),
             ),
+            Exp::AtomicOrdered(inner) => {
+                Exp::AtomicOrdered(Box::new(Self::substitute_inline_locals_exp(*inner, locals)))
+            }
             Exp::Unary(op, inner) => Exp::Unary(
                 op,
                 Box::new(Self::substitute_inline_locals_exp(*inner, locals)),
@@ -5299,6 +5310,9 @@ impl TackyGen {
                 ft.clone(),
                 Box::new(Self::substitute_va_arg_pack_exp(inner, params, tail_args)?),
             )),
+            Exp::AtomicOrdered(inner) => Some(Exp::AtomicOrdered(Box::new(
+                Self::substitute_va_arg_pack_exp(inner, params, tail_args)?,
+            ))),
             Exp::Unary(op, inner) => Some(Exp::Unary(
                 op.clone(),
                 Box::new(Self::substitute_va_arg_pack_exp(inner, params, tail_args)?),

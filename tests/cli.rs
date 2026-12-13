@@ -13015,7 +13015,7 @@ fn emits_ordering_for_atomic_load_store_and_locked_fetch_builtins() {
         .expect("failed to run rnqcc");
     assert!(x86.status.success(), "{}", stderr(x86));
     let x86_asm = std::fs::read_to_string(&x86_out).expect("failed to read x86 assembly");
-    assert_eq!(x86_asm.matches("mfence").count(), 2, "{x86_asm}");
+    assert_eq!(x86_asm.matches("mfence").count(), 4, "{x86_asm}");
     assert!(x86_asm.contains("lock addl"), "{x86_asm}");
     assert!(x86_asm.contains("lock xorl"), "{x86_asm}");
     assert!(x86_asm.contains("xchgl"), "{x86_asm}");
@@ -13029,7 +13029,7 @@ fn emits_ordering_for_atomic_load_store_and_locked_fetch_builtins() {
         .expect("failed to run rnqcc");
     assert!(a64.status.success(), "{}", stderr(a64));
     let a64_asm = std::fs::read_to_string(&a64_out).expect("failed to read AArch64 assembly");
-    assert_eq!(a64_asm.matches("dmb ish").count(), 2, "{a64_asm}");
+    assert_eq!(a64_asm.matches("dmb ish").count(), 4, "{a64_asm}");
     assert!(a64_asm.contains("ldaxr"), "{a64_asm}");
     assert!(a64_asm.contains("stlxr"), "{a64_asm}");
     assert!(a64_asm.contains("mvn"), "{a64_asm}");
@@ -35523,4 +35523,66 @@ int main(void) {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn atomic_loads_and_stores_are_fenced_on_both_sides() {
+    let src = temp_file("atomic-order-both-sides", "c");
+    let asm = temp_file("atomic-order-both-sides", "s");
+    std::fs::write(&src, "void store(int *p, int v) { __atomic_store_n(p, v, 5); }\nint load(int *p) { return __atomic_load_n(p, 5); }\n").unwrap();
+    for (target, fence, store_access, load_access) in [
+        ("x86_64-linux", "mfence", "(%r11)", "(%r11)"),
+        ("aarch64-linux", "dmb ish", "str w", "ldr w"),
+    ] {
+        for optimized in [false, true] {
+            let mut compiler = Command::new(rnqcc());
+            compiler.args(["--internal-cpp", "--target", target, "-S", "-o"]);
+            compiler.arg(&asm);
+            if optimized {
+                compiler.arg("--optimize");
+            }
+            let output = compiler.arg(&src).output().unwrap();
+            assert!(output.status.success(), "{target}: {}", stderr(output));
+            let text = std::fs::read_to_string(&asm).unwrap();
+            let (_, functions) = text.split_once("store:").unwrap();
+            let (store, load) = functions.split_once("load:").unwrap();
+            assert_contains_in_order(store, &[fence, store_access, fence])
+                .unwrap_or_else(|e| panic!("{target}: {e}: {store}"));
+            assert_contains_in_order(load, &[fence, load_access, fence])
+                .unwrap_or_else(|e| panic!("{target}: {e}: {load}"));
+        }
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn atomic_accesses_in_nested_functions_capture_outer_variables() {
+    let src = temp_file("atomic-nested-capture", "c");
+    let exe = temp_file("atomic-nested-capture", "bin");
+    std::fs::write(
+        &src,
+        r#"
+int main(void) {
+    int value = 3;
+    int read_value(void) { return __atomic_load_n(&value, 5); }
+    void write_value(void) { __atomic_store_n(&value, 42, 5); }
+    write_value();
+    return read_value() == 42 && value == 42 ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+    for optimized in [false, true] {
+        let mut compiler = Command::new(rnqcc());
+        compiler.arg("--internal-cpp");
+        if optimized {
+            compiler.arg("--optimize");
+        }
+        let output = compiler.arg("-o").arg(&exe).arg(&src).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    }
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
 }

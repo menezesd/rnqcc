@@ -1552,7 +1552,7 @@ impl Parser {
     }
 
     fn ordered_atomic_builtin_exp(exp: Exp) -> Exp {
-        Exp::Comma(Box::new(Exp::AtomicFence), Box::new(exp))
+        Exp::AtomicOrdered(Box::new(exp))
     }
 
     /// Evaluate builtin arguments that do not affect our conservatively
@@ -2326,6 +2326,7 @@ impl Parser {
                 Ok(FullType::Scalar(CType::ULong))
             }
             Exp::AtomicFence => Ok(FullType::Scalar(CType::Int)),
+            Exp::AtomicOrdered(inner) => self.typeof_expression(inner),
             Exp::Unreachable => Ok(FullType::Scalar(CType::Void)),
             Exp::AtomicFetch { ptr, .. } | Exp::AtomicExchange { ptr, .. } => {
                 self.atomic_pointee_expression_type(ptr)

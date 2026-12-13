@@ -685,87 +685,177 @@ fn mov_operands(instr: &AsmInstr) -> Option<MovOperands> {
 // Liveness Analysis (backward dataflow)
 // ============================================================
 
-#[cfg(test)]
-fn liveness_analysis(instrs: &[AsmInstr], exit_live: &HashSet<RegId>) -> Vec<HashSet<RegId>> {
-    liveness_analysis_with_profile(instrs, exit_live, &X86_64_REG_ALLOC_PROFILE)
+/// Result of backward liveness over the assembly CFG.
+///
+/// Registers are interned to dense indices so the dataflow runs on word-wide
+/// bitsets instead of hashed sets of owned `RegId`s. Per-instruction live sets
+/// are not materialized: [`Liveness::for_each_live_after`] replays each block
+/// backward from its live-out set.
+struct Liveness {
+    ids: Vec<RegId>,
+    index: HashMap<RegId, u32>,
+    words: usize,
+    blocks: Vec<AsmBlock>,
+    /// Per instruction: (used, updated) as interned indices.
+    effects: Vec<(Vec<u32>, Vec<u32>)>,
+    block_live_out: Vec<Vec<u64>>,
 }
 
-fn liveness_analysis_with_profile(
-    instrs: &[AsmInstr],
-    exit_live: &HashSet<RegId>,
-    profile: &RegAllocProfile,
-) -> Vec<HashSet<RegId>> {
-    let blocks = build_asm_cfg(instrs);
-    if blocks.is_empty() {
-        return vec![HashSet::new(); instrs.len()];
+fn bit_set(bits: &mut [u64], i: u32) {
+    bits[(i / 64) as usize] |= 1u64 << (i % 64);
+}
+
+fn bit_clear(bits: &mut [u64], i: u32) {
+    bits[(i / 64) as usize] &= !(1u64 << (i % 64));
+}
+
+fn for_each_set_bit(bits: &[u64], mut f: impl FnMut(u32)) {
+    for (w, &word) in bits.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            let b = word.trailing_zeros();
+            f(w as u32 * 64 + b);
+            word &= word - 1;
+        }
+    }
+}
+
+impl Liveness {
+    fn analyze(instrs: &[AsmInstr], exit_live: &HashSet<RegId>, profile: &RegAllocProfile) -> Self {
+        let blocks = build_asm_cfg(instrs);
+
+        let mut ids: Vec<RegId> = Vec::new();
+        let mut index: HashMap<RegId, u32> = HashMap::new();
+        let mut intern = |id: RegId| -> u32 {
+            if let Some(&i) = index.get(&id) {
+                return i;
+            }
+            let i = ids.len() as u32;
+            ids.push(id.clone());
+            index.insert(id, i);
+            i
+        };
+        let mut effects: Vec<(Vec<u32>, Vec<u32>)> = Vec::with_capacity(instrs.len());
+        for instr in instrs {
+            let e = find_used_and_updated_with_profile(instr, profile);
+            let used = e.used.into_iter().map(&mut intern).collect();
+            let updated = e.updated.into_iter().map(&mut intern).collect();
+            effects.push((used, updated));
+        }
+        let exit_ids: Vec<u32> = exit_live.iter().map(|id| intern(id.clone())).collect();
+
+        let words = ids.len().div_ceil(64).max(1);
+        let num_blocks = blocks.len();
+        let mut exit_bits = vec![0u64; words];
+        for &i in &exit_ids {
+            bit_set(&mut exit_bits, i);
+        }
+
+        // Per-block gen (upward-exposed uses) and kill (definitions).
+        let mut gen_bits = vec![vec![0u64; words]; num_blocks];
+        let mut kill_bits = vec![vec![0u64; words]; num_blocks];
+        for (bi, block) in blocks.iter().enumerate() {
+            for i in (block.start..block.end).rev() {
+                let (used, updated) = &effects[i];
+                for &u in updated {
+                    bit_clear(&mut gen_bits[bi], u);
+                    bit_set(&mut kill_bits[bi], u);
+                }
+                for &u in used {
+                    bit_set(&mut gen_bits[bi], u);
+                }
+            }
+        }
+
+        let mut live_in = vec![vec![0u64; words]; num_blocks];
+        let mut worklist: VecDeque<usize> = (0..num_blocks).rev().collect();
+        let mut queued = vec![true; num_blocks];
+        let mut out = vec![0u64; words];
+        while let Some(bi) = worklist.pop_front() {
+            queued[bi] = false;
+            out.fill(0);
+            for &si in &blocks[bi].succs {
+                for (o, w) in out.iter_mut().zip(&live_in[si]) {
+                    *o |= *w;
+                }
+            }
+            if blocks[bi].reaches_exit {
+                for (o, w) in out.iter_mut().zip(&exit_bits) {
+                    *o |= *w;
+                }
+            }
+            let mut changed = false;
+            for w in 0..words {
+                let new = gen_bits[bi][w] | (out[w] & !kill_bits[bi][w]);
+                if new != live_in[bi][w] {
+                    live_in[bi][w] = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                for &pi in &blocks[bi].preds {
+                    if !queued[pi] {
+                        worklist.push_back(pi);
+                        queued[pi] = true;
+                    }
+                }
+            }
+        }
+
+        let mut block_live_out = vec![vec![0u64; words]; num_blocks];
+        for (bi, block) in blocks.iter().enumerate() {
+            for &si in &block.succs {
+                for (o, w) in block_live_out[bi].iter_mut().zip(&live_in[si]) {
+                    *o |= *w;
+                }
+            }
+            if block.reaches_exit {
+                for (o, w) in block_live_out[bi].iter_mut().zip(&exit_bits) {
+                    *o |= *w;
+                }
+            }
+        }
+
+        Liveness {
+            ids,
+            index,
+            words,
+            blocks,
+            effects,
+            block_live_out,
+        }
     }
 
-    let num_blocks = blocks.len();
-    let mut block_live_in: Vec<HashSet<RegId>> = vec![HashSet::new(); num_blocks];
-    let mut worklist: VecDeque<usize> = VecDeque::with_capacity(num_blocks);
-    worklist.extend((0..num_blocks).rev());
-    let mut queued: Vec<bool> = vec![true; num_blocks];
-
-    while let Some(bi) = worklist.pop_front() {
-        queued[bi] = false;
-        // Meet: union of successors' live_in
-        let mut live_out: HashSet<RegId> = HashSet::new();
-        for &si in &blocks[bi].succs {
-            live_out.extend(block_live_in[si].iter().cloned());
-        }
-        if blocks[bi].reaches_exit {
-            live_out.extend(exit_live.iter().cloned());
-        }
-
-        // Transfer: backward through instructions
-        let mut live = live_out;
-        for i in (blocks[bi].start..blocks[bi].end).rev() {
-            let effects = find_used_and_updated_with_profile(&instrs[i], profile);
-            for u in &effects.updated {
-                live.remove(u);
-            }
-            for u in &effects.used {
-                live.insert(u.clone());
-            }
-        }
-
-        if live != block_live_in[bi] {
-            block_live_in[bi] = live;
-            for &pi in &blocks[bi].preds {
-                if !queued[pi] {
-                    worklist.push_back(pi);
-                    queued[pi] = true;
+    /// Calls `f(instr_index, live_after_bits)` for every instruction covered by
+    /// a CFG block, walking each block backward.
+    fn for_each_live_after(&self, mut f: impl FnMut(usize, &[u64])) {
+        let mut live = vec![0u64; self.words];
+        for (bi, block) in self.blocks.iter().enumerate() {
+            live.copy_from_slice(&self.block_live_out[bi]);
+            for i in (block.start..block.end).rev() {
+                f(i, &live);
+                let (used, updated) = &self.effects[i];
+                for &u in updated {
+                    bit_clear(&mut live, u);
+                }
+                for &u in used {
+                    bit_set(&mut live, u);
                 }
             }
         }
     }
+}
 
-    // Compute per-instruction live_after
-    let mut live_after: Vec<HashSet<RegId>> = vec![HashSet::new(); instrs.len()];
-    for (bi, block) in blocks.iter().enumerate().take(num_blocks) {
-        // Recompute live_out for this block
-        let mut live: HashSet<RegId> = HashSet::new();
-        for &si in &block.succs {
-            live.extend(block_live_in[si].iter().cloned());
-        }
-        if block.reaches_exit {
-            live.extend(exit_live.iter().cloned());
-        }
-
-        // Backward pass to fill live_after
-        for i in (blocks[bi].start..blocks[bi].end).rev() {
-            live_after[i] = live.clone();
-            let effects = find_used_and_updated_with_profile(&instrs[i], profile);
-            for u in &effects.updated {
-                live.remove(u);
-            }
-            for u in &effects.used {
-                live.insert(u.clone());
-            }
-        }
-    }
-
-    live_after
+#[cfg(test)]
+fn liveness_analysis(instrs: &[AsmInstr], exit_live: &HashSet<RegId>) -> Vec<HashSet<RegId>> {
+    let liveness = Liveness::analyze(instrs, exit_live, &X86_64_REG_ALLOC_PROFILE);
+    let mut out = vec![HashSet::new(); instrs.len()];
+    liveness.for_each_live_after(|i, bits| {
+        for_each_set_bit(bits, |b| {
+            out[i].insert(liveness.ids[b as usize].clone());
+        });
+    });
+    out
 }
 
 // ============================================================
@@ -819,7 +909,7 @@ impl Graph {
 
 fn build_interference_graph(
     instrs: &[AsmInstr],
-    live_after: &[HashSet<RegId>],
+    liveness: &Liveness,
     candidates: &HashSet<String>,
     hard_reg_ids: &[RegId],
     _k: usize,
@@ -870,9 +960,12 @@ fn build_interference_graph(
         graph.add_node(RegId::Pseudo((*name).clone()), occurrence_count[idx]);
     }
 
-    // Add interference edges from liveness
-    for (i, instr) in instrs.iter().enumerate() {
-        let effects = find_used_and_updated_with_profile(instr, profile);
+    // Add interference edges from liveness. `is_node` and `edge_seen` keep the
+    // hot loop on dense indices; only genuinely new edges touch the hashed graph.
+    let is_node: Vec<bool> = liveness.ids.iter().map(|id| graph.has_node(id)).collect();
+    let mut edge_seen: Vec<Option<Vec<u64>>> = vec![None; liveness.ids.len()];
+    liveness.for_each_live_after(|i, live| {
+        let instr = &instrs[i];
         // Mov exception: a move whose src and dst can share a register need not
         // interfere. This only holds when the move copies the *whole* value.
         // A Longword move is value-preserving only when its source is dead
@@ -884,36 +977,30 @@ fn build_interference_graph(
         // the exception only ever drops the edge when the source *is* live, we
         // simply never apply it to Longword moves; coalescing still fires for
         // dead-source Longword moves, which don't get an edge in the first place.
-        let is_mov = mov_operands(instr);
-        let mov_src = is_mov.as_ref().and_then(|mov| {
-            if matches!(instr, AsmInstr::Mov(AsmType::Longword, _, _)) {
-                None
-            } else {
-                Some(&mov.src)
-            }
-        });
+        let mov_src: Option<u32> = if matches!(instr, AsmInstr::Mov(AsmType::Longword, _, _)) {
+            None
+        } else {
+            mov_operands(instr).and_then(|mov| liveness.index.get(&mov.src).copied())
+        };
 
-        for u in &effects.updated {
-            if !graph.has_node(u) {
+        for &u in &liveness.effects[i].1 {
+            if !is_node[u as usize] {
                 continue;
             }
-            for l in &live_after[i] {
-                if u == l {
-                    continue;
+            let seen = edge_seen[u as usize].get_or_insert_with(|| vec![0u64; liveness.words]);
+            for_each_set_bit(live, |l| {
+                if l == u || !is_node[l as usize] || Some(l) == mov_src {
+                    return;
                 }
-                if !graph.has_node(l) {
-                    continue;
+                let (w, m) = ((l / 64) as usize, 1u64 << (l % 64));
+                if seen[w] & m != 0 {
+                    return;
                 }
-                // Mov exception: don't add edge between dst and src
-                if let Some(src) = mov_src {
-                    if l == src {
-                        continue;
-                    }
-                }
-                graph.add_edge(u, l);
-            }
+                seen[w] |= m;
+                graph.add_edge(&liveness.ids[u as usize], &liveness.ids[l as usize]);
+            });
         }
-    }
+    });
 
     graph
 }
@@ -1059,28 +1146,37 @@ impl UnionFind {
     }
 }
 
+/// Degree of `node` ignoring pruned neighbors. Coalescing never prunes, so the
+/// common case is just the adjacency-set size instead of a full scan.
+fn unpruned_degree(graph: &Graph, node: &RegId, pruned: &HashSet<RegId>) -> usize {
+    match graph.adj.get(node) {
+        None => 0,
+        Some(nbrs) if pruned.is_empty() => nbrs.len(),
+        Some(nbrs) => nbrs.iter().filter(|nn| !pruned.contains(*nn)).count(),
+    }
+}
+
 fn briggs_test(graph: &Graph, x: &RegId, y: &RegId, k: usize, pruned: &HashSet<RegId>) -> bool {
     // Count neighbors of merged node with significant degree (>= k)
-    let x_nbrs = graph.adj.get(x).cloned().unwrap_or_default();
-    let y_nbrs = graph.adj.get(y).cloned().unwrap_or_default();
-    let mut merged_nbrs: HashSet<RegId> = HashSet::new();
+    let empty = HashSet::new();
+    let x_nbrs = graph.adj.get(x).unwrap_or(&empty);
+    let y_nbrs = graph.adj.get(y).unwrap_or(&empty);
+    let mut merged_nbrs: HashSet<&RegId> = HashSet::new();
     for n in x_nbrs.iter().chain(y_nbrs.iter()) {
         if n != x && n != y && !pruned.contains(n) {
-            merged_nbrs.insert(n.clone());
+            merged_nbrs.insert(n);
         }
     }
-    let significant = merged_nbrs
-        .iter()
-        .filter(|n| {
-            let deg = graph
-                .adj
-                .get(*n)
-                .map(|s| s.iter().filter(|nn| !pruned.contains(nn)).count())
-                .unwrap_or(0);
-            deg >= k
-        })
-        .count();
-    significant < k
+    let mut significant = 0usize;
+    for n in merged_nbrs {
+        if unpruned_degree(graph, n, pruned) >= k {
+            significant += 1;
+            if significant >= k {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn george_test(
@@ -1091,18 +1187,14 @@ fn george_test(
     pruned: &HashSet<RegId>,
 ) -> bool {
     // For each neighbor of pseudo: either it already interferes with hard, or it has degree < k
-    let nbrs = graph.adj.get(pseudo).cloned().unwrap_or_default();
-    for n in &nbrs {
+    let Some(nbrs) = graph.adj.get(pseudo) else {
+        return true;
+    };
+    for n in nbrs {
         if n == hard || pruned.contains(n) {
             continue;
         }
-        let interferes_with_hard = graph.are_neighbors(n, hard);
-        let deg = graph
-            .adj
-            .get(n)
-            .map(|s| s.iter().filter(|nn| !pruned.contains(nn)).count())
-            .unwrap_or(0);
-        if !interferes_with_hard && deg >= k {
+        if !graph.are_neighbors(n, hard) && unpruned_degree(graph, n, pruned) >= k {
             return false;
         }
     }
@@ -1720,8 +1812,8 @@ fn allocate_one_pass(
     // Build-coalesce loop
     let mut graph;
     loop {
-        let live_after = liveness_analysis_with_profile(instrs, exit_live, profile);
-        graph = build_interference_graph(instrs, &live_after, candidates, hard_reg_ids, k, profile);
+        let liveness = Liveness::analyze(instrs, exit_live, profile);
+        graph = build_interference_graph(instrs, &liveness, candidates, hard_reg_ids, k, profile);
 
         if skip_coalescing {
             break;

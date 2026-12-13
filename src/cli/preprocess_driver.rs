@@ -3144,8 +3144,8 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                 ("DBL_MAX_EXP", "1024"),
                 ("FLT_MIN", "1.17549435e-38F"),
                 ("DBL_MIN", "2.2250738585072014e-308"),
-                ("FLT_MAX", "0x1.fffffep+127F"),
-                ("DBL_MAX", "0x1.fffffffffffffp+1023"),
+                ("FLT_MAX", "3.40282347e+38F"),
+                ("DBL_MAX", "1.7976931348623157e+308"),
                 ("FLT_EPSILON", "1.19209290e-7F"),
                 ("DBL_EPSILON", "2.2204460492503131e-16"),
             ] {
@@ -3616,6 +3616,45 @@ pub fn handle_internal_pragma(
         poison_identifiers_from_pragma(pragma, context);
     }
     Ok(())
+}
+
+/// Applies `#pragma pack` to text produced by an *external* preprocessor, which
+/// leaves the pragma lines in place. The internal preprocessor does this while
+/// expanding; this gives both paths the same struct layout.
+pub fn apply_pragma_pack_to_preprocessed_text(text: &str) -> Result<String, String> {
+    if !text.contains("#pragma") || !text.contains("pack") {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len() + 256);
+    let mut stack: Vec<Option<usize>> = Vec::new();
+    let mut alignment: Option<usize> = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(pragma) = line.trim_start().strip_prefix("#pragma") {
+            let pragma = pragma.trim();
+            if pragma.starts_with("pack") {
+                let Some(action) = parse_pragma_pack(pragma) else {
+                    return Err(format!("malformed #pragma pack: {pragma}"));
+                };
+                match action {
+                    PragmaPackAction::Set(value) => alignment = value,
+                    PragmaPackAction::Push(value) => {
+                        stack.push(alignment);
+                        if let Some(value) = value {
+                            alignment = Some(value);
+                        }
+                    }
+                    PragmaPackAction::Pop => alignment = stack.pop().unwrap_or(None),
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        match alignment {
+            Some(alignment) => out.push_str(&inject_pack_attributes(line, alignment)),
+            None => out.push_str(line),
+        }
+    }
+    Ok(out)
 }
 
 pub fn inject_pack_attributes(text: &str, alignment: usize) -> String {
@@ -4527,6 +4566,9 @@ pub fn eval_internal_if(
         context.include_level,
         state,
     )?;
+    // Probe operators and `defined` can also be produced by macro expansion
+    // (`#define supports(b) __has_builtin(b)`), so resolve them again.
+    let expanded = replace_preprocessor_predicates(&expanded, macros, state, &context)?;
     IfExprParser::new(&expanded, macros)
         .parse()
         .map(IfValue::truth)
@@ -4625,7 +4667,7 @@ pub fn replace_preprocessor_predicates(
                 preprocess::predicate::PredicateOperand::Defined { name } => {
                     out.push(predicate_number_token(
                         &tokens[index],
-                        macros.contains_key(&name),
+                        is_defined_name(macros, &name),
                     ));
                     index = parsed.next_index;
                 }
@@ -4732,9 +4774,10 @@ pub fn replace_preprocessor_predicates(
                     index = parsed.next_index;
                 }
                 preprocess::predicate::PredicateOperand::HasCAttribute { name } => {
-                    out.push(predicate_number_token(
-                        &tokens[index],
-                        preprocess::probes::has_c_attribute(&name),
+                    out.push(tokens[index].clone_with_text(
+                        preprocess::token::PpTokenKind::Number(
+                            preprocess::probes::c_attribute_version(&name).to_string(),
+                        ),
                     ));
                     index = parsed.next_index;
                 }
@@ -4791,6 +4834,13 @@ pub fn predicate_number_token(
     ))
 }
 
+/// `defined(NAME)` / `#ifdef NAME`: user and predefined macros, plus the
+/// `__has_*` probe operators, which compilers treat as defined so code can
+/// feature-test them (`#if defined(__has_builtin)`, `#ifdef __has_include`).
+fn is_defined_name(macros: &HashMap<String, MacroDef>, name: &str) -> bool {
+    macros.contains_key(name) || preprocess::probes::is_probe_operator(name)
+}
+
 pub fn predicate_integer_token(
     token: &preprocess::token::PpToken,
     value: u8,
@@ -4833,14 +4883,283 @@ pub fn define_empty_function_macro(
     );
 }
 
+fn builtin_macro_text(macros: &HashMap<String, MacroDef>, name: &str) -> Option<String> {
+    match macros.get(name) {
+        Some(MacroDef::Object(text)) => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Bit width, signedness and printf length modifier of a predefined C integer type name.
+fn integer_type_info(ty: &str) -> Option<(u32, bool, &'static str)> {
+    let words: Vec<&str> = ty.split_whitespace().collect();
+    let unsigned = words.contains(&"unsigned");
+    let longs = words.iter().filter(|w| **w == "long").count();
+    let (bits, len) = if words.contains(&"char") {
+        (8, "hh")
+    } else if words.contains(&"short") {
+        (16, "h")
+    } else if longs >= 2 {
+        (64, "ll")
+    } else if longs == 1 {
+        (64, "l")
+    } else if words.contains(&"int") {
+        (32, "")
+    } else {
+        return None;
+    };
+    Some((bits, !unsigned, len))
+}
+
+/// GCC/clang predefined macros derived from the integer typedef macros already
+/// seeded (`__INT64_TYPE__`, ...): `*_WIDTH__`, `*_FMT*__`, `*_C_SUFFIX__`, plus
+/// atomics, limits and ABI constants that real projects probe.
+pub fn seed_extended_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
+    let apple = target.os == TargetOs::MacOs;
+    let aarch64 = target.arch == Arch::AArch64;
+
+    // Darwin's int64_t family is `long long` (intmax_t/intptr_t stay `long`).
+    if apple {
+        for name in ["INT64", "INT_LEAST64", "INT_FAST64"] {
+            define_builtin_macro(macros, &format!("__{name}_TYPE__"), "long long");
+            define_builtin_macro(macros, &format!("__U{name}_TYPE__"), "unsigned long long");
+        }
+        for name in ["INT64", "INT_LEAST64", "INT_FAST64"] {
+            define_builtin_macro(macros, &format!("__{name}_MAX__"), "9223372036854775807LL");
+            define_builtin_macro(
+                macros,
+                &format!("__U{name}_MAX__"),
+                "18446744073709551615ULL",
+            );
+        }
+        define_builtin_function_macro(macros, "__INT64_C", &["c"], "c ## LL");
+        define_builtin_function_macro(macros, "__UINT64_C", &["c"], "c ## ULL");
+    }
+    define_builtin_macro(macros, "__LLONG_WIDTH__", "64");
+
+    // Integer families.
+    let families: &[(&str, &str)] = &[
+        ("INT8", "__INT8_TYPE__"),
+        ("INT16", "__INT16_TYPE__"),
+        ("INT32", "__INT32_TYPE__"),
+        ("INT64", "__INT64_TYPE__"),
+        ("INTMAX", "__INTMAX_TYPE__"),
+        ("INTPTR", "__INTPTR_TYPE__"),
+        ("PTRDIFF", "__PTRDIFF_TYPE__"),
+        ("INT_LEAST8", "__INT_LEAST8_TYPE__"),
+        ("INT_LEAST16", "__INT_LEAST16_TYPE__"),
+        ("INT_LEAST32", "__INT_LEAST32_TYPE__"),
+        ("INT_LEAST64", "__INT_LEAST64_TYPE__"),
+        ("INT_FAST8", "__INT_FAST8_TYPE__"),
+        ("INT_FAST16", "__INT_FAST16_TYPE__"),
+        ("INT_FAST32", "__INT_FAST32_TYPE__"),
+        ("INT_FAST64", "__INT_FAST64_TYPE__"),
+    ];
+    for (name, type_macro) in families {
+        let Some(ty) = builtin_macro_text(macros, type_macro) else {
+            continue;
+        };
+        let Some((bits, _, len)) = integer_type_info(&ty) else {
+            continue;
+        };
+        let has_unsigned = *name != "PTRDIFF";
+        let unsigned_name = format!("U{name}");
+        define_builtin_macro(macros, &format!("__{name}_WIDTH__"), &bits.to_string());
+        if has_unsigned {
+            define_builtin_macro(
+                macros,
+                &format!("__{unsigned_name}_WIDTH__"),
+                &bits.to_string(),
+            );
+        }
+        for (conv, suffix_kind) in [("d", false), ("i", false)] {
+            let _ = suffix_kind;
+            define_builtin_macro(
+                macros,
+                &format!("__{name}_FMT{conv}__"),
+                &format!("\"{len}{conv}\""),
+            );
+        }
+        if has_unsigned {
+            for conv in ["o", "u", "x", "X"] {
+                define_builtin_macro(
+                    macros,
+                    &format!("__{unsigned_name}_FMT{conv}__"),
+                    &format!("\"{len}{conv}\""),
+                );
+            }
+        }
+        if matches!(*name, "INT8" | "INT16" | "INT32" | "INT64" | "INTMAX") {
+            let suffix = match (bits, len) {
+                (64, "ll") => "LL",
+                (64, _) => "L",
+                _ => "",
+            };
+            define_builtin_macro(macros, &format!("__{name}_C_SUFFIX__"), suffix);
+            let usuffix = match bits {
+                8 | 16 => String::new(),
+                _ => format!("U{suffix}"),
+            };
+            define_builtin_macro(macros, &format!("__{unsigned_name}_C_SUFFIX__"), &usuffix);
+        }
+    }
+    for (name, type_macro) in [
+        ("UINT_LEAST8", "__UINT_LEAST8_TYPE__"),
+        ("UINT_LEAST16", "__UINT_LEAST16_TYPE__"),
+        ("UINT_LEAST32", "__UINT_LEAST32_TYPE__"),
+        ("UINT_LEAST64", "__UINT_LEAST64_TYPE__"),
+        ("UINT_FAST8", "__UINT_FAST8_TYPE__"),
+        ("UINT_FAST16", "__UINT_FAST16_TYPE__"),
+        ("UINT_FAST32", "__UINT_FAST32_TYPE__"),
+        ("UINT_FAST64", "__UINT_FAST64_TYPE__"),
+        ("UINTPTR", "__UINTPTR_TYPE__"),
+        ("SIZE", "__SIZE_TYPE__"),
+    ] {
+        let Some(ty) = builtin_macro_text(macros, type_macro) else {
+            continue;
+        };
+        let Some((bits, _, len)) = integer_type_info(&ty) else {
+            continue;
+        };
+        define_builtin_macro(macros, &format!("__{name}_WIDTH__"), &bits.to_string());
+        for conv in ["o", "u", "x", "X"] {
+            define_builtin_macro(
+                macros,
+                &format!("__{name}_FMT{conv}__"),
+                &format!("\"{len}{conv}\""),
+            );
+        }
+    }
+    define_builtin_macro(macros, "__POINTER_WIDTH__", "64");
+    define_builtin_macro(macros, "__WCHAR_WIDTH__", "32");
+    define_builtin_macro(macros, "__WINT_WIDTH__", "32");
+    define_builtin_macro(macros, "__SIG_ATOMIC_WIDTH__", "32");
+    define_builtin_macro(macros, "__SIG_ATOMIC_MAX__", "2147483647");
+    define_builtin_macro(macros, "__SIZEOF_INT128__", "16");
+    define_builtin_macro(macros, "__CHAR16_TYPE__", "unsigned short");
+    define_builtin_macro(macros, "__CHAR32_TYPE__", "unsigned int");
+    define_builtin_macro(
+        macros,
+        "__USER_LABEL_PREFIX__",
+        if apple { "_" } else { "" },
+    );
+    define_builtin_macro(
+        macros,
+        "__BIGGEST_ALIGNMENT__",
+        if apple && aarch64 { "8" } else { "16" },
+    );
+    if apple {
+        define_builtin_macro(macros, "__DYNAMIC__", "1");
+        // Apple's Availability headers derive __MAC_OS_X_VERSION_{MIN_REQUIRED,MAX_ALLOWED}
+        // from these; projects test them (e.g. `>= 1060`) to choose stat vs stat64.
+        define_builtin_macro(
+            macros,
+            "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__",
+            "140000",
+        );
+        define_builtin_macro(macros, "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__", "140000");
+    }
+
+    // GNU/C11 atomics.
+    for (name, value) in [
+        ("__ATOMIC_RELAXED", "0"),
+        ("__ATOMIC_CONSUME", "1"),
+        ("__ATOMIC_ACQUIRE", "2"),
+        ("__ATOMIC_RELEASE", "3"),
+        ("__ATOMIC_ACQ_REL", "4"),
+        ("__ATOMIC_SEQ_CST", "5"),
+        ("__GCC_ATOMIC_TEST_AND_SET_TRUEVAL", "1"),
+        ("__GCC_CONSTRUCTIVE_SIZE", "64"),
+        ("__GCC_DESTRUCTIVE_SIZE", "256"),
+    ] {
+        define_builtin_macro(macros, name, value);
+    }
+    for kind in [
+        "BOOL", "CHAR", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG",
+        "POINTER",
+    ] {
+        define_builtin_macro(macros, &format!("__GCC_ATOMIC_{kind}_LOCK_FREE"), "2");
+    }
+    for size in ["1", "2", "4", "8"] {
+        define_builtin_macro(
+            macros,
+            &format!("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_{size}"),
+            "1",
+        );
+    }
+
+    // Floating-point characteristics.
+    define_builtin_macro(macros, "__FLT_RADIX__", "2");
+    define_builtin_macro(macros, "__FLT_DENORM_MIN__", "1.40129846e-45F");
+    define_builtin_macro(macros, "__FLT_NORM_MAX__", "3.40282347e+38F");
+    define_builtin_macro(macros, "__DBL_DENORM_MIN__", "4.9406564584124654e-324");
+    define_builtin_macro(macros, "__DBL_NORM_MAX__", "1.7976931348623157e+308");
+    let (ld_denorm, ld_norm_max) = if target.long_double_size() == 8 {
+        ("4.9406564584124654e-324L", "1.7976931348623157e+308L")
+    } else if aarch64 {
+        (
+            "6.47517511943802511092443895822764655e-4966L",
+            "1.18973149535723176508575932662800702e+4932L",
+        )
+    } else {
+        (
+            "3.64519953188247460253e-4951L",
+            "1.18973149535723176502e+4932L",
+        )
+    };
+    define_builtin_macro(macros, "__LDBL_DENORM_MIN__", ld_denorm);
+    define_builtin_macro(macros, "__LDBL_NORM_MAX__", ld_norm_max);
+    define_builtin_macro(macros, "__DECIMAL_DIG__", "__LDBL_DECIMAL_DIG__");
+}
+
+/// Applies `-std=`/`-ansi` from the forwarded preprocessor flags: the value of
+/// `__STDC_VERSION__` (C23 is 202311L) and `__STRICT_ANSI__` for non-GNU modes.
+pub fn apply_language_standard(
+    macros: &mut HashMap<String, MacroDef>,
+    flags: &[std::ffi::OsString],
+) {
+    let mut std_name: Option<String> = None;
+    for flag in flags {
+        let text = flag.to_string_lossy();
+        if let Some(value) = text.strip_prefix("-std=") {
+            std_name = Some(value.to_string());
+        } else if text == "-ansi" {
+            std_name = Some("c90".to_string());
+        } else if text == "-ffreestanding" {
+            define_builtin_macro(macros, "__STDC_HOSTED__", "0");
+        }
+    }
+    let Some(std_name) = std_name else {
+        return;
+    };
+    let strict = !std_name.starts_with("gnu");
+    let version = match std_name.as_str() {
+        "c89" | "c90" | "iso9899:1990" | "gnu89" | "gnu90" => None,
+        "iso9899:199409" => Some("199409L"),
+        "c99" | "c9x" | "iso9899:1999" | "iso9899:199x" | "gnu99" | "gnu9x" => Some("199901L"),
+        "c11" | "c1x" | "iso9899:2011" | "gnu11" | "gnu1x" => Some("201112L"),
+        "c17" | "c18" | "iso9899:2017" | "iso9899:2018" | "gnu17" | "gnu18" => Some("201710L"),
+        "c2x" | "c23" | "iso9899:2024" | "gnu2x" | "gnu23" => Some("202311L"),
+        "c2y" | "c2y+" | "gnu2y" => Some("202400L"),
+        _ => Some("201710L"),
+    };
+    match version {
+        Some(version) => define_builtin_macro(macros, "__STDC_VERSION__", version),
+        None => {
+            macros.remove("__STDC_VERSION__");
+        }
+    }
+    if strict {
+        define_builtin_macro(macros, "__STRICT_ANSI__", "1");
+    }
+}
+
 pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
     define_builtin_macro(macros, "__RNQCC__", "1");
     define_builtin_macro(macros, "__STDC__", "1");
-    define_builtin_macro(macros, "__STDC_HOSTED__", "0");
-    define_builtin_macro(macros, "__STDC_VERSION__", "201112L");
-    define_builtin_macro(macros, "__STDC_NO_COMPLEX__", "1");
+    define_builtin_macro(macros, "__STDC_HOSTED__", "1");
+    define_builtin_macro(macros, "__STDC_VERSION__", "201710L");
     define_builtin_macro(macros, "__STDC_NO_THREADS__", "1");
-    define_builtin_macro(macros, "__STDC_NO_VLA__", "1");
     define_builtin_macro(macros, "__STDC_EMBED_NOT_FOUND__", "0");
     define_builtin_macro(macros, "__STDC_EMBED_FOUND__", "1");
     define_builtin_macro(macros, "__STDC_EMBED_EMPTY__", "2");
@@ -4850,7 +5169,7 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__CHAR_BIT__", "8");
     define_builtin_macro(macros, "__LP64__", "1");
     define_builtin_macro(macros, "_LP64", "1");
-    define_builtin_macro(macros, "__BOOL_WIDTH__", "8");
+    define_builtin_macro(macros, "__BOOL_WIDTH__", "1");
     define_builtin_macro(macros, "__CHAR_WIDTH__", "8");
     define_builtin_macro(macros, "__SCHAR_WIDTH__", "8");
     define_builtin_macro(macros, "__SHRT_WIDTH__", "16");
@@ -4870,8 +5189,8 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
         "__SIZEOF_LONG_DOUBLE__",
         &target.long_double_size().to_string(),
     );
-    define_builtin_macro(macros, "__FLT_MAX__", "0x1.fffffep+127F");
-    define_builtin_macro(macros, "__DBL_MAX__", "0x1.fffffffffffffp+1023");
+    define_builtin_macro(macros, "__FLT_MAX__", "3.40282347e+38F");
+    define_builtin_macro(macros, "__DBL_MAX__", "1.7976931348623157e+308");
     define_builtin_macro(macros, "__LDBL_MAX__", target_long_double_max_macro(target));
     define_builtin_macro(macros, "__FLT_MIN__", "1.17549435e-38F");
     define_builtin_macro(macros, "__DBL_MIN__", "2.2250738585072014e-308");
@@ -4907,6 +5226,27 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
         "__LDBL_MAX_EXP__",
         target_long_double_max_exp_macro(target),
     );
+    // Decimal exponent range, decimal digits and IEEE feature flags that
+    // <float.h> and libraries such as Lua derive FLT/DBL/LDBL limits from.
+    let (ld_max_10_exp, ld_min_10_exp, ld_decimal_dig) = if target.long_double_size() == 8 {
+        ("308", "(-307)", "17")
+    } else if target.arch == Arch::AArch64 {
+        ("4932", "(-4931)", "36")
+    } else {
+        ("4932", "(-4931)", "21")
+    };
+    for (prefix, max_10_exp, min_10_exp, decimal_dig) in [
+        ("FLT", "38", "(-37)", "9"),
+        ("DBL", "308", "(-307)", "17"),
+        ("LDBL", ld_max_10_exp, ld_min_10_exp, ld_decimal_dig),
+    ] {
+        define_builtin_macro(macros, &format!("__{prefix}_MAX_10_EXP__"), max_10_exp);
+        define_builtin_macro(macros, &format!("__{prefix}_MIN_10_EXP__"), min_10_exp);
+        define_builtin_macro(macros, &format!("__{prefix}_DECIMAL_DIG__"), decimal_dig);
+        define_builtin_macro(macros, &format!("__{prefix}_HAS_DENORM__"), "1");
+        define_builtin_macro(macros, &format!("__{prefix}_HAS_INFINITY__"), "1");
+        define_builtin_macro(macros, &format!("__{prefix}_HAS_QUIET_NAN__"), "1");
+    }
     define_builtin_macro(macros, "__SIZEOF_SIZE_T__", "8");
     define_builtin_macro(macros, "__SIZEOF_PTRDIFF_T__", "8");
     define_builtin_macro(macros, "__SIZEOF_WCHAR_T__", "4");
@@ -5336,7 +5676,7 @@ pub fn internal_preprocess_source(
                 match directive {
                     Directive::Ifdef { name, negated } => {
                         let parent_active = conditionals_active(&conditionals);
-                        let defined = macros.contains_key(name.trim());
+                        let defined = is_defined_name(&macros, name.trim());
                         let condition_active = if negated { !defined } else { defined };
                         conditionals.push(ConditionalFrame {
                             parent_active,
@@ -5393,7 +5733,7 @@ pub fn internal_preprocess_source(
                         if !frame.parent_active || frame.branch_taken {
                             frame.condition_active = false;
                         } else {
-                            let defined = macros.contains_key(name.trim());
+                            let defined = is_defined_name(&macros, name.trim());
                             frame.condition_active = if negated { !defined } else { defined };
                             frame.branch_taken = frame.condition_active;
                         }
@@ -5640,11 +5980,18 @@ pub fn internal_preprocess_source(
                             if !macro_defs_equivalent(existing, &new_def)
                                 .map_err(pp_error_at(&logical_file, current_line_number))?
                             {
-                                return Err(pp_location(
-                                    &logical_file,
-                                    current_line_number,
-                                    format!("macro {} redefined", name),
-                                ));
+                                // Like GCC and clang: warn, and the new definition wins
+                                // (project and system headers often both define LIST_HEAD & co).
+                                eprintln!(
+                                    "{}",
+                                    pp_location(
+                                        &logical_file,
+                                        current_line_number,
+                                        format!("warning: macro {} redefined", name),
+                                    )
+                                );
+                                macros.insert(name, new_def);
+                                context.invalidate_token_macro_cache();
                             }
                         } else {
                             macros.insert(name, new_def);
@@ -5814,6 +6161,7 @@ pub struct InternalPreprocessInvocation<'a> {
     defines: &'a [String],
     undefs: &'a [String],
     target: &'a Target,
+    std_flags: &'a [OsString],
     user_dependencies_only: bool,
     missing_headers_generated: bool,
     dump_macros: bool,
@@ -5827,6 +6175,8 @@ pub fn internal_preprocess(
 ) -> Result<Vec<PathBuf>, String> {
     let mut macros = HashMap::new();
     seed_internal_predefined_macros(&mut macros, invocation.target);
+    seed_extended_predefined_macros(&mut macros, invocation.target);
+    apply_language_standard(&mut macros, invocation.std_flags);
     apply_cli_macros(&mut macros, invocation.defines, invocation.undefs)?;
     let mut include_stack = Vec::new();
     let mut once_files = HashSet::new();
@@ -6051,6 +6401,7 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 defines: invocation.defines,
                 undefs: invocation.undefs,
                 target: invocation.target,
+                std_flags: invocation.extra_preprocessor_args,
                 user_dependencies_only: invocation.dependency_options.user_only,
                 missing_headers_generated: invocation.dependency_options.missing_headers_generated,
                 dump_macros: invocation.dump_macros,

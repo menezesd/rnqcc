@@ -1671,6 +1671,11 @@ impl TackyGen {
                             .find_member(name)
                             .ok_or_else(|| format!("struct '{}' has no member '{}'", tag, name))?
                             .clone();
+                        // Items after a designator continue with the member that
+                        // follows the designated one (C11 6.7.9p17).
+                        if let Some(position) = def.members.iter().position(|m| m.name == *name) {
+                            positional_index = position + 1;
+                        }
                         let value = if rest.is_empty() {
                             value.as_ref().clone()
                         } else {
@@ -2201,6 +2206,7 @@ impl TackyGen {
                 thread_local: is_thread_local,
                 alignment: align,
                 init_values,
+                tentative: false,
             });
             return Ok(());
         }
@@ -2304,6 +2310,7 @@ impl TackyGen {
                         .alignment
                         .map_or(struct_align, |a| a.get().max(struct_align)),
                     init_values,
+                    tentative: false,
                 });
                 return Ok(());
             }
@@ -2798,6 +2805,7 @@ impl TackyGen {
                     thread_local: is_thread_local,
                     alignment: align,
                     init_values: vec![StaticInit::PointerInit(str_label)],
+                    tentative: false,
                 });
                 return Ok(());
             }
@@ -2813,6 +2821,7 @@ impl TackyGen {
                             thread_local: is_thread_local,
                             alignment: align,
                             init_values: vec![ptr_init],
+                            tentative: false,
                         });
                         return Ok(());
                     }
@@ -2852,6 +2861,7 @@ impl TackyGen {
                 thread_local: is_thread_local,
                 alignment: align,
                 init_values: vec![init_v],
+                tentative: false,
             });
         } else if vd
             .storage_class
@@ -3152,6 +3162,7 @@ impl TackyGen {
             thread_local: false,
             alignment: 8,
             init_values: vec![StaticInit::ZeroInit(8)],
+            tentative: false,
         });
         self.nested_capture_slots
             .entry(self.current_function.clone())
@@ -3213,6 +3224,7 @@ impl TackyGen {
                 thread_local: false,
                 alignment: 8,
                 init_values: vec![StaticInit::ZeroInit(8)],
+                tentative: false,
             });
             capture_slots.push(NestedCaptureSlot {
                 capture: capture.clone(),

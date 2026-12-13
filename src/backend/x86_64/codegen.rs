@@ -5950,6 +5950,7 @@ pub fn gen(
                     thread_local: sv.thread_local,
                     alignment: sv.alignment,
                     init_values: sv.init_values.clone(),
+                    tentative: sv.tentative,
                 }));
             }
             TackyTopLevel::StaticConstant(sc) => {
@@ -5976,6 +5977,7 @@ pub fn gen(
             thread_local: false,
             alignment: 4,
             init_values: vec![StaticInit::FloatInit(value)],
+            tentative: false,
         }));
     }
 
@@ -5986,6 +5988,7 @@ pub fn gen(
             thread_local: false,
             alignment: 16,
             init_values: vec![StaticInit::DoubleInit(value)],
+            tentative: false,
         }));
     }
 

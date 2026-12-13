@@ -2163,6 +2163,10 @@ impl TackyGen {
         then_exp: Exp,
         else_exp: Exp,
     ) -> TackyResult<(TackyVal, CType)> {
+        // A struct read through `->`/`*` is carried as a pointer to the object,
+        // so decide "struct-valued" from the arms' static types, not the value.
+        let arms_are_struct =
+            self.typeof_exp(&then_exp).is_struct() && self.typeof_exp(&else_exp).is_struct();
         let cond_val = self.emit_condition_value(cond)?;
         let else_label = self.fresh_label("cond_else");
         let end_label = self.fresh_label("cond_end");
@@ -2177,7 +2181,7 @@ impl TackyGen {
             return Ok((TackyVal::Constant(0), CType::Void));
         }
 
-        if then_type == CType::Struct {
+        if then_type == CType::Struct || arms_are_struct {
             let then_ft = self.val_full_type(&then_val);
             let tag = match &then_ft {
                 FullType::Struct(t) => t.clone(),

@@ -13,6 +13,7 @@ const CORE_BUILTIN_PROBES: &[&str] = &[
     "__builtin_constant_p",
     "__builtin_classify_type",
     "__builtin_signbit",
+    "__builtin_assume",
     "__builtin_assume_aligned",
     "__builtin_prefetch",
     "__builtin_object_size",
@@ -36,6 +37,14 @@ const NUMERIC_BUILTIN_PROBES: &[&str] = &[
     "__builtin_isinff",
     "__builtin_isinfl",
     "__builtin_bswap16",
+    "__builtin_rotateleft8",
+    "__builtin_rotateleft16",
+    "__builtin_rotateleft32",
+    "__builtin_rotateleft64",
+    "__builtin_rotateright8",
+    "__builtin_rotateright16",
+    "__builtin_rotateright32",
+    "__builtin_rotateright64",
     "__builtin_bswap32",
     "__builtin_bswap64",
     "__builtin_ffs",
@@ -174,6 +183,8 @@ const ATOMIC_BUILTIN_PROBES: &[&str] = &[
     "__sync_bool_compare_and_swap",
     "__sync_val_compare_and_swap",
     "__sync_synchronize",
+    "__sync_lock_test_and_set",
+    "__sync_lock_release",
 ];
 
 pub fn has_builtin(name: &str) -> bool {
@@ -321,6 +332,41 @@ fn has_optimizer_hint_attribute(name: &str) -> bool {
 
 fn has_compat_noop_attribute(name: &str) -> bool {
     probe_name_in(name, COMPAT_NOOP_ATTRIBUTE_PROBES)
+}
+
+/// Names of the `__has_*` probe operators that `defined`/`#ifdef` report as defined.
+pub fn is_probe_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "__has_include"
+            | "__has_include_next"
+            | "__has_embed"
+            | "__has_builtin"
+            | "__has_attribute"
+            | "__has_c_attribute"
+            | "__has_declspec_attribute"
+            | "__has_feature"
+            | "__has_extension"
+            | "__has_warning"
+            | "__is_identifier"
+    )
+}
+
+/// `__has_c_attribute` result: the standard version number for C23 attributes
+/// (e.g. `202003L` for `nodiscard`), 1 for supported vendor attributes, else 0.
+pub fn c_attribute_version(name: &str) -> u32 {
+    if !has_c_attribute(name) {
+        return 0;
+    }
+    match probe_name_without_outer_underscores(name) {
+        "deprecated" => 201904,
+        "fallthrough" => 201910,
+        "maybe_unused" => 201904,
+        "nodiscard" => 202003,
+        "noreturn" => 202202,
+        "reproducible" | "unsequenced" => 202207,
+        _ => 1,
+    }
 }
 
 pub fn has_c_attribute(name: &str) -> bool {

@@ -33,3 +33,9 @@ __pycache__/
 
 # Local sisyphus/ralph-loop state
 /.sisyphus/
+
+# Stray compiled test binaries
+/addition_subscript_test
+/nested_init
+/reverse_sub
+/subscript_nested_test

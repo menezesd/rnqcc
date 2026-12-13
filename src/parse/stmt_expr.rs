@@ -250,7 +250,8 @@ impl Parser {
                 } else {
                     None
                 };
-                if base_was_enum && bit_width.is_some() {
+                // Plain enums are `unsigned int` bit-fields; `enum : T` keeps T.
+                if base_was_enum && bit_width.is_some() && base_type == CType::Int {
                     member_full_type = FullType::Scalar(CType::UInt);
                 }
                 let member_type = member_full_type.to_ctype();
@@ -1574,6 +1575,7 @@ impl Parser {
             | Some(Token::KWStruct)
             | Some(Token::KWUnion)
             | Some(Token::KWAlignOf)
+            | Some(Token::KWAlignAs)
             | Some(Token::KWEnum)
             | Some(Token::KWStatic)
             | Some(Token::KWExtern)
@@ -1603,6 +1605,7 @@ impl Parser {
             | Some(Token::AttributeCleanup(_))
             | Some(Token::AttributeInitFunction(_))
             | Some(Token::AttributeWeak)
+            | Some(Token::AttributeGnuInline)
             | Some(Token::AttributeMode(_))
             | Some(Token::AttributeVectorSize(_))
             | Some(Token::AttributeScalarStorageOrderReverse)
@@ -2921,24 +2924,7 @@ impl Parser {
                     if name == "__builtin_va_arg" {
                         let ap = self.parse_assignment()?;
                         self.expect_token(Token::Comma)?;
-                        let ty = self.parse_type()?;
-                        let parsed_full_type = self.last_typedef_full_type.take();
-                        let struct_tag = if ty == CType::Struct {
-                            self.last_struct_tag.clone()
-                        } else {
-                            None
-                        };
-                        let abstract_full_type = self.parse_abstract_declarator_type(ty)?;
-                        let full_type = parsed_full_type.unwrap_or(abstract_full_type);
-                        let full_type = if ty == CType::Struct {
-                            if let Some(ref tag) = struct_tag {
-                                Self::replace_scalar_struct(&full_type, tag)
-                            } else {
-                                full_type
-                            }
-                        } else {
-                            full_type
-                        };
+                        let full_type = self.parse_type_name_full()?;
                         if full_type == FullType::Scalar(CType::Void) {
                             return Err(
                                 self.format_error("__builtin_va_arg cannot read a void value")
@@ -2992,6 +2978,15 @@ impl Parser {
                             self.format_error(&format!("{} requires an argument", name))
                         })?;
                         return Ok(Exp::BuiltinExpect(Box::new(value), args));
+                    }
+                    // Optimizer hint; the argument is never evaluated.
+                    if name == "__builtin_assume" {
+                        if args.len() != 1 {
+                            return Err(
+                                self.format_error("__builtin_assume requires exactly one argument")
+                            );
+                        }
+                        return Ok(Exp::Cast(CType::Void, None, Box::new(Exp::Constant(0))));
                     }
                     if name == "__builtin_constant_p" {
                         if args.len() > 1 {
@@ -3164,6 +3159,28 @@ impl Parser {
                         }
                         return Ok(Exp::Cast(CType::Void, None, Box::new(Exp::AtomicFence)));
                     }
+                    if let Some((bits, left)) = match name.as_str() {
+                        "__builtin_rotateleft8" => Some((8, true)),
+                        "__builtin_rotateleft16" => Some((16, true)),
+                        "__builtin_rotateleft32" => Some((32, true)),
+                        "__builtin_rotateleft64" => Some((64, true)),
+                        "__builtin_rotateright8" => Some((8, false)),
+                        "__builtin_rotateright16" => Some((16, false)),
+                        "__builtin_rotateright32" => Some((32, false)),
+                        "__builtin_rotateright64" => Some((64, false)),
+                        _ => None,
+                    } {
+                        if args.len() != 2 {
+                            return Err(self
+                                .format_error(&format!("{name} requires exactly two arguments")));
+                        }
+                        return Ok(Self::rotate_exp(
+                            args[0].clone(),
+                            args[1].clone(),
+                            bits,
+                            left,
+                        ));
+                    }
                     if name == "__builtin_bswap32" {
                         if args.len() > 1 {
                             return Err(self
@@ -3246,6 +3263,28 @@ impl Parser {
                                 ptr: Box::new(args[0].clone()),
                                 value: Box::new(args[1].clone()),
                             },
+                        ));
+                    }
+                    if name == "__sync_lock_test_and_set" && args.len() >= 2 {
+                        return Ok(Self::atomic_after_args(
+                            &args[2..],
+                            Exp::AtomicExchange {
+                                ptr: Box::new(args[0].clone()),
+                                value: Box::new(args[1].clone()),
+                            },
+                        ));
+                    }
+                    if name == "__sync_lock_release" && !args.is_empty() {
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(
+                                &args[1..],
+                                Self::ordered_atomic_builtin_exp(Exp::Assign(
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[0].clone()))),
+                                    Box::new(Exp::Constant(0)),
+                                )),
+                            )),
                         ));
                     }
                     if name == "__atomic_compare_exchange_n" && args.len() == 6 {

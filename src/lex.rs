@@ -378,6 +378,21 @@ impl Lexer {
         None
     }
 
+    fn contains_gnu_inline_attribute(text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        while pos < chars.len() {
+            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
+                if matches!(name.as_str(), "gnu_inline" | "__gnu_inline__") {
+                    return true;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        false
+    }
+
     fn contains_weak_attribute(text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
         let mut pos = 0;
@@ -1473,6 +1488,9 @@ impl Lexer {
                 }
                 if Self::contains_weak_attribute(&text) {
                     return Ok(Token::AttributeWeak);
+                }
+                if Self::contains_gnu_inline_attribute(&text) {
+                    return Ok(Token::AttributeGnuInline);
                 }
                 let vector_size = Self::parse_vector_size_attribute(&text);
                 let deprecated = Self::parse_deprecated_attribute(&text);

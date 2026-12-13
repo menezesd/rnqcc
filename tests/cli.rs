@@ -17145,7 +17145,11 @@ fn internal_cpp_predefines_gcc_integer_constant_macros() {
     let stdout = stdout(output);
     assert!(stdout.contains("long a = -2;"), "{stdout}");
     assert!(stdout.contains("unsigned int b = 4U;"), "{stdout}");
-    assert!(stdout.contains("long c = 5L;"), "{stdout}");
+    // Darwin's int64_t is `long long`; LP64 Linux uses `long`.
+    assert!(
+        stdout.contains("long c = 5L;") || stdout.contains("long c = 5LL;"),
+        "{stdout}"
+    );
     assert!(stdout.contains("unsigned long d = 8UL;"), "{stdout}");
 
     let _ = std::fs::remove_file(src);
@@ -23762,7 +23766,13 @@ fn internal_cpp_accepts_identical_macro_redefinition_and_rejects_incompatible() 
         .output()
         .expect("failed to run rnqcc");
 
-    assert!(!output.status.success());
+    // Like GCC/clang, an incompatible redefinition warns and the new definition wins.
+    assert!(output.status.success());
+    let incompatible_stdout = stdout(output.clone());
+    assert!(
+        incompatible_stdout.contains("int value = 2;"),
+        "{incompatible_stdout}"
+    );
     let incompatible_stderr = stderr(output);
     assert!(
         incompatible_stderr.contains("CONFLICT"),
@@ -23789,7 +23799,7 @@ fn internal_cpp_accepts_identical_macro_redefinition_and_rejects_incompatible() 
         .output()
         .expect("failed to run rnqcc");
 
-    assert!(!output.status.success());
+    assert!(output.status.success());
     let function_incompatible_stderr = stderr(output);
     assert!(
         function_incompatible_stderr.contains("FUNCTION_CONFLICT"),
@@ -25817,7 +25827,7 @@ fn internal_cpp_macro_redefinitions_include_source_location() {
         .output()
         .expect("failed to run rnqcc");
 
-    assert!(!output.status.success());
+    assert!(output.status.success());
     let stderr = stderr(output);
     assert!(
         stderr.contains(&format!("{}:2:", src.display())),
@@ -35585,4 +35595,506 @@ int main(void) {
     }
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn va_arg_accepts_typedef_struct_pointer_type() {
+    let src = temp_file("va-arg-typedef-struct-pointer", "c");
+    let exe = temp_file("va-arg-typedef-struct-pointer-bin", "out");
+    std::fs::write(
+        &src,
+        "#include <stdarg.h>\n\
+         typedef struct PA PA;\n\
+         struct PA { int n; };\n\
+         static int g(va_list ap) { PA *p = va_arg(ap, PA*); return p->n; }\n\
+         static int f(int k, ...) { va_list ap; va_start(ap, k); int r = g(ap); va_end(ap); return r; }\n\
+         int main(void) { PA a = {7}; return f(1, &a) == 7 ? 0 : 1; }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success());
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn conditional_struct_operands_assign_through_pointers() {
+    let src = temp_file("conditional-struct-assign", "c");
+    let exe = temp_file("conditional-struct-assign-bin", "out");
+    std::fs::write(
+        &src,
+        "typedef struct { const char *z; unsigned n; } Token;\n\
+         typedef union { Token t; int i; } M;\n\
+         typedef struct { int st; M m; } E;\n\
+         static void pick(E *s, int k) { s[0].m.t = (k ? s[1].m.t : s[2].m.t); }\n\
+         static void pick2(Token *d, Token *a, Token *b, int k) { *d = (k ? *a : *b); }\n\
+         int main(void) {\n\
+           E e[3] = {0}; Token d, x = {\"x\", 3}, y = {\"y\", 9};\n\
+           e[1].m.t.n = 4; e[2].m.t.n = 8;\n\
+           pick(e, 1); if (e[0].m.t.n != 4) return 1;\n\
+           pick(e, 0); if (e[0].m.t.n != 8) return 2;\n\
+           pick2(&d, &x, &y, 0); if (d.n != 9) return 3;\n\
+           pick2(&d, &x, &y, 1); return d.n == 3 ? 0 : 4;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn gnu_inline_extern_inline_definitions_do_not_export_symbols() {
+    let src = temp_file("gnu-inline-internal", "c");
+    let asm = temp_file("gnu-inline-internal-out", "s");
+    std::fs::write(
+        &src,
+        "extern __inline __attribute__((__gnu_inline__)) int hdr(int c);\n\
+         extern __inline __attribute__((__gnu_inline__)) int hdr(int c) { return c + 1; }\n\
+         int use(int x) { return hdr(x); }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-S")
+        .arg("-o")
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let text = std::fs::read_to_string(&asm).expect("failed to read assembly");
+    assert!(
+        !text.contains(".globl _hdr") && !text.contains(".globl hdr"),
+        "{text}"
+    );
+    assert!(text.contains("use"), "{text}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+fn internal_cpp_reports_probe_operators_defined_and_c23_attribute_versions() {
+    let src = temp_file("internal-cpp-probe-defined", "c");
+    std::fs::write(
+        &src,
+        "#if defined(__has_builtin) && defined __has_include && defined(__has_c_attribute)\n\
+         probes_defined\n\
+         #endif\n\
+         #ifdef __has_attribute\n\
+         ifdef_has_attribute\n\
+         #endif\n\
+         #define SUPPORTS(b) __has_builtin(b)\n\
+         #if SUPPORTS(__builtin_expect)\n\
+         probe_via_macro\n\
+         #endif\n\
+         #if __has_c_attribute(nodiscard) >= 202003L\n\
+         nodiscard_c23\n\
+         #endif\n\
+         #if __STDC_HOSTED__ == 1 && defined(__ATOMIC_SEQ_CST) && __ATOMIC_SEQ_CST == 5\n\
+         hosted_and_atomics\n\
+         #endif\n\
+         #if __STDC_VERSION__ >= 202311L\n\
+         c23_mode\n\
+         #endif\n",
+    )
+    .expect("failed to write source");
+
+    for (std_flag, expect_c23) in [(None, false), (Some("-std=c23"), true)] {
+        let mut cmd = Command::new(rnqcc());
+        if let Some(flag) = std_flag {
+            cmd.arg(flag);
+        }
+        let output = cmd
+            .arg("--internal-cpp")
+            .arg("-E")
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(output.status.success(), "{}", stderr(output));
+        let out = stdout(output);
+        for expected in [
+            "probes_defined",
+            "ifdef_has_attribute",
+            "probe_via_macro",
+            "nodiscard_c23",
+            "hosted_and_atomics",
+        ] {
+            assert!(out.contains(expected), "missing {expected}: {out}");
+        }
+        assert_eq!(out.contains("c23_mode"), expect_c23, "{out}");
+    }
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn conditional_struct_arm_read_through_pointer_with_local_other_arm() {
+    let src = temp_file("conditional-struct-pointer-arm", "c");
+    let exe = temp_file("conditional-struct-pointer-arm-bin", "out");
+    std::fs::write(
+        &src,
+        "typedef struct { const void *src; unsigned long size, pos; } B;\n\
+         typedef struct { int mode; B exp; B *pb; } C;\n\
+         static B f1(const C *c) { const B n = {0, 0, 0}; return c->mode ? c->exp : n; }\n\
+         static B f2(const C *c) { B n = {0, 0, 0}; return c->mode ? *c->pb : n; }\n\
+         int main(void) {\n\
+           B x = {(void *)1, 2, 3}; C c = {1, {(void *)5, 6, 7}, &x}; B r;\n\
+           r = f1(&c); if (r.size != 6) return 1;\n\
+           c.mode = 0; r = f1(&c); if (r.size != 0) return 2;\n\
+           c.mode = 1; r = f2(&c); if (r.size != 2 || r.pos != 3) return 3;\n\
+           c.mode = 0; r = f2(&c); return r.size == 0 ? 0 : 4;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn sync_lock_test_and_set_and_release_builtins() {
+    let src = temp_file("sync-lock-builtins", "c");
+    let exe = temp_file("sync-lock-builtins-bin", "out");
+    std::fs::write(
+        &src,
+        "static volatile int flag; static volatile long big;\n\
+         int main(void) {\n\
+           int a = __sync_lock_test_and_set(&flag, 1);\n\
+           int b = __sync_lock_test_and_set(&flag, 1);\n\
+           __sync_lock_release(&flag);\n\
+           long c = __sync_lock_test_and_set(&big, 77L);\n\
+           return (a == 0 && b == 1 && flag == 0 && c == 0 && big == 77) ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[cfg(unix)]
+#[test]
+fn cc_environment_naming_a_wrapper_around_rnqcc_does_not_recurse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("rnqcc-cc-self-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("failed to create dir");
+    let wrapper = dir.join("cc-wrapper.sh");
+    // Build systems export CC=<wrapper around this compiler>; the wrapper stops
+    // runaway recursion so a regression fails the test instead of fork-bombing.
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n# wraps rnqcc\nD=${{RNCC_DEPTH:-0}}\n[ \"$D\" -ge 3 ] && {{ echo RECURSION >&2; exit 99; }}\nRNCC_DEPTH=$((D+1)); export RNCC_DEPTH\nexec {} \"$@\"\n",
+            rnqcc()
+        ),
+    )
+    .expect("failed to write wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("failed to chmod wrapper");
+    let src = dir.join("main.c");
+    let exe = dir.join("main.out");
+    std::fs::write(&src, "int main(void) { return 3; }\n").expect("failed to write source");
+
+    let output = Command::new(rnqcc())
+        .env("CC", &wrapper)
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    let err = stderr(output.clone());
+    assert!(output.status.success(), "{err}");
+    assert!(!err.contains("RECURSION"), "{err}");
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert_eq!(status.code(), Some(3));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bitfield_layout_packs_mixed_width_types_like_clang() {
+    let src = temp_file("bitfield-mixed-layout", "c");
+    let exe = temp_file("bitfield-mixed-layout-bin", "out");
+    std::fs::write(
+        &src,
+        "#include <stdint.h>\n\
+         #include <stddef.h>\n\
+         struct A { uint64_t f : 48; uint8_t t : 8; uint8_t v : 8; };\n\
+         struct C { uint32_t a : 20; uint8_t b : 8; uint16_t c : 4; };\n\
+         struct D { uint8_t a : 3; uint64_t b : 40; uint8_t c : 5; };\n\
+         struct E { uint32_t a : 7; uint32_t b : 30; uint8_t c; };\n\
+         struct Z { uint8_t f0 : 6; int64_t : 0; uint8_t f2; int16_t f3; };\n\
+         struct W { int32_t f0; uint64_t : 0; int8_t f2 : 6; };\n\
+         struct T { int8_t a : 7; int8_t b; int16_t c : 12; uint32_t d; uint64_t e : 28; uint8_t f : 1; };\n\
+         #pragma pack(1)\n\
+         struct P { uint64_t f : 48; uint8_t t : 8; uint8_t v : 8; };\n\
+         struct Q { uint8_t a; uint64_t f : 48; uint8_t t : 8; };\n\
+         #pragma pack()\n\
+         _Static_assert(sizeof(struct A) == 8, \"A\");\n\
+         _Static_assert(sizeof(struct C) == 8, \"C\");\n\
+         _Static_assert(sizeof(struct D) == 8, \"D\");\n\
+         _Static_assert(sizeof(struct E) == 12, \"E\");\n\
+         _Static_assert(sizeof(struct Z) == 12 && offsetof(struct Z, f2) == 8, \"Z\");\n\
+         _Static_assert(sizeof(struct W) == 12, \"W\");\n\
+         _Static_assert(sizeof(struct T) == 16 && _Alignof(struct T) == 8, \"T\");\n\
+         _Static_assert(sizeof(struct P) == 8 && sizeof(struct Q) == 8, \"packed\");\n\
+         int main(void) {\n\
+           struct A a = {0}; a.f = 0xABCDEF012345ull; a.t = 0x5A; a.v = 0xC3;\n\
+           struct D d = {0}; d.a = 5; d.b = 0x123456789Aull; d.c = 17;\n\
+           struct Q q = {0}; q.a = 9; q.f = 0x112233445566ull; q.t = 0x77;\n\
+           return (a.f == 0xABCDEF012345ull && a.t == 0x5A && a.v == 0xC3 &&\n\
+                   d.a == 5 && d.b == 0x123456789Aull && d.c == 17 &&\n\
+                   q.a == 9 && q.f == 0x112233445566ull && q.t == 0x77) ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn enum_with_fixed_underlying_type_uses_that_type() {
+    let src = temp_file("enum-fixed-underlying", "c");
+    let exe = temp_file("enum-fixed-underlying-bin", "out");
+    std::fs::write(
+        &src,
+        "#include <stdint.h>\n\
+         typedef enum : uint64_t { FA = 1, FB = 2 } flags_t;\n\
+         typedef enum : uint8_t { TA, TB } tag_t;\n\
+         typedef struct { flags_t flags : 48; tag_t tag : 8; uint8_t vm : 8; } rec_t;\n\
+         _Static_assert(sizeof(flags_t) == 8, \"flags_t\");\n\
+         _Static_assert(sizeof(tag_t) == 1, \"tag_t\");\n\
+         _Static_assert(sizeof(rec_t) == 8, \"rec_t\");\n\
+         int main(void) { rec_t r = {0}; r.flags = FB; r.tag = TB; r.vm = 7;\n\
+           return (r.flags == FB && r.tag == TB && r.vm == 7) ? 0 : 1; }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-std=c23")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn pragma_pack_applies_through_external_preprocessor_and_rotate_assume_builtins_work() {
+    let src = temp_file("external-pack-rotate", "c");
+    let exe = temp_file("external-pack-rotate-bin", "out");
+    std::fs::write(
+        &src,
+        "#include <stdint.h>\n\
+         #pragma pack(push, 4)\n\
+         typedef struct { uint32_t a; uint64_t d; } T1;\n\
+         #pragma pack(pop)\n\
+         typedef struct { uint32_t a; uint64_t d; } T2;\n\
+         _Static_assert(sizeof(T1) == 12, \"pack4\");\n\
+         _Static_assert(sizeof(T2) == 16, \"natural\");\n\
+         int main(void) {\n\
+           uint32_t a = 0x80000001u; uint64_t b = 0x8000000000000001ull;\n\
+           int x = 3; __builtin_assume(x > 0);\n\
+           int bad = __builtin_rotateleft32(a, 1) != 3u\n\
+                   || __builtin_rotateright32(a, 1) != 0xC0000000u\n\
+                   || __builtin_rotateleft64(b, 4) != 0x18ull\n\
+                   || __builtin_rotateright8((uint8_t)0x81, 1) != 0xC0;\n\
+           return bad;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn block_scope_declarations_may_start_with_alignas() {
+    let src = temp_file("alignas-decl-start", "c");
+    std::fs::write(
+        &src,
+        "int f(void) { _Alignas(32) const int x[4] = {1, 2, 3, 4}; _Alignas(16) char buf[8]; buf[0] = 1;\n\
+         for (_Alignas(8) int i = 0; i < 2; i++) {} return x[1] + buf[0]; }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-c")
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(std::path::Path::new(&"alignas-decl-start.o"));
+}
+
+#[test]
+fn indirect_call_results_keep_their_pointer_type_for_subscripts() {
+    let src = temp_file("indirect-call-subscript", "c");
+    let exe = temp_file("indirect-call-subscript-bin", "out");
+    std::fs::write(
+        &src,
+        "typedef struct { const char *(*get)(void); int n; } CT;\n\
+         static const char *name(void) { return \"sock\"; }\n\
+         static CT X = { .get = name, .n = 7 };\n\
+         const char *(*pf)(void) = name;\n\
+         int main(void) {\n\
+           CT *px = &X;\n\
+           return (pf()[0] == 's' && (*pf)()[1] == 'o' && X.get()[2] == 'c' &&\n\
+                   px->get()[3] == 'k' && *X.get() == 's') ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn tentative_definitions_merge_with_later_initialized_definitions() {
+    let src = temp_file("tentative-merge", "c");
+    let exe = temp_file("tentative-merge-bin", "out");
+    std::fs::write(
+        &src,
+        "typedef struct { const char *(*get)(void); int n; } CT;\n\
+         static CT X;\n\
+         static CT Y[2];\n\
+         int G;\n\
+         int a[];\n\
+         static const char *name(void) { return \"sock\"; }\n\
+         static int use(void) { return X.n + Y[1].n + G; }\n\
+         static CT X = { .get = name, .n = 7 };\n\
+         static CT Y[2] = { {0, 1}, {0, 2} };\n\
+         int G = 5;\n\
+         int a[3] = {1, 2, 3};\n\
+         int main(void) {\n\
+           return (X.get && use() == 14 && a[2] == 3 && sizeof(a) == 3 * sizeof(int)) ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn static_initializer_continues_after_designated_member() {
+    let src = temp_file("static-designator-continue", "c");
+    let exe = temp_file("static-designator-continue-bin", "out");
+    std::fs::write(
+        &src,
+        "typedef struct { int a; union { struct { int pos; } index; struct { int k, s; } kw; } bs; int b; } S;\n\
+         S x = {1, .bs.index = {2}, 3};\n\
+         S y = {1, .bs.kw = {4, 5}, 6};\n\
+         enum E { A = 1, B __attribute__((deprecated(\"old\"))) = 2, C __attribute__((unused)) };\n\
+         int main(void) {\n\
+           return (x.a == 1 && x.bs.index.pos == 2 && x.b == 3 &&\n\
+                   y.bs.kw.k == 4 && y.bs.kw.s == 5 && y.b == 6 && C == 3) ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-w")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let status = Command::new(&exe).status().expect("failed to run output");
+    assert!(status.success(), "exit status {status:?}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(exe);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macho_uninitialized_globals_are_common_symbols() {
+    let src = temp_file("macho-common-symbols", "c");
+    let asm = temp_file("macho-common-symbols-out", "s");
+    std::fs::write(
+        &src,
+        "int tentative;\nint explicit_zero = 0;\nstatic int local_only;\nint main(void) { return tentative + explicit_zero + local_only; }\n",
+    )
+    .expect("failed to write source");
+    let output = Command::new(rnqcc())
+        .arg("-S")
+        .arg("-o")
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let text = std::fs::read_to_string(&asm).expect("failed to read assembly");
+    assert!(text.contains(".comm _tentative"), "{text}");
+    assert!(!text.contains(".comm _explicit_zero"), "{text}");
+    assert!(!text.contains(".comm _local_only"), "{text}");
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(asm);
 }

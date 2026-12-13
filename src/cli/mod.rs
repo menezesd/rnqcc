@@ -583,12 +583,19 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
         // Build systems use `-v` for compiler identification and diagnostics.
         // rnqcc does not currently expose a verbose-driver mode, but it must
         // accept the flag so compiler probes can proceed.
-        "-Wextra" | "-Wpedantic" | "-pedantic" | "-pipe" | "-v" => {}
+        "-Wextra" | "-Wpedantic" | "-pedantic" | "-pedantic-errors" | "-pipe" | "-v" | "-w" => {}
         "-O" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast" => {
             normalized.push(OsString::from("--optimize"));
         }
         "-O0" => {}
-        "-g" | "-g0" | "-g1" | "-g2" | "-g3" => {}
+        // All debug-info spellings (-ggdb, -gdwarf-4, -gline-tables-only, ...):
+        // rnqcc emits no debug info, so they are accepted and ignored.
+        _ if text == "-g" || (text.starts_with("-g") && !text.starts_with("-gcc")) => {}
+        // `-usym` forces `sym` to be undefined for the linker (`-u sym` below).
+        _ if text.starts_with("-u") && text.len() > 2 && !text.starts_with("-undef") => {
+            normalized.push(OsString::from("--linker-arg"));
+            normalized.push(OsString::from(text));
+        }
         "-ansi" | "-std" => {
             normalized.push(OsString::from("--Xpreprocessor"));
             normalized.push(OsString::from(text));
@@ -697,6 +704,15 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
             normalized.push(OsString::from("--linker-arg"));
             normalized.push(OsString::from(text));
         }
+        // Link-time-optimization and profiling switches only affect object
+        // contents; the host preprocessor may reject GCC-only spellings.
+        _ if text.starts_with("-flto")
+            || text == "-ffat-lto-objects"
+            || text == "-fno-fat-lto-objects"
+            || text == "-fuse-linker-plugin"
+            || text.starts_with("-fprofile-")
+            || text == "-fprofile-arcs"
+            || text == "-ftest-coverage" => {}
         _ if text.starts_with("-f") || text.starts_with("-m") => {
             normalized.push(OsString::from("--Xpreprocessor"));
             normalized.push(OsString::from(text));
@@ -824,6 +840,10 @@ where
             "-I" | "-D" | "-U" => {
                 normalized.push(OsString::from(flag));
                 normalized.push(OsString::from(value));
+            }
+            "-u" => {
+                normalized.push(OsString::from("--linker-arg"));
+                normalized.push(OsString::from(format!("-u{value}")));
             }
             "-L" => {
                 normalized.push(OsString::from("--linker-arg"));
@@ -970,6 +990,17 @@ pub struct CompileInvocation<'a> {
 }
 
 pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
+    // Temp files from an external preprocessor still carry `#pragma pack`.
+    if invocation.cleanup_preprocessed {
+        if let Ok(text) = std::fs::read_to_string(invocation.preprocessed_src) {
+            let packed = apply_pragma_pack_to_preprocessed_text(&text)?;
+            if packed != text {
+                std::fs::write(invocation.preprocessed_src, packed).map_err(|err| {
+                    format!("could not rewrite {}: {}", invocation.preprocessed_src, err)
+                })?;
+            }
+        }
+    }
     let compile_outcome = compile::compile(
         invocation.stage,
         invocation.preprocessed_src,
@@ -1012,6 +1043,12 @@ pub fn external_cpp_target_macro_args(target: &Target) -> Vec<OsString> {
         "__APPLE_CC__",
         "__APPLE_CPP__",
         "__LDBL_MAX__",
+        // Libraries such as xxHash include <arm_neon.h> when these are set; the
+        // host header declares vector builtins rnqcc cannot parse.
+        "__ARM_NEON",
+        "__ARM_NEON__",
+        "__ARM_FEATURE_SVE",
+        "__ARM_FEATURE_SVE2",
     ] {
         args.push(OsString::from(format!("-U{name}")));
     }
@@ -1153,6 +1190,44 @@ pub struct DriverArtifact {
     src: String,
     path: String,
     generated: bool,
+}
+
+/// Build systems export `CC=<this compiler>` (or a wrapper script around it).
+/// Using that as the external preprocessor/assembler/linker driver would make
+/// rnqcc invoke itself without end, so `$CC` is ignored when it resolves to
+/// rnqcc: the same executable, or a `#!` wrapper script that runs a command named `rnqcc`.
+fn cc_refers_to_self(cc: &str) -> bool {
+    let program = cc.split_whitespace().next().unwrap_or(cc);
+    let resolved = if program.contains('/') {
+        Some(std::path::PathBuf::from(program))
+    } else {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(program))
+                .find(|candidate| candidate.is_file())
+        })
+    };
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    if let (Ok(a), Ok(b)) = (resolved.canonicalize(), std::env::current_exe()) {
+        if b.canonicalize().is_ok_and(|b| a == b) {
+            return true;
+        }
+    }
+    // A wrapper script (`#!` + mention of rnqcc) forwards to this compiler.
+    std::fs::read(&resolved).is_ok_and(|bytes| {
+        let head = &bytes[..bytes.len().min(8192)];
+        head.starts_with(b"#!")
+            && String::from_utf8_lossy(head)
+                .split_whitespace()
+                .any(|token| {
+                    let token = token.trim_matches(|c| c == '"' || c == '\'' || c == ';');
+                    Path::new(token)
+                        .file_name()
+                        .is_some_and(|name| name == "rnqcc")
+                })
+    })
 }
 
 pub fn quote_make_word(value: &str) -> String {
@@ -2199,7 +2274,7 @@ pub fn real_main() -> Result<(), String> {
         .get_one::<String>("cc")
         .map(String::as_str)
         .map(str::to_string)
-        .or_else(|| std::env::var("CC").ok())
+        .or_else(|| std::env::var("CC").ok().filter(|cc| !cc_refers_to_self(cc)))
         .unwrap_or_else(|| "gcc".to_string());
 
     let all_opts = matches.get_flag("optimize");

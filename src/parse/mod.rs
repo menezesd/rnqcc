@@ -194,6 +194,8 @@ pub struct Parser {
     pending_init_function: Option<bool>,
     /// True when a GNU `weak` attribute applies to the next declaration.
     pending_weak: bool,
+    /// True when a GNU `gnu_inline` attribute applies to the current top-level declaration.
+    pending_gnu_inline: bool,
     /// Old-style (K&R) `float` parameters, which arrive promoted to `double`.
     pending_kr_float_params: Vec<String>,
     /// True while parsing a C23 `constexpr` declaration.
@@ -379,6 +381,7 @@ impl Parser {
             pending_cleanup: None,
             pending_init_function: None,
             pending_weak: false,
+            pending_gnu_inline: false,
             pending_kr_float_params: Vec::new(),
             pending_constexpr: false,
             init_function_names: std::collections::HashSet::new(),
@@ -513,6 +516,7 @@ impl Parser {
                 | Some(Token::AttributeCleanup(_))
                 | Some(Token::AttributeInitFunction(_))
                 | Some(Token::AttributeWeak)
+                | Some(Token::AttributeGnuInline)
                 | Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributePacked)
                 | Some(Token::AttributePackedAligned(_))
@@ -542,6 +546,9 @@ impl Parser {
             }
             if self.at(&Token::AttributeWeak) {
                 self.pending_weak = true;
+            }
+            if self.at(&Token::AttributeGnuInline) {
+                self.pending_gnu_inline = true;
             }
             self.advance()?;
         }
@@ -1441,11 +1448,16 @@ impl Parser {
         }
     }
 
-    fn parse_enum_fixed_underlying_type(&mut self) -> ParseResult<()> {
+    /// C23/Clang `enum : T { ... }`: returns the fixed underlying type, which is
+    /// also the enumeration's type (so `enum : uint64_t` bit-fields are 64-bit).
+    fn parse_enum_fixed_underlying_type(&mut self) -> ParseResult<Option<CType>> {
         if self.eat(&Token::Colon) {
-            let _ = self.parse_type()?;
+            let underlying = self.parse_type()?;
+            // The underlying type may be a typedef name; ignore its full type.
+            self.last_typedef_full_type = None;
+            return Ok(Some(underlying));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn atomic_fetch_op(name: &str) -> Option<BinaryOp> {
@@ -1573,6 +1585,40 @@ impl Parser {
 
     fn binary_exp(op: BinaryOp, left: Exp, right: Exp) -> Exp {
         Exp::Binary(op, Box::new(left), Box::new(right))
+    }
+
+    /// `__builtin_rotateleft{8,16,32,64}` / `rotateright`: `(x << n) | (x >> (w - n))`
+    /// on the unsigned type of width `bits`, with the count taken modulo `bits`.
+    fn rotate_exp(value: Exp, amount: Exp, bits: u32, left: bool) -> Exp {
+        let unsigned = match bits {
+            8 => CType::UChar,
+            16 => CType::UShort,
+            32 => CType::UInt,
+            _ => CType::ULong,
+        };
+        let x = Exp::Cast(unsigned, None, Box::new(value));
+        let mask = Self::int_const((bits - 1) as i64);
+        let n = Self::binary_exp(
+            BinaryOp::BitwiseAnd,
+            Exp::Cast(CType::UInt, None, Box::new(amount)),
+            mask.clone(),
+        );
+        let complement = Self::binary_exp(
+            BinaryOp::BitwiseAnd,
+            Self::binary_exp(BinaryOp::Sub, Self::int_const(bits as i64), n.clone()),
+            mask,
+        );
+        let (first, second) = if left {
+            (BinaryOp::ShiftLeft, BinaryOp::ShiftRight)
+        } else {
+            (BinaryOp::ShiftRight, BinaryOp::ShiftLeft)
+        };
+        let combined = Self::binary_exp(
+            BinaryOp::BitwiseOr,
+            Self::binary_exp(first, x.clone(), n),
+            Self::binary_exp(second, x, complement),
+        );
+        Exp::Cast(unsigned, None, Box::new(combined))
     }
 
     fn bswap_exp(value: Exp, bits: u8) -> Exp {
@@ -2029,6 +2075,10 @@ impl Parser {
                 Some(Token::AttributeWeak) => {
                     self.advance()?;
                     self.pending_weak = true;
+                }
+                Some(Token::AttributeGnuInline) => {
+                    self.advance()?;
+                    self.pending_gnu_inline = true;
                 }
                 Some(Token::AttributePacked) => {
                     self.advance()?;
@@ -2540,7 +2590,11 @@ impl Parser {
             if self.at(&Token::CloseBrace) {
                 break;
             }
+            // GNU attributes may precede or follow an enumerator
+            // (`NOTE_X __attribute__((deprecated("..."))) = 4`).
+            self.consume_declarator_qualifiers()?;
             let name = self.parse_identifier()?;
+            self.consume_declarator_qualifiers()?;
             if self.eat(&Token::Assign) {
                 let exp = self.parse_assignment()?;
                 let val = self
@@ -2548,6 +2602,7 @@ impl Parser {
                     .ok_or_else(|| self.format_error("expected integer constant in enum"))?;
                 next_val = val;
             }
+            self.consume_declarator_qualifiers()?;
             self.add_enum_constant(name, next_val)?;
             next_val += 1;
             if !self.eat(&Token::Comma) {
@@ -2626,8 +2681,28 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> ParseResult<Program> {
         let mut declarations = Vec::new();
+        let mut gnu_inline_internal: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         while self.peek().is_some() {
-            let decl = self.parse_declaration()?;
+            let mut decl = self.parse_declaration()?;
+            // GNU `extern inline` + `gnu_inline` provides an inline body only
+            // and never an external definition (SDK headers define libc's ctype
+            // and math helpers this way and every translation unit includes
+            // them). Emit it with internal linkage so units do not collide.
+            if std::mem::take(&mut self.pending_gnu_inline) {
+                if let Declaration::FunDecl(fd) = &mut decl {
+                    if fd.is_inline
+                        && fd.body.is_some()
+                        // Variadic wrappers using __builtin_va_arg_pack are
+                        // inlined at call sites and never emitted.
+                        && !fd.variadic
+                        && fd.storage_class.as_ref().is_some_and(StorageClass::is_extern)
+                    {
+                        fd.storage_class = Some(StorageClass::Static);
+                        gnu_inline_internal.insert(fd.name.clone());
+                    }
+                }
+            }
             // Emit any pending struct/union definitions from type specifier parsing
             for sd in self.pending_struct_decls.drain(..) {
                 declarations.push(Declaration::StructDecl(sd));
@@ -2635,6 +2710,16 @@ impl Parser {
             declarations.push(decl);
             // Emit extra declarations from multi-declarator parsing
             declarations.append(&mut self.pending_declarations);
+        }
+        // Earlier prototypes of a converted function must agree on linkage.
+        if !gnu_inline_internal.is_empty() {
+            for decl in &mut declarations {
+                if let Declaration::FunDecl(fd) = decl {
+                    if gnu_inline_internal.contains(&fd.name) {
+                        fd.storage_class = Some(StorageClass::Static);
+                    }
+                }
+            }
         }
         Ok(Program { declarations })
     }
@@ -2740,6 +2825,11 @@ impl Parser {
                 }
                 Some(Token::AttributeWeak) => {
                     self.pending_weak = true;
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeGnuInline) => {
+                    self.pending_gnu_inline = true;
                     self.advance()?;
                     continue;
                 }
@@ -2943,13 +3033,13 @@ impl Parser {
                 if let Some(Token::Identifier(_)) = self.peek() {
                     self.advance()?; // consume tag (we don't track enum tags)
                 }
-                self.parse_enum_fixed_underlying_type()?;
+                let underlying = self.parse_enum_fixed_underlying_type()?;
                 // Optional body
                 if self.at(&Token::OpenBrace) {
                     self.parse_enum_body()?;
                 }
                 self.last_type_was_enum = true;
-                return Ok((sc, CType::Int));
+                return Ok((sc, underlying.unwrap_or(CType::Int)));
             }
             // Check for typedef name
             if let Some(Token::Identifier(name)) = self.peek() {
@@ -3235,12 +3325,12 @@ impl Parser {
             if let Some(Token::Identifier(_)) = self.peek() {
                 self.advance()?;
             }
-            self.parse_enum_fixed_underlying_type()?;
+            let underlying = self.parse_enum_fixed_underlying_type()?;
             if self.at(&Token::OpenBrace) {
                 self.parse_enum_body()?;
             }
             self.last_type_was_enum = true;
-            return Ok(CType::Int);
+            return Ok(underlying.unwrap_or(CType::Int));
         }
         // Check for typedef name before parsing int/long/etc.
         if let Some(Token::Identifier(name)) = self.peek() {
@@ -3457,6 +3547,7 @@ impl Parser {
             | Token::AttributeCleanup(_)
             | Token::AttributeInitFunction(_)
             | Token::AttributeWeak
+            | Token::AttributeGnuInline
             | Token::AttributeDeprecated(_)
             | Token::AttributeMode(_)
             | Token::AttributeVectorSize(_)
@@ -3749,12 +3840,9 @@ impl Parser {
         Ok(Self::process_declarator(&tree, base_type, td_ft.as_ref()))
     }
 
-    /// Parse abstract declarator into a FullType derivation from base type.
-    /// Handles: *, (**), (*)[3], (*(*))[N], etc.
     /// Parse an abstract declarator and apply it to the base type.
-    /// Uses the same inside-out approach as concrete declarator trees.
+    #[cfg(test)]
     fn parse_abstract_declarator_type(&mut self, base: CType) -> ParseResult<FullType> {
-        // Parse into a tree, then process
         let tree = self.parse_abstract_decl_tree()?;
         Ok(Self::process_abstract_tree(&tree, FullType::Scalar(base)))
     }

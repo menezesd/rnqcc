@@ -3045,6 +3045,16 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, target: &Target) -> std
             writeln!(w, "\t.globl {}", label)?;
         }
         let size = static_init_total_size(&sv.init_values)?;
+        if sv.global && sv.tentative {
+            // Tentative definition: common symbol, merged across object files.
+            return writeln!(
+                w,
+                "\t.comm {},{},{}",
+                label,
+                size,
+                alignment_log2(alignment)?
+            );
+        }
         return writeln!(
             w,
             "\t.zerofill __DATA,__bss,{},{},{}",

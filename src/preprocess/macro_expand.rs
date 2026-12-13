@@ -199,6 +199,94 @@ fn expand_macros_inner(
     stats: &mut MacroExpansionStats,
     depth: usize,
 ) -> Result<Vec<PpToken>, String> {
+    Ok(expand_macros_rescan(tokens, &[], macros, hooks, disabled, stats, depth)?.0)
+}
+
+fn is_blank(token: &PpToken) -> bool {
+    matches!(
+        token.kind,
+        PpTokenKind::Whitespace(_) | PpTokenKind::Newline(_)
+    )
+}
+
+/// If the tokens following a replacement list (the enclosing call's remaining
+/// tokens, then its own trailing tokens) start with a parenthesized group, returns
+/// that group (with leading blanks). A function-like macro name that ends the
+/// rescan, including one produced by a nested expansion or `##`, takes its
+/// arguments from it: `#define G F` / `G(1)`, `VFUNC_N(name, n) (args)`.
+fn following_parenthesized_group(
+    after_local: &[PpToken],
+    after_trail: &[PpToken],
+) -> Option<Vec<PpToken>> {
+    let mut iter = after_local.iter().chain(after_trail.iter()).peekable();
+    let mut group = Vec::new();
+    while iter.peek().is_some_and(|t| is_blank(t)) {
+        group.push(iter.next()?.clone());
+    }
+    if !iter.peek().is_some_and(|t| is_punct(Some(*t), "(")) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for token in iter {
+        if is_punct(Some(token), "(") {
+            depth += 1;
+        } else if is_punct(Some(token), ")") {
+            depth -= 1;
+        }
+        group.push(token.clone());
+        if depth == 0 {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// Rescans a macro replacement. `after_local` and `after_trail` are the tokens
+/// that follow the replacement in the enclosing stream (the enclosing call's own
+/// remaining tokens, then its trailing tokens). A function-like macro name that
+/// ends the replacement takes its `(...)` from them.
+/// Returns the expansion and how many following tokens were consumed.
+#[allow(clippy::too_many_arguments)]
+fn rescan_replacement(
+    replacement: &[PpToken],
+    after_local: &[PpToken],
+    after_trail: &[PpToken],
+    macros: &MacroTable,
+    hooks: &mut dyn MacroExpansionHooks,
+    disabled: &mut Vec<String>,
+    stats: &mut MacroExpansionStats,
+    depth: usize,
+) -> Result<(Vec<PpToken>, usize), String> {
+    match following_parenthesized_group(after_local, after_trail) {
+        Some(following) => expand_macros_rescan(
+            replacement,
+            &following,
+            macros,
+            hooks,
+            disabled,
+            stats,
+            depth,
+        ),
+        None => Ok((
+            expand_macros_rescan(replacement, &[], macros, hooks, disabled, stats, depth)?.0,
+            0,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_macros_rescan(
+    tokens: &[PpToken],
+    trailing: &[PpToken],
+    macros: &MacroTable,
+    hooks: &mut dyn MacroExpansionHooks,
+    disabled: &mut Vec<String>,
+    stats: &mut MacroExpansionStats,
+    depth: usize,
+) -> Result<(Vec<PpToken>, usize), String> {
+    // Number of `trailing` tokens consumed by a macro invocation that began
+    // inside `tokens`.
+    let mut trailing_consumed = 0usize;
     if depth >= MAX_MACRO_EXPANSION_DEPTH {
         return Err(format!(
             "macro expansion nested too deeply (limit {})",
@@ -225,23 +313,44 @@ fn expand_macros_inner(
                 stats.record_object_macro(name);
                 let replacement = paste_tokens(replacement)?;
                 disabled.push(name.clone());
-                out.extend(expand_macros_inner(
+                let after_local = &tokens[index + 1..];
+                let (expanded, consumed) = rescan_replacement(
                     &replacement,
+                    after_local,
+                    trailing,
                     macros,
                     hooks,
                     disabled,
                     stats,
                     depth + 1,
-                )?);
+                )?;
+                out.extend(expanded);
                 disabled.pop();
-                index += 1;
+                if consumed > after_local.len() {
+                    trailing_consumed = consumed - after_local.len();
+                    index = tokens.len();
+                } else {
+                    index += 1 + consumed;
+                }
             }
             Some(MacroDef::Function {
                 params,
                 variadic,
                 body,
             }) => {
-                let Some(invocation) = parse_invocation_args(tokens, index + 1)? else {
+                // The invocation's `(` normally follows in `tokens`; if the name
+                // ends this rescan, it may come from the enclosing stream.
+                let mut from_trailing = false;
+                let invocation = match parse_invocation_args(tokens, index + 1)? {
+                    Some(invocation) => Some(invocation),
+                    None if skip_ws(tokens, index + 1) >= tokens.len() && !trailing.is_empty() => {
+                        let invocation = parse_invocation_args(trailing, 0)?;
+                        from_trailing = invocation.is_some();
+                        invocation
+                    }
+                    None => None,
+                };
+                let Some(invocation) = invocation else {
                     out.push(token.clone());
                     index += 1;
                     continue;
@@ -260,19 +369,35 @@ fn expand_macros_inner(
                 }
                 stats.record_function_macro(name);
                 let replacement = substitute_function_macro(
-                    body, params, *variadic, &args, macros, hooks, stats, depth,
+                    body, params, *variadic, &args, macros, hooks, disabled, stats, depth,
                 )?;
                 disabled.push(name.clone());
-                out.extend(expand_macros_inner(
+                let (after_local, after_trail): (&[PpToken], &[PpToken]) = if from_trailing {
+                    (&[], &trailing[invocation.next_index..])
+                } else {
+                    (&tokens[invocation.next_index..], trailing)
+                };
+                let (expanded, consumed) = rescan_replacement(
                     &replacement,
+                    after_local,
+                    after_trail,
                     macros,
                     hooks,
                     disabled,
                     stats,
                     depth + 1,
-                )?);
+                )?;
+                out.extend(expanded);
                 disabled.pop();
-                index = invocation.next_index;
+                if from_trailing {
+                    trailing_consumed = invocation.next_index + consumed;
+                    index = tokens.len();
+                } else if consumed > after_local.len() {
+                    trailing_consumed = consumed - after_local.len();
+                    index = tokens.len();
+                } else {
+                    index = invocation.next_index + consumed;
+                }
             }
             None => {
                 if let Some(replacement) = hooks.expand_unknown_ident(token, name)? {
@@ -293,7 +418,7 @@ fn expand_macros_inner(
         }
     }
     stats.record_output(&out);
-    Ok(out)
+    Ok((out, trailing_consumed))
 }
 
 fn parse_invocation_args(
@@ -343,9 +468,13 @@ fn substitute_function_macro(
     args: &[Vec<PpToken>],
     macros: &MacroTable,
     hooks: &mut dyn MacroExpansionHooks,
+    disabled: &[String],
     stats: &mut MacroExpansionStats,
     depth: usize,
 ) -> Result<Vec<PpToken>, String> {
+    // Arguments are prescanned with the macros currently being expanded still
+    // disabled: tokens that came from an enclosing replacement list must not
+    // re-expand that macro (`#define v G(v)` with `#define G(x) x`).
     let fixed_args = &args[..params.len()];
     let variadic_args = if variadic {
         &args[params.len()..]
@@ -370,7 +499,7 @@ fn substitute_function_macro(
                     &joined_variadic_args,
                     macros,
                     hooks,
-                    &mut Vec::new(),
+                    &mut disabled.to_vec(),
                     stats,
                     depth + 1,
                 )?);
@@ -423,7 +552,7 @@ fn substitute_function_macro(
                     macro_arg,
                     macros,
                     hooks,
-                    &mut Vec::new(),
+                    &mut disabled.to_vec(),
                     stats,
                     depth + 1,
                 )?);
@@ -779,6 +908,108 @@ mod tests {
         macros.insert("A".to_string(), MacroDef::Object(lex("B")?));
         macros.insert("B".to_string(), MacroDef::Object(lex("42")?));
         assert_eq!(text(&expand_macros(&lex("A")?, &macros)?), "42");
+        Ok(())
+    }
+
+    #[test]
+    fn object_macro_naming_function_macro_takes_following_arguments() -> Result<(), String> {
+        let mut macros = MacroTable::new();
+        macros.insert(
+            "F".to_string(),
+            MacroDef::Function {
+                params: vec!["a".to_string(), "b".to_string()],
+                variadic: false,
+                body: lex("((a)+(b))")?,
+            },
+        );
+        macros.insert("G".to_string(), MacroDef::Object(lex("F")?));
+        macros.insert("H".to_string(), MacroDef::Object(lex("G")?));
+        assert_eq!(text(&expand_macros(&lex("G(1,2)")?, &macros)?), "((1)+(2))");
+        assert_eq!(
+            text(&expand_macros(&lex("H (3,4) + G(5,6)")?, &macros)?),
+            "((3)+(4)) + ((5)+(6))"
+        );
+        // Without a following argument list the name is left alone.
+        assert_eq!(text(&expand_macros(&lex("x = H;")?, &macros)?), "x = F;");
+        Ok(())
+    }
+
+    #[test]
+    fn function_macro_returning_function_macro_name_takes_following_arguments() -> Result<(), String>
+    {
+        let mut macros = MacroTable::new();
+        macros.insert(
+            "F".to_string(),
+            MacroDef::Function {
+                params: vec!["a".to_string()],
+                variadic: false,
+                body: lex("[a]")?,
+            },
+        );
+        macros.insert(
+            "ID".to_string(),
+            MacroDef::Function {
+                params: vec!["x".to_string()],
+                variadic: false,
+                body: lex("x")?,
+            },
+        );
+        assert_eq!(text(&expand_macros(&lex("ID(F)(9)")?, &macros)?), "[9]");
+        Ok(())
+    }
+
+    #[test]
+    fn argument_prescan_keeps_enclosing_macro_disabled() -> Result<(), String> {
+        let mut macros = MacroTable::new();
+        macros.insert(
+            "GLOBAL".to_string(),
+            MacroDef::Function {
+                params: vec!["t".to_string(), "v".to_string()],
+                variadic: false,
+                body: lex("v")?,
+            },
+        );
+        macros.insert(
+            "vfsList".to_string(),
+            MacroDef::Object(lex("GLOBAL(int*, vfsList)")?),
+        );
+        assert_eq!(
+            text(&expand_macros(&lex("vfsList = 0;")?, &macros)?),
+            "vfsList = 0;"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pasted_function_macro_name_from_nested_expansion_takes_following_arguments(
+    ) -> Result<(), String> {
+        let function = |params: &[&str], variadic: bool, body: &str| -> Result<MacroDef, String> {
+            Ok(MacroDef::Function {
+                params: params.iter().map(|p| p.to_string()).collect(),
+                variadic,
+                body: lex(body)?,
+            })
+        };
+        let mut macros = MacroTable::new();
+        macros.insert("PASTE_".to_string(), function(&["a", "b"], false, "a##b")?);
+        macros.insert(
+            "PASTE".to_string(),
+            function(&["a", "b"], false, "PASTE_(a,b)")?,
+        );
+        macros.insert(
+            "CALL".to_string(),
+            function(&["n"], true, "PASTE(F_, n) (__VA_ARGS__)")?,
+        );
+        macros.insert(
+            "F_2".to_string(),
+            function(&["x", "y"], false, "((x)+(y))")?,
+        );
+        macros.insert("F_1".to_string(), function(&["x"], false, "[x]")?);
+        assert_eq!(
+            text(&expand_macros(&lex("CALL(2, 3, 4)")?, &macros)?),
+            "((3)+(4))"
+        );
+        assert_eq!(text(&expand_macros(&lex("CALL(1, 9)")?, &macros)?), "[9]");
         Ok(())
     }
 

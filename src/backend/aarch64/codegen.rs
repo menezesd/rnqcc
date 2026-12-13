@@ -6327,6 +6327,7 @@ pub fn gen(
                     thread_local: sv.thread_local,
                     alignment: sv.alignment,
                     init_values: sv.init_values.clone(),
+                    tentative: sv.tentative,
                 }));
             }
             TackyTopLevel::StaticConstant(sc) => {

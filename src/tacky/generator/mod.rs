@@ -2089,6 +2089,9 @@ impl TackyGen {
                         | Exp::Subscript(_, _)
                         | Exp::Unary(UnaryOp::Deref, _)
                         | Exp::Assign(_, _)
+                        | Exp::Conditional(_, _, _)
+                        | Exp::Comma(_, _)
+                        | Exp::StatementExpr(_, _, _)
                 )
             {
                 return Ok(());
@@ -2365,6 +2368,16 @@ impl TackyGen {
                     FullType::Scalar(ret_type)
                 }
             }
+            // The result of calling through a function pointer has the
+            // pointer's return type (needed to subscript or dereference it).
+            Exp::IndirectCall(callee, _) => match self.typeof_exp(callee) {
+                FullType::Pointer(inner) => match *inner {
+                    FullType::Function { return_type, .. } => *return_type,
+                    _ => FullType::Scalar(CType::Int),
+                },
+                FullType::Function { return_type, .. } => *return_type,
+                _ => FullType::Scalar(CType::Int),
+            },
             Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => {
                 FullType::Scalar(CType::ULong)
             }
@@ -2562,6 +2575,7 @@ impl TackyGen {
             } else {
                 init_values
             },
+            tentative: false,
         });
         Ok(label)
     }
@@ -5447,12 +5461,62 @@ pub fn generate_with_target_options(
         .map(|output| output.program)
 }
 
+/// A tentative definition (`static T x;`) followed by a definition with an
+/// initializer in the same translation unit is a single object. Move the
+/// initializer (and the complete type) onto the first declaration and turn the
+/// later one into a plain redeclaration so only one definition is emitted.
+fn merge_tentative_definitions(program: &mut Program) {
+    let is_definition = |vd: &VarDeclaration| {
+        !vd.storage_class
+            .as_ref()
+            .is_some_and(|sc| sc.is_extern() || sc.is_thread_local())
+    };
+    let mut first_tentative: HashMap<String, usize> = HashMap::new();
+    for index in 0..program.declarations.len() {
+        let Declaration::VarDecl(vd) = &program.declarations[index] else {
+            continue;
+        };
+        if !is_definition(vd) {
+            continue;
+        }
+        let name = vd.name.clone();
+        match first_tentative.get(&name).copied() {
+            None => {
+                if vd.init.is_none() {
+                    first_tentative.insert(name, index);
+                } else {
+                    // Already initialized: later redeclarations are plain extern.
+                    first_tentative.insert(name, usize::MAX);
+                }
+            }
+            Some(first) => {
+                let later = vd.clone();
+                if first != usize::MAX && later.init.is_some() {
+                    if let Declaration::VarDecl(earlier) = &mut program.declarations[first] {
+                        earlier.init = later.init.clone();
+                        earlier.array_dims = later.array_dims.clone();
+                        earlier.decl_full_type = later.decl_full_type.clone();
+                        earlier.dynamic_size = later.dynamic_size.clone();
+                        earlier.alignment = earlier.alignment.or(later.alignment);
+                    }
+                    first_tentative.insert(name, usize::MAX);
+                }
+                if let Declaration::VarDecl(duplicate) = &mut program.declarations[index] {
+                    duplicate.init = None;
+                    duplicate.storage_class = Some(StorageClass::Extern);
+                }
+            }
+        }
+    }
+}
+
 pub fn generate_with_target_options_and_warnings(
-    program: Program,
+    mut program: Program,
     target: Target,
     instrument_functions: bool,
     permissive: bool,
 ) -> TackyResult<TackyOutput> {
+    merge_tentative_definitions(&mut program);
     let mut gen = TackyGen::new_for_target(target);
     gen.instrument_functions = instrument_functions;
     gen.permissive = permissive;
@@ -5779,6 +5843,12 @@ pub fn generate_with_target_options_and_warnings(
                                 .alignment
                                 .map_or(struct_align, |a| a.get().max(struct_align)),
                             init_values,
+                            tentative: vd.init.is_none()
+                                && is_global
+                                && !vd
+                                    .storage_class
+                                    .as_ref()
+                                    .is_some_and(StorageClass::is_thread_local),
                         }));
                     }
                     continue;
@@ -5819,6 +5889,7 @@ pub fn generate_with_target_options_and_warnings(
                             .is_some_and(StorageClass::is_thread_local),
                         alignment: align,
                         init_values,
+                        tentative: false,
                     }));
                     continue;
                 }
@@ -5864,6 +5935,12 @@ pub fn generate_with_target_options_and_warnings(
                         .is_some_and(StorageClass::is_thread_local),
                     alignment: align,
                     init_values: vec![StaticInit::ZeroInit(total_bytes)],
+                    tentative: vd.init.is_none()
+                        && is_global
+                        && !vd
+                            .storage_class
+                            .as_ref()
+                            .is_some_and(StorageClass::is_thread_local),
                 }));
                 continue;
             }
@@ -5923,6 +6000,7 @@ pub fn generate_with_target_options_and_warnings(
                             .is_some_and(StorageClass::is_thread_local),
                         alignment: align,
                         init_values,
+                        tentative: false,
                     }));
                     gen.array_sizes.insert(vd.name.clone(), total_bytes);
                     continue;
@@ -5972,6 +6050,7 @@ pub fn generate_with_target_options_and_warnings(
                         .is_some_and(StorageClass::is_thread_local),
                     alignment: align,
                     init_values,
+                    tentative: false,
                 }));
                 continue;
             }
@@ -5995,6 +6074,7 @@ pub fn generate_with_target_options_and_warnings(
                         .is_some_and(StorageClass::is_thread_local),
                     alignment: align,
                     init_values: vec![StaticInit::PointerInit(str_label)],
+                    tentative: false,
                 }));
                 file_scope_vars.remove(&vd.name);
                 global_array_names.insert(vd.name.clone());
@@ -6028,6 +6108,7 @@ pub fn generate_with_target_options_and_warnings(
                             .is_some_and(StorageClass::is_thread_local),
                         alignment: align,
                         init_values: vec![ptr_init],
+                        tentative: false,
                     }));
                     file_scope_vars.remove(&vd.name);
                     global_array_names.insert(vd.name.clone());
@@ -6072,6 +6153,7 @@ pub fn generate_with_target_options_and_warnings(
                         .is_some_and(StorageClass::is_thread_local),
                     alignment: align,
                     init_values,
+                    tentative: false,
                 }));
 
                 // Register FullType
@@ -6101,7 +6183,10 @@ pub fn generate_with_target_options_and_warnings(
                 {
                     continue;
                 }
-                if let Some(mut tf) = gen.emit_function(fd)? {
+                if let Some(mut tf) = gen
+                    .emit_function(fd)
+                    .map_err(|err| format!("in function '{fname}': {err}"))?
+                {
                     tf.global = *linkage.get(&fname).unwrap_or(&true);
                     top_level.push(TackyTopLevel::Function(tf));
                 }
@@ -6151,15 +6236,18 @@ pub fn generate_with_target_options_and_warnings(
         let align = file_scope_alignments
             .remove(&name)
             .map_or(align, |a| a.max(align));
+        let explicit_init = file_scope_static_inits.contains_key(&name);
         let init_v = file_scope_static_inits
             .remove(&name)
             .unwrap_or_else(|| make_static_init(converted_init, info.var_type));
+        let tentative = info.init_val.is_none() && !explicit_init;
         top_level.push(TackyTopLevel::StaticVar(TackyStaticVar {
             name,
             global: info.global,
             thread_local: info.thread_local,
             alignment: align,
             init_values: vec![init_v],
+            tentative: tentative && info.global && !info.thread_local,
         }));
     }
 

@@ -1741,6 +1741,19 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, platform: &Target) -> s
         return Ok(());
     }
 
+    if sv.tentative && sv.global && all_zero && !sv.thread_local && platform.os == TargetOs::MacOs {
+        // Tentative definition: common symbol, merged across object files.
+        writeln!(w, "\t.globl {}", label)?;
+        let size = static_init_total_size(&sv.init_values)?;
+        return writeln!(
+            w,
+            "\t.comm {},{},{}",
+            label,
+            size,
+            alignment_log2(sv.alignment)?
+        );
+    }
+
     if sv.thread_local {
         if platform.os == TargetOs::MacOs {
             return emit_macho_tls_static_var(w, sv, platform, all_zero);

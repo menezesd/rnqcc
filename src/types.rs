@@ -867,10 +867,13 @@ impl StructDef {
         let mut max_align = 1usize;
         let mut max_size = 0usize;
         let mut laid_out = Vec::new();
-        let mut bit_unit_offset = 0usize;
-        let mut bit_unit_size = 0usize;
-        let mut bit_unit_align = 1usize;
-        let mut next_bit_offset = 0usize;
+        // Bit-fields are placed linearly: `bit_pos` is the next free bit of the
+        // current run of adjacent bit-fields (absolute, from the struct start).
+        let mut in_bits = false;
+        let mut bit_pos = 0usize;
+        // Only used for `scalar_storage_order` structs, which keep one storage
+        // unit per declared bit-field type: (declared size, end bit of its unit).
+        let mut last_unit: Option<(usize, usize)> = None;
 
         for m in members {
             let (m_size, natural_align) = member_size_align(&m.member_full_type, struct_defs)?;
@@ -924,25 +927,23 @@ impl StructDef {
                 } else {
                     (m_size, m_align, m.member_type)
                 };
-                let zero_width_align = if member_packed && width == 0 {
+                // A zero-width bit-field aligns to its declared type's natural alignment.
+                let zero_width_align = if width == 0 {
                     natural_align
                 } else {
                     storage_align
                 };
-                let storage_bits = storage_size
-                    .checked_mul(8)
-                    .ok_or_else(|| format!("bit-field '{}' storage size is too large", m.name))?;
                 if width == 0 {
                     if !m.name.is_empty() {
                         return Err("zero-width bit-field may not have a name".to_string());
                     }
                     if !is_union {
-                        offset = round_up_to(offset, zero_width_align)?;
+                        if in_bits {
+                            bit_pos = round_up_to(bit_pos, zero_width_align * 8)?;
+                        } else {
+                            offset = round_up_to(offset, zero_width_align)?;
+                        }
                     }
-                    next_bit_offset = 0;
-                    bit_unit_size = 0;
-                    bit_unit_align = zero_width_align;
-                    max_align = max_align.max(m_align);
                     continue;
                 }
 
@@ -970,56 +971,90 @@ impl StructDef {
                     continue;
                 }
 
-                let current_bit_end = next_bit_offset
-                    .checked_add(width as usize)
-                    .ok_or_else(|| format!("bit-field '{}' offset is too large", m.name))?;
-                let needs_new_unit = bit_unit_size == 0
-                    || bit_unit_size != storage_size
-                    || bit_unit_align != storage_align
-                    || current_bit_end > storage_bits;
-                if needs_new_unit {
-                    offset = round_up_to(offset, storage_align)?;
-                    bit_unit_offset = offset;
-                    bit_unit_size = storage_size;
-                    bit_unit_align = storage_align;
-                    next_bit_offset = 0;
-                    offset = offset
-                        .checked_add(storage_size)
+                if !in_bits {
+                    bit_pos = offset
+                        .checked_mul(8)
                         .ok_or_else(|| format!("struct '{}' layout is too large", tag))?;
+                    in_bits = true;
+                }
+                let width_bits = width as usize;
+                if reverse_storage_order {
+                    if let Some((last_size, last_end)) = last_unit {
+                        if last_size != m_size {
+                            bit_pos = round_up_to(bit_pos.max(last_end), m_size * 8)?;
+                        }
+                    }
+                }
+                let (unit_offset, unit_size, unit_type, unit_bit_offset);
+                if member_packed {
+                    // Packed: no straddle rule. Use the smallest power-of-two
+                    // window covering the field, ending at the field's last byte
+                    // so accesses never reach past the bytes it occupies.
+                    let end_bit = bit_pos + width_bits;
+                    let first_byte = bit_pos / 8;
+                    let need = end_bit.div_ceil(8) - first_byte;
+                    let window = need.next_power_of_two().max(1).min(m_size.max(need));
+                    let start_byte = (first_byte + need).saturating_sub(window);
+                    unit_offset = start_byte;
+                    unit_size = window;
+                    unit_bit_offset = bit_pos - start_byte * 8;
+                    unit_type = if window == m_size {
+                        m.member_type
+                    } else {
+                        integer_type_for_size(window, m.member_type.is_signed())
+                    };
+                } else {
+                    let decl_bits = m_size * 8;
+                    if bit_pos % decl_bits + width_bits > decl_bits {
+                        bit_pos = round_up_to(bit_pos, decl_bits)?;
+                    }
+                    if m_size > 4 && bit_pos % 32 + width_bits <= 32 {
+                        unit_offset = bit_pos / 32 * 4;
+                        unit_size = 4;
+                        unit_bit_offset = bit_pos % 32;
+                        unit_type = if m.member_type.is_signed() {
+                            CType::Int
+                        } else {
+                            CType::UInt
+                        };
+                    } else {
+                        unit_offset = bit_pos / decl_bits * m_size;
+                        unit_size = m_size;
+                        unit_bit_offset = bit_pos % decl_bits;
+                        unit_type = m.member_type;
+                    }
                 }
                 if !m.name.is_empty() {
                     laid_out.push(StructMember {
                         name: m.name.clone(),
-                        member_type: storage_type,
+                        member_type: unit_type,
                         member_full_type: m.member_full_type.clone(),
                         flexible_array: m.flexible_array,
-                        offset: bit_unit_offset,
-                        size: storage_size,
+                        offset: unit_offset,
+                        size: unit_size,
                         bit_width: Some(width),
                         bit_offset: if reverse_storage_order {
-                            (storage_bits - next_bit_offset - width as usize) as u8
+                            (unit_size * 8 - unit_bit_offset - width_bits) as u8
                         } else {
-                            next_bit_offset as u8
+                            unit_bit_offset as u8
                         },
                         reverse_storage_order,
                     });
                 }
-                next_bit_offset = if needs_new_unit {
-                    width as usize
-                } else {
-                    current_bit_end
-                };
-                max_align = max_align.max(storage_align);
+                bit_pos += width_bits;
+                last_unit = Some((m_size, (unit_offset + unit_size) * 8));
+                // Only named bit-fields contribute their declared type's alignment.
+                if !m.name.is_empty() {
+                    max_align = max_align.max(m_align);
+                }
                 continue;
             }
 
-            if next_bit_offset > 0 {
-                offset = bit_unit_offset
-                    .checked_add(next_bit_offset.div_ceil(8))
-                    .ok_or_else(|| format!("struct '{}' layout is too large", tag))?;
+            if in_bits {
+                offset = bit_pos.div_ceil(8);
+                in_bits = false;
             }
-            next_bit_offset = 0;
-            bit_unit_size = 0;
+            last_unit = None;
             if is_union {
                 // Union: all members at offset 0
                 if m.name.is_empty() {
@@ -1084,6 +1119,9 @@ impl StructDef {
             }
         }
 
+        if in_bits {
+            offset = bit_pos.div_ceil(8);
+        }
         if let Some(alignment) = aggregate_alignment {
             max_align = max_align.max(alignment.get());
         }
@@ -1107,6 +1145,19 @@ impl StructDef {
     #[must_use]
     pub fn find_member(&self, name: &str) -> Option<&StructMember> {
         self.members.iter().find(|m| m.name == name)
+    }
+}
+
+fn integer_type_for_size(size: usize, signed: bool) -> CType {
+    match (size, signed) {
+        (1, true) => CType::SChar,
+        (1, false) => CType::UChar,
+        (2, true) => CType::Short,
+        (2, false) => CType::UShort,
+        (4, true) => CType::Int,
+        (4, false) => CType::UInt,
+        (_, true) => CType::Long,
+        (_, false) => CType::ULong,
     }
 }
 
@@ -1276,6 +1327,8 @@ pub enum Token {
     AttributeInitFunction(bool),
     /// GNU `weak` symbol attribute.
     AttributeWeak,
+    /// GNU `gnu_inline` function attribute.
+    AttributeGnuInline,
     AttributeMode(String),
     AttributeVectorSize(String),
     AttributeScalarStorageOrderReverse,
@@ -1936,6 +1989,9 @@ pub struct TackyStaticVar {
     pub thread_local: bool,
     pub alignment: usize,
     pub init_values: Vec<StaticInit>,
+    /// File-scope definition without an initializer (`int x;`). Darwin emits
+    /// these as common symbols so identical definitions in several files merge.
+    pub tentative: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1992,6 +2048,7 @@ pub struct AsmStaticVar {
     pub thread_local: bool,
     pub alignment: usize,
     pub init_values: Vec<StaticInit>,
+    pub tentative: bool,
 }
 
 #[derive(Debug)]

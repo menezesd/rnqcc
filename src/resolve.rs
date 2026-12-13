@@ -493,6 +493,7 @@ impl Resolver {
             | Exp::Utf32StringLiteral(_)
             | Exp::Unreachable
             | Exp::AtomicFence => exp,
+            Exp::AtomicOrdered(inner) => Exp::AtomicOrdered(Box::new(self.resolve_exp(*inner)?)),
             Exp::AtomicFetch {
                 op,
                 ptr,

@@ -3510,6 +3510,7 @@ impl TackyGen {
         match exp {
             Exp::Var(name) => Self::push_used_var(name, used),
             Exp::Cast(_, _, inner)
+            | Exp::AtomicOrdered(inner)
             | Exp::Unary(_, inner)
             | Exp::SizeOf(inner)
             | Exp::Dot(inner, _)
@@ -3689,6 +3690,9 @@ impl TackyGen {
                 ft,
                 Box::new(Self::rewrite_capture_exp(*inner, capture_map)),
             ),
+            Exp::AtomicOrdered(inner) => {
+                Exp::AtomicOrdered(Box::new(Self::rewrite_capture_exp(*inner, capture_map)))
+            }
             Exp::Unary(op, inner) => {
                 Exp::Unary(op, Box::new(Self::rewrite_capture_exp(*inner, capture_map)))
             }
@@ -4160,6 +4164,7 @@ impl TackyGen {
                 }
             }
             Exp::Cast(_, _, inner)
+            | Exp::AtomicOrdered(inner)
             | Exp::Unary(_, inner)
             | Exp::SizeOf(inner)
             | Exp::Dot(inner, _)

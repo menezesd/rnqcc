@@ -1424,6 +1424,8 @@ pub enum Exp {
     IndirectCall(Box<Exp>, Vec<Exp>), // expr(args) — call through function pointer expression
     Unreachable,
     AtomicFence,
+    /// Evaluate an atomic access between conservative full memory fences.
+    AtomicOrdered(Box<Exp>),
     AtomicFetch {
         op: BinaryOp,
         ptr: Box<Exp>,

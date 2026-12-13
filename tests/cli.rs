@@ -35909,6 +35909,7 @@ fn enum_with_fixed_underlying_type_uses_that_type() {
     )
     .expect("failed to write source");
     let output = Command::new(rnqcc())
+        .arg("--internal-cpp")
         .arg("-std=c23")
         .arg("-o")
         .arg(&exe)

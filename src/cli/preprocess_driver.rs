@@ -5676,7 +5676,7 @@ pub fn internal_preprocess_source(
                 match directive {
                     Directive::Ifdef { name, negated } => {
                         let parent_active = conditionals_active(&conditionals);
-                        let defined = is_defined_name(&macros, name.trim());
+                        let defined = is_defined_name(macros, name.trim());
                         let condition_active = if negated { !defined } else { defined };
                         conditionals.push(ConditionalFrame {
                             parent_active,
@@ -5733,7 +5733,7 @@ pub fn internal_preprocess_source(
                         if !frame.parent_active || frame.branch_taken {
                             frame.condition_active = false;
                         } else {
-                            let defined = is_defined_name(&macros, name.trim());
+                            let defined = is_defined_name(macros, name.trim());
                             frame.condition_active = if negated { !defined } else { defined };
                             frame.branch_taken = frame.condition_active;
                         }

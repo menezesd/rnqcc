@@ -1555,6 +1555,14 @@ impl Parser {
         Exp::Comma(Box::new(Exp::AtomicFence), Box::new(exp))
     }
 
+    /// Evaluate builtin arguments that do not affect our conservatively
+    /// ordered implementation. They can still have observable side effects.
+    fn atomic_after_args(args: &[Exp], result: Exp) -> Exp {
+        args.iter().rev().fold(result, |result, arg| {
+            Exp::Comma(Box::new(arg.clone()), Box::new(result))
+        })
+    }
+
     fn int_const(value: i64) -> Exp {
         Exp::Constant(value)
     }
@@ -2285,6 +2293,17 @@ impl Parser {
             Exp::Assign(left, _) | Exp::CompoundAssign(_, left, _) => self.typeof_expression(left),
             Exp::StatementExpr(_, _, Some(full_type)) => Ok(full_type.clone()),
             Exp::StatementExpr(_, _, None) => Ok(FullType::Scalar(CType::Void)),
+            Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _)
+                if matches!(
+                    name.as_str(),
+                    "__builtin_va_start"
+                        | "__builtin_c23_va_start"
+                        | "__builtin_va_copy"
+                        | "__va_copy"
+                ) =>
+            {
+                Ok(FullType::Scalar(CType::Void))
+            }
             Exp::FunctionCall(name, _) => match self.lookup_value_type(name) {
                 Some(FullType::Function { return_type, .. }) => Ok(*return_type),
                 Some(FullType::Pointer(inner)) => match *inner {

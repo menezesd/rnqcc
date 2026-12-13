@@ -3136,7 +3136,11 @@ impl Parser {
                         let arg = args.into_iter().next().ok_or_else(|| {
                             self.format_error("__builtin_va_end requires exactly one argument")
                         })?;
-                        return Ok(Exp::Comma(Box::new(arg), Box::new(Exp::Constant(0))));
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Exp::Comma(Box::new(arg), Box::new(Exp::Constant(0)))),
+                        ));
                     }
                     if matches!(
                         name.as_str(),
@@ -3146,7 +3150,11 @@ impl Parser {
                             return Err(self
                                 .format_error(&format!("{} requires exactly one argument", name)));
                         }
-                        return Ok(Exp::AtomicFence);
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(&args, Exp::AtomicFence)),
+                        ));
                     }
                     if name == "__sync_synchronize" {
                         if !args.is_empty() {
@@ -3154,7 +3162,7 @@ impl Parser {
                                 self.format_error("__sync_synchronize requires no arguments")
                             );
                         }
-                        return Ok(Exp::AtomicFence);
+                        return Ok(Exp::Cast(CType::Void, None, Box::new(Exp::AtomicFence)));
                     }
                     if name == "__builtin_bswap32" {
                         if args.len() > 1 {
@@ -3189,29 +3197,66 @@ impl Parser {
                         }
                     }
                     if name == "__atomic_load_n" && args.len() == 2 {
-                        return Ok(Self::ordered_atomic_builtin_exp(Exp::Unary(
-                            UnaryOp::Deref,
-                            Box::new(args[0].clone()),
-                        )));
+                        return Ok(Self::atomic_after_args(
+                            &args[1..],
+                            Self::ordered_atomic_builtin_exp(Exp::Unary(
+                                UnaryOp::Deref,
+                                Box::new(args[0].clone()),
+                            )),
+                        ));
+                    }
+                    if name == "__atomic_load" && args.len() == 3 {
+                        let ty = self.atomic_pointee_expression_type(&args[0])?;
+                        if !matches!(ty, FullType::Scalar(_) | FullType::Pointer(_))
+                            || ty.byte_size_with(&self.struct_defs) > 8
+                        {
+                            return Err(self.format_error(
+                                "__atomic_load currently supports scalar objects up to 8 bytes",
+                            ));
+                        }
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(
+                                &args[2..],
+                                Self::ordered_atomic_builtin_exp(Exp::Assign(
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[1].clone()))),
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[0].clone()))),
+                                )),
+                            )),
+                        ));
                     }
                     if name == "__atomic_store_n" && args.len() == 3 {
-                        return Ok(Self::ordered_atomic_builtin_exp(Exp::Assign(
-                            Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[0].clone()))),
-                            Box::new(args[1].clone()),
-                        )));
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(
+                                &args[2..],
+                                Self::ordered_atomic_builtin_exp(Exp::Assign(
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[0].clone()))),
+                                    Box::new(args[1].clone()),
+                                )),
+                            )),
+                        ));
                     }
                     if name == "__atomic_exchange_n" && args.len() == 3 {
-                        return Ok(Exp::AtomicExchange {
-                            ptr: Box::new(args[0].clone()),
-                            value: Box::new(args[1].clone()),
-                        });
+                        return Ok(Self::atomic_after_args(
+                            &args[2..],
+                            Exp::AtomicExchange {
+                                ptr: Box::new(args[0].clone()),
+                                value: Box::new(args[1].clone()),
+                            },
+                        ));
                     }
                     if name == "__atomic_compare_exchange_n" && args.len() == 6 {
-                        return Ok(Exp::AtomicCompareExchange {
-                            ptr: Box::new(args[0].clone()),
-                            expected: Box::new(args[1].clone()),
-                            desired: Box::new(args[2].clone()),
-                        });
+                        return Ok(Self::atomic_after_args(
+                            &args[3..],
+                            Exp::AtomicCompareExchange {
+                                ptr: Box::new(args[0].clone()),
+                                expected: Box::new(args[1].clone()),
+                                desired: Box::new(args[2].clone()),
+                            },
+                        ));
                     }
                     if matches!(
                         name.as_str(),
@@ -3228,12 +3273,13 @@ impl Parser {
                     if let Some(op) = Self::atomic_fetch_op(&name) {
                         let min_args = if name.starts_with("__sync_") { 2 } else { 3 };
                         if args.len() == min_args {
-                            return Ok(Exp::AtomicFetch {
+                            let result = Exp::AtomicFetch {
                                 op,
                                 ptr: Box::new(args[0].clone()),
                                 arg: Box::new(args[1].clone()),
                                 return_old: Self::atomic_fetch_returns_old(&name),
-                            });
+                            };
+                            return Ok(Self::atomic_after_args(&args[2..], result));
                         }
                     }
                     if name == "__builtin_choose_expr" && args.len() == 3 {

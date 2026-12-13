@@ -372,19 +372,6 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    run_command_with_io(program, args, stdin, false)
-}
-
-fn run_command_with_io<I, S>(
-    program: &str,
-    args: I,
-    stdin: Option<std::fs::File>,
-    forward_stdout: bool,
-) -> Result<(), String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<std::ffi::OsStr>,
-{
     let args: Vec<OsString> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_os_string())
@@ -394,19 +381,6 @@ where
     if let Some(stdin) = stdin {
         command.stdin(std::process::Stdio::from(stdin));
     }
-    let stdout_spool = if forward_stdout {
-        let path = temp_path_for("object-stdout", 0, "tmp")?;
-        let guard = rnqcc::tempfile::TempFile::new(&path);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|err| format!("could not open temporary output {path}: {err}"))?;
-        command.stdout(std::process::Stdio::from(file));
-        Some((path, guard))
-    } else {
-        None
-    };
     let output = command
         .output()
         .map_err(|err| format!("failed to run {}: {}", program, err))?;
@@ -436,9 +410,6 @@ where
         std::io::stderr()
             .write_all(&output.stderr)
             .map_err(|err| format!("failed to write {} stderr: {}", program, err))?;
-    }
-    if let Some((path, _guard)) = stdout_spool {
-        write_file_to_stdout(&path, false)?;
     }
     Ok(())
 }
@@ -1619,11 +1590,26 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             let obj_file = output
                 .map(str::to_string)
                 .unwrap_or_else(|| replace_extension(&artifact.src, "o"));
+            let stdout_object = if obj_file == "-" {
+                let path = match temp_path_for("object-stdout", 0, "o") {
+                    Ok(path) => path,
+                    Err(error) => {
+                        cleanup_generated_artifacts(&compiled, keep_temps || debug);
+                        return Err(error);
+                    }
+                };
+                Some((path.clone(), rnqcc::tempfile::TempFile::new(path)))
+            } else {
+                None
+            };
+            let assembler_output = stdout_object
+                .as_ref()
+                .map_or(obj_file.as_str(), |(path, _)| path.as_str());
             let mut args = gcc_arch_args(&target);
             args.extend(assembler_args.iter().filter_map(|arg| arg.to_str()));
-            args.extend(["-c", artifact.path.as_str(), "-o", obj_file.as_str()]);
+            args.extend(["-c", artifact.path.as_str(), "-o", assembler_output]);
             if !debug && !keep_temps {
-                let result = run_command_with_io(cc, args, None, obj_file == "-");
+                let result = run_command(cc, args);
                 if artifact.generated {
                     let _ = std::fs::remove_file(&artifact.path);
                 }
@@ -1632,10 +1618,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                     return Err(error);
                 }
             } else {
-                if let Err(error) = run_command_with_io(cc, args, None, obj_file == "-") {
+                if let Err(error) = run_command(cc, args) {
                     cleanup_generated_artifacts(&compiled, keep_temps || debug);
                     return Err(error);
                 }
+            }
+            if let Some((path, _guard)) = stdout_object {
+                write_file_to_stdout(&path, false)?;
             }
         }
     } else if stage == Stage::Executable {

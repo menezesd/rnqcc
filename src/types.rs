@@ -535,6 +535,20 @@ pub enum ParamClass {
     Memory,
 }
 
+/// AArch64 homogeneous floating-point aggregate layout.  AAPCS64 passes one
+/// member per SIMD/FP register rather than one packed value per eightbyte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HfaLayout {
+    pub elem: CType,
+    pub count: usize,
+}
+
+impl HfaLayout {
+    pub fn elem_size(self) -> usize {
+        self.elem.size() as usize
+    }
+}
+
 impl StructDef {
     fn type_contains_unaligned_fields(
         full_type: &FullType,
@@ -733,6 +747,46 @@ impl StructDef {
     pub fn classify(&self) -> Vec<ParamClass> {
         // Legacy version without struct_defs — works for structs without nested structs
         self.classify_with(&IndexMap::new())
+    }
+
+    /// Return the flattened member fields of an AAPCS64 homogeneous
+    /// floating-point aggregate, if this struct is one.  HFAs contain one to
+    /// four members of the same floating-point type, including members reached
+    /// through nested structs or arrays.
+    pub fn hfa_fields_with(
+        &self,
+        struct_defs: &IndexMap<String, StructDef>,
+    ) -> Option<Vec<(usize, CType)>> {
+        if self.is_union
+            || self.members.is_empty()
+            || self.members.iter().any(|mem| mem.bit_width.is_some())
+        {
+            return None;
+        }
+        let fields = self.flatten_fields(0, struct_defs);
+        let (_, elem) = *fields.first()?;
+        if !matches!(elem, CType::Float | CType::Double) {
+            return None;
+        }
+        let elem_size = elem.size() as usize;
+        if fields.len() > 4 {
+            return None;
+        }
+        for (index, &(offset, ctype)) in fields.iter().enumerate() {
+            if ctype != elem || offset != index.checked_mul(elem_size)? {
+                return None;
+            }
+        }
+        Some(fields)
+    }
+
+    /// Return the AAPCS64 homogeneous floating-point aggregate layout, if any.
+    pub fn hfa_layout_with(&self, struct_defs: &IndexMap<String, StructDef>) -> Option<HfaLayout> {
+        let fields = self.hfa_fields_with(struct_defs)?;
+        Some(HfaLayout {
+            elem: fields[0].1,
+            count: fields.len(),
+        })
     }
 }
 
@@ -1718,6 +1772,10 @@ pub enum TackyInstr {
         memory_arg_blocks: Vec<(usize, usize, usize)>,
         /// Groups of consecutive args that form struct eightbytes (start_idx, count, is_sse_vec)
         struct_arg_groups: Vec<(usize, usize, Vec<bool>)>,
+        /// AArch64 HFA argument groups: (start_idx, chunk count, member type,
+        /// member count).  Chunks are still eightbyte values for x86-64 and
+        /// stack layouts; AArch64 splits each chunk into member registers.
+        hfa_arg_groups: Vec<(usize, usize, CType, usize)>,
         /// True if the direct call target has a `...` prototype.
         variadic: bool,
         /// Number of flattened TACKY arguments belonging to fixed prototype parameters.
@@ -1862,6 +1920,11 @@ pub struct TackyFunction {
     /// must ALL fit in registers or ALL go on the stack.
     /// is_sse_vec indicates which eightbytes need SSE vs integer registers.
     pub struct_param_groups: Vec<(usize, usize, Vec<bool>)>,
+    /// AAPCS64 HFA parameter groups: (start_idx, chunk count, member type,
+    /// member count).  Each member consumes one SIMD/FP register.
+    pub hfa_param_groups: Vec<(usize, usize, CType, usize)>,
+    /// HFA layout of the function return value, when it returns one.
+    pub return_hfa: Option<HfaLayout>,
 }
 
 #[derive(Debug, Clone)]

@@ -299,7 +299,11 @@ impl TackyGen {
             self.emit(TackyInstr::BuiltinLongjmp { buf, value });
             return Ok((TackyVal::Constant(0), CType::Void));
         }
-        if name == "__builtin_va_start" && !args.is_empty() {
+        if matches!(
+            name.as_str(),
+            "__builtin_va_start" | "__builtin_c23_va_start"
+        ) && !args.is_empty()
+        {
             match &args[0] {
                 Exp::Var(ap_name) => {
                     self.emit(TackyInstr::VaStart {
@@ -320,7 +324,7 @@ impl TackyGen {
                     });
                 }
             }
-            return Ok((TackyVal::Constant(0), CType::Int));
+            return Ok((TackyVal::Constant(0), CType::Void));
         }
         if matches!(name.as_str(), "__builtin_va_copy" | "__va_copy") && args.len() == 2 {
             let (src, _) = self.emit_exp(args[1].clone())?;
@@ -342,7 +346,7 @@ impl TackyGen {
                     });
                 }
             }
-            return Ok((TackyVal::Constant(0), CType::Int));
+            return Ok((TackyVal::Constant(0), CType::Void));
         }
         if name == "__builtin_bswap16" && args.len() == 1 {
             let (value, value_ty) = self.emit_exp(args[0].clone())?;
@@ -1147,6 +1151,7 @@ impl TackyGen {
         let stack_arg_indices = std::collections::HashSet::new();
         let mut memory_arg_blocks = Vec::new();
         let mut struct_arg_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        let mut hfa_arg_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut fixed_flat_arg_count = 0usize;
         for (i, arg) in args.into_iter().enumerate() {
             let arg_for_type = arg.clone();
@@ -1266,7 +1271,12 @@ impl TackyGen {
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
                     let classes = def.classify_with(&self.struct_defs);
                     let is_variadic_extra = variadic && i >= param_types.len();
-                    if is_variadic_extra || (classes.len() == 1 && classes[0] == ParamClass::Memory)
+                    let is_aarch64_hfa = self.target.arch == Arch::AArch64
+                        && def.hfa_fields_with(&self.struct_defs).is_some();
+                    if is_variadic_extra
+                        || (!is_aarch64_hfa
+                            && classes.len() == 1
+                            && classes[0] == ParamClass::Memory)
                     {
                         let struct_addr = self.fresh_tmp(CType::Pointer);
                         if val_ft.is_struct() {
@@ -1306,81 +1316,66 @@ impl TackyGen {
                             });
                         }
                         let group_start = tacky_args.len();
-                        let is_sse_vec: Vec<bool> =
-                            classes.iter().map(|c| *c == ParamClass::Sse).collect();
-                        if !classes.is_empty() {
-                            struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
-                        }
-                        for (eb_idx, class) in classes.iter().enumerate() {
-                            let eb_offset =
-                                i64::try_from(eb_idx.checked_mul(8).ok_or_else(|| {
-                                    "aggregate argument offset is too large".to_string()
-                                })?)
-                                .map_err(|_| {
+                        let hfa_fields = if self.target.arch == Arch::AArch64 {
+                            def.hfa_fields_with(&self.struct_defs)
+                        } else {
+                            None
+                        };
+                        if let Some(fields) = hfa_fields {
+                            let elem = fields[0].1;
+                            struct_arg_groups.push((
+                                group_start,
+                                fields.len(),
+                                vec![true; fields.len()],
+                            ));
+                            hfa_arg_groups.push((group_start, fields.len(), elem, fields.len()));
+                            for (offset, ctype) in fields {
+                                let offset = i64::try_from(offset).map_err(|_| {
                                     "aggregate argument offset is too large".to_string()
                                 })?;
-                            match class {
-                                ParamClass::Sse => {
-                                    let tmp = self.fresh_tmp(CType::Double);
-                                    if let Some(ref sname) = struct_var_name {
-                                        self.emit(TackyInstr::CopyFromOffset {
-                                            src_name: sname.clone(),
-                                            offset: eb_offset,
-                                            dst: tmp.clone(),
-                                        });
-                                    } else {
-                                        let ptr = self.fresh_tmp(CType::Pointer);
-                                        if eb_offset > 0 {
-                                            self.emit(TackyInstr::Binary {
-                                                op: TackyBinaryOp::Add,
-                                                left: struct_addr.clone(),
-                                                right: TackyVal::Constant(eb_offset),
-                                                dst: ptr.clone(),
-                                            });
-                                        } else {
-                                            self.emit(TackyInstr::Copy {
-                                                src: struct_addr.clone(),
-                                                dst: ptr.clone(),
-                                            });
-                                        }
-                                        self.emit(TackyInstr::Load {
-                                            src_ptr: ptr,
-                                            dst: tmp.clone(),
-                                        });
+                                let tmp = self.emit_aggregate_member_load(
+                                    &struct_var_name,
+                                    &struct_addr,
+                                    offset,
+                                    ctype,
+                                )?;
+                                tacky_args.push(tmp);
+                            }
+                        } else {
+                            let is_sse_vec: Vec<bool> =
+                                classes.iter().map(|c| *c == ParamClass::Sse).collect();
+                            if !classes.is_empty() {
+                                struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
+                            }
+                            for (eb_idx, class) in classes.iter().enumerate() {
+                                let eb_offset =
+                                    i64::try_from(eb_idx.checked_mul(8).ok_or_else(|| {
+                                        "aggregate argument offset is too large".to_string()
+                                    })?)
+                                    .map_err(|_| {
+                                        "aggregate argument offset is too large".to_string()
+                                    })?;
+                                match class {
+                                    ParamClass::Sse => {
+                                        let tmp = self.emit_aggregate_member_load(
+                                            &struct_var_name,
+                                            &struct_addr,
+                                            eb_offset,
+                                            CType::Double,
+                                        )?;
+                                        tacky_args.push(tmp);
                                     }
-                                    tacky_args.push(tmp);
-                                }
-                                ParamClass::Integer => {
-                                    let tmp = self.fresh_tmp(CType::Long);
-                                    if let Some(ref sname) = struct_var_name {
-                                        self.emit(TackyInstr::CopyFromOffset {
-                                            src_name: sname.clone(),
-                                            offset: eb_offset,
-                                            dst: tmp.clone(),
-                                        });
-                                    } else {
-                                        let ptr = self.fresh_tmp(CType::Pointer);
-                                        if eb_offset > 0 {
-                                            self.emit(TackyInstr::Binary {
-                                                op: TackyBinaryOp::Add,
-                                                left: struct_addr.clone(),
-                                                right: TackyVal::Constant(eb_offset),
-                                                dst: ptr.clone(),
-                                            });
-                                        } else {
-                                            self.emit(TackyInstr::Copy {
-                                                src: struct_addr.clone(),
-                                                dst: ptr.clone(),
-                                            });
-                                        }
-                                        self.emit(TackyInstr::Load {
-                                            src_ptr: ptr,
-                                            dst: tmp.clone(),
-                                        });
+                                    ParamClass::Integer => {
+                                        let tmp = self.emit_aggregate_member_load(
+                                            &struct_var_name,
+                                            &struct_addr,
+                                            eb_offset,
+                                            CType::Long,
+                                        )?;
+                                        tacky_args.push(tmp);
                                     }
-                                    tacky_args.push(tmp);
+                                    _ => tacky_args.push(TackyVal::Constant(0)),
                                 }
-                                _ => tacky_args.push(TackyVal::Constant(0)),
                             }
                         }
                     }
@@ -1447,6 +1442,10 @@ impl TackyGen {
                 .iter()
                 .map(|(start, count, classes)| (start + 1, *count, classes.clone()))
                 .collect();
+            let shifted_hfa_groups: Vec<(usize, usize, CType, usize)> = hfa_arg_groups
+                .iter()
+                .map(|(start, count, elem, members)| (start + 1, *count, *elem, *members))
+                .collect();
             self.emit(TackyInstr::FunCall {
                 name: call_name,
                 args: tacky_args,
@@ -1454,6 +1453,7 @@ impl TackyGen {
                 stack_arg_indices: shifted_stack,
                 memory_arg_blocks: shifted_memory_blocks,
                 struct_arg_groups: shifted_groups,
+                hfa_arg_groups: shifted_hfa_groups,
                 variadic,
                 fixed_flat_arg_count: fixed_flat_arg_count + 1,
                 hidden_return: true,
@@ -1501,6 +1501,7 @@ impl TackyGen {
             stack_arg_indices,
             memory_arg_blocks,
             struct_arg_groups,
+            hfa_arg_groups,
             variadic,
             fixed_flat_arg_count,
             hidden_return: false,
@@ -1586,6 +1587,7 @@ impl TackyGen {
         let stack_arg_indices = std::collections::HashSet::new();
         let mut memory_arg_blocks = Vec::new();
         let mut struct_arg_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        let mut hfa_arg_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut fixed_flat_arg_count = 0usize;
         for (i, arg) in args.into_iter().enumerate() {
             let arg_for_type = arg.clone();
@@ -1704,7 +1706,12 @@ impl TackyGen {
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
                     let classes = def.classify_with(&self.struct_defs);
                     let is_variadic_extra = variadic && i >= param_types.len();
-                    if is_variadic_extra || (classes.len() == 1 && classes[0] == ParamClass::Memory)
+                    let is_aarch64_hfa = self.target.arch == Arch::AArch64
+                        && def.hfa_fields_with(&self.struct_defs).is_some();
+                    if is_variadic_extra
+                        || (!is_aarch64_hfa
+                            && classes.len() == 1
+                            && classes[0] == ParamClass::Memory)
                     {
                         let struct_addr = self.fresh_tmp(CType::Pointer);
                         if val_ft.is_struct() {
@@ -1744,81 +1751,66 @@ impl TackyGen {
                             });
                         }
                         let group_start = tacky_args.len();
-                        let is_sse_vec: Vec<bool> =
-                            classes.iter().map(|c| *c == ParamClass::Sse).collect();
-                        if !classes.is_empty() {
-                            struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
-                        }
-                        for (eb_idx, class) in classes.iter().enumerate() {
-                            let eb_offset =
-                                i64::try_from(eb_idx.checked_mul(8).ok_or_else(|| {
-                                    "aggregate argument offset is too large".to_string()
-                                })?)
-                                .map_err(|_| {
+                        let hfa_fields = if self.target.arch == Arch::AArch64 {
+                            def.hfa_fields_with(&self.struct_defs)
+                        } else {
+                            None
+                        };
+                        if let Some(fields) = hfa_fields {
+                            let elem = fields[0].1;
+                            struct_arg_groups.push((
+                                group_start,
+                                fields.len(),
+                                vec![true; fields.len()],
+                            ));
+                            hfa_arg_groups.push((group_start, fields.len(), elem, fields.len()));
+                            for (offset, ctype) in fields {
+                                let offset = i64::try_from(offset).map_err(|_| {
                                     "aggregate argument offset is too large".to_string()
                                 })?;
-                            match class {
-                                ParamClass::Sse => {
-                                    let tmp = self.fresh_tmp(CType::Double);
-                                    if let Some(ref sname) = struct_var_name {
-                                        self.emit(TackyInstr::CopyFromOffset {
-                                            src_name: sname.clone(),
-                                            offset: eb_offset,
-                                            dst: tmp.clone(),
-                                        });
-                                    } else {
-                                        let ptr = self.fresh_tmp(CType::Pointer);
-                                        if eb_offset > 0 {
-                                            self.emit(TackyInstr::Binary {
-                                                op: TackyBinaryOp::Add,
-                                                left: struct_addr.clone(),
-                                                right: TackyVal::Constant(eb_offset),
-                                                dst: ptr.clone(),
-                                            });
-                                        } else {
-                                            self.emit(TackyInstr::Copy {
-                                                src: struct_addr.clone(),
-                                                dst: ptr.clone(),
-                                            });
-                                        }
-                                        self.emit(TackyInstr::Load {
-                                            src_ptr: ptr,
-                                            dst: tmp.clone(),
-                                        });
+                                let tmp = self.emit_aggregate_member_load(
+                                    &struct_var_name,
+                                    &struct_addr,
+                                    offset,
+                                    ctype,
+                                )?;
+                                tacky_args.push(tmp);
+                            }
+                        } else {
+                            let is_sse_vec: Vec<bool> =
+                                classes.iter().map(|c| *c == ParamClass::Sse).collect();
+                            if !classes.is_empty() {
+                                struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
+                            }
+                            for (eb_idx, class) in classes.iter().enumerate() {
+                                let eb_offset =
+                                    i64::try_from(eb_idx.checked_mul(8).ok_or_else(|| {
+                                        "aggregate argument offset is too large".to_string()
+                                    })?)
+                                    .map_err(|_| {
+                                        "aggregate argument offset is too large".to_string()
+                                    })?;
+                                match class {
+                                    ParamClass::Sse => {
+                                        let tmp = self.emit_aggregate_member_load(
+                                            &struct_var_name,
+                                            &struct_addr,
+                                            eb_offset,
+                                            CType::Double,
+                                        )?;
+                                        tacky_args.push(tmp);
                                     }
-                                    tacky_args.push(tmp);
-                                }
-                                ParamClass::Integer => {
-                                    let tmp = self.fresh_tmp(CType::Long);
-                                    if let Some(ref sname) = struct_var_name {
-                                        self.emit(TackyInstr::CopyFromOffset {
-                                            src_name: sname.clone(),
-                                            offset: eb_offset,
-                                            dst: tmp.clone(),
-                                        });
-                                    } else {
-                                        let ptr = self.fresh_tmp(CType::Pointer);
-                                        if eb_offset > 0 {
-                                            self.emit(TackyInstr::Binary {
-                                                op: TackyBinaryOp::Add,
-                                                left: struct_addr.clone(),
-                                                right: TackyVal::Constant(eb_offset),
-                                                dst: ptr.clone(),
-                                            });
-                                        } else {
-                                            self.emit(TackyInstr::Copy {
-                                                src: struct_addr.clone(),
-                                                dst: ptr.clone(),
-                                            });
-                                        }
-                                        self.emit(TackyInstr::Load {
-                                            src_ptr: ptr,
-                                            dst: tmp.clone(),
-                                        });
+                                    ParamClass::Integer => {
+                                        let tmp = self.emit_aggregate_member_load(
+                                            &struct_var_name,
+                                            &struct_addr,
+                                            eb_offset,
+                                            CType::Long,
+                                        )?;
+                                        tacky_args.push(tmp);
                                     }
-                                    tacky_args.push(tmp);
+                                    _ => tacky_args.push(TackyVal::Constant(0)),
                                 }
-                                _ => tacky_args.push(TackyVal::Constant(0)),
                             }
                         }
                     }
@@ -1867,6 +1859,10 @@ impl TackyGen {
                 .iter()
                 .map(|(start, count, classes)| (start + 1, *count, classes.clone()))
                 .collect();
+            let shifted_hfa_groups: Vec<(usize, usize, CType, usize)> = hfa_arg_groups
+                .iter()
+                .map(|(start, count, elem, members)| (start + 1, *count, *elem, *members))
+                .collect();
             self.emit(TackyInstr::FunCall {
                 name: ptr_name,
                 fixed_flat_arg_count: fixed_flat_arg_count + 1,
@@ -1875,6 +1871,7 @@ impl TackyGen {
                 stack_arg_indices: shifted_stack,
                 memory_arg_blocks: shifted_memory_blocks,
                 struct_arg_groups: shifted_groups,
+                hfa_arg_groups: shifted_hfa_groups,
                 variadic,
                 hidden_return: true,
                 indirect: true,
@@ -1909,6 +1906,7 @@ impl TackyGen {
             stack_arg_indices,
             memory_arg_blocks,
             struct_arg_groups,
+            hfa_arg_groups,
             variadic,
             hidden_return: false,
             indirect: true,
@@ -3904,6 +3902,46 @@ impl TackyGen {
     /// Emit struct copy from src address to dst address (both pointers)
     /// Copies a complex object into a fresh temporary of its synthetic ABI
     /// struct type (see `complex_abi_struct_name`).
+    /// Load one scalar member of an aggregate argument into a fresh temporary.
+    /// `struct_var_name` is the aggregate variable when the value is an lvalue;
+    /// otherwise `struct_addr` points at the aggregate bytes.
+    fn emit_aggregate_member_load(
+        &mut self,
+        struct_var_name: &Option<String>,
+        struct_addr: &TackyVal,
+        offset: i64,
+        ty: CType,
+    ) -> TackyResult<TackyVal> {
+        let tmp = self.fresh_tmp(ty);
+        if let Some(sname) = struct_var_name {
+            self.emit(TackyInstr::CopyFromOffset {
+                src_name: sname.clone(),
+                offset,
+                dst: tmp.clone(),
+            });
+        } else {
+            let ptr = self.fresh_tmp(CType::Pointer);
+            if offset > 0 {
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::Add,
+                    left: struct_addr.clone(),
+                    right: TackyVal::Constant(offset),
+                    dst: ptr.clone(),
+                });
+            } else {
+                self.emit(TackyInstr::Copy {
+                    src: struct_addr.clone(),
+                    dst: ptr.clone(),
+                });
+            }
+            self.emit(TackyInstr::Load {
+                src_ptr: ptr,
+                dst: tmp.clone(),
+            });
+        }
+        Ok(tmp)
+    }
+
     pub(super) fn complex_to_abi_struct(
         &mut self,
         complex_addr: TackyVal,
@@ -5240,6 +5278,14 @@ impl TackyGen {
                 };
                 let target = format!("label.{}.{}", target_function, label);
                 if local || target_function == self.current_function {
+                    if target_function == self.current_function {
+                        if let Some(&target_depth) = self.label_cleanup_depth.get(&label) {
+                            let current_depth = self.cleanup_scopes.len();
+                            if target_depth < current_depth {
+                                self.emit_cleanup_calls(target_depth)?;
+                            }
+                        }
+                    }
                     self.emit(TackyInstr::Jump(target));
                 } else if let Some(slot) = self.current_parent_label_env_slots.get(&label) {
                     self.emit(TackyInstr::BuiltinLongjmp {

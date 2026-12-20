@@ -25928,7 +25928,9 @@ fn opaque_cc_wrapper_around_rnqcc_does_not_recurse() {
     let script = temp_file("opaque-rnqcc-wrapper", "sh");
     std::fs::write(&script, "#!/bin/sh\nexec \"$RNQCC_TEST_COMPILER\" \"$@\"\n")
         .expect("failed to write wrapper");
-    let mut perms = std::fs::metadata(&script).expect("missing wrapper").permissions();
+    let mut perms = std::fs::metadata(&script)
+        .expect("missing wrapper")
+        .permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).expect("failed to chmod wrapper");
     let object = temp_file("opaque-rnqcc-wrapper", "o");
@@ -25970,7 +25972,118 @@ fn function_pointer_parameters_keep_struct_return_types() {
             if (oldstyle(make, &b) != 20) return 5;\n\
             return 0;\n\
         }\n";
-    assert_eq!(compile_and_run("fnptr-param-struct-return", source, &[]), Some(0));
+    assert_eq!(
+        compile_and_run("fnptr-param-struct-return", source, &[]),
+        Some(0)
+    );
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn runs_gnu_extended_inline_asm_on_aarch64() {
+    let source = r#"
+#include <stdint.h>
+static uint64_t umaddl(uint32_t lhs, uint32_t rhs, uint64_t acc) {
+    uint64_t ret;
+    __asm__("umaddl %x0, %w1, %w2, %x3" : "=r" (ret) : "r" (lhs), "r" (rhs), "r" (acc));
+    return ret;
+}
+static uint32_t crc32b(uint32_t c, uint8_t b) {
+    __asm__ volatile("crc32b %w0, %w0, %w1" : "+r"(c) : "r"(b));
+    return c;
+}
+struct S { int a; long b; };
+int g;
+int main(void) {
+    int x = 5, y = 7, z;
+    __asm__("add %w0, %w1, %w2" : "=r"(z) : "r"(x), "r"(y));
+    if (z != 12) return 1;
+    if (umaddl(3, 4, 100) != 112) return 2;
+    if (crc32b(0xffffffffu, 'a') != 0x174841bcu) return 3;
+    struct S s = {1, 2};
+    __asm__("add %0, %0, %1" : "+r"(s.b) : "r"(40L));
+    if (s.b != 42) return 4;
+    __asm__ volatile("str %w1, %0" : "=m"(g) : "r"(99));
+    if (g != 99) return 5;
+    long m = 10;
+    __asm__("ldr %0, %1" : "=r"(m) : "m"(m));
+    if (m != 10) return 6;
+    __asm__("mov %w0, #%1" : "=r"(z) : "i"(3 * 7));
+    if (z != 21) return 7;
+    __asm__ volatile("yield" ::: "memory");
+    __asm__("nop");
+    double d = 1.5, e;
+    __asm__("fadd %d0, %d1, %d1" : "=w"(e) : "w"(d));
+    if (e != 3.0) return 8;
+    int t = 1;
+    __asm__("add %w[out], %w[in], #4" : [out] "=r"(t) : [in] "r"(t));
+    if (t != 5) return 9;
+    __asm__ volatile("mov x19, #7\n\tmov %0, x19" : "=r"(m) : : "x19");
+    if (m != 7) return 10;
+    unsigned u = 1;
+    __asm__("lsl %w0, %w0, %w1" : "=r"(u) : "r"(5), "0"(u));
+    if (u != 32) return 11;
+    return 0;
+}
+"#;
+    for args in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("inline-asm-aarch64", source, args),
+            Some(0),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn emits_gnu_extended_inline_asm_for_x86_64() {
+    let src = TempPath::new("inline-asm-x86", "c");
+    std::fs::write(
+        src.path(),
+        "void cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c, unsigned *d) {\n\
+             __asm__ __volatile__(\"cpuid\" : \"=a\"(*a), \"=b\"(*b), \"=c\"(*c), \"=d\"(*d) : \"a\"(leaf), \"c\"(0));\n\
+         }\n\
+         int add(int x, int y) { int z; __asm__(\"movl %1, %0\\n\\taddl %2, %0\" : \"=&r\"(z) : \"r\"(x), \"r\"(y)); return z; }\n\
+         long imm(void) { long r; __asm__(\"movq %1, %0 # %c1 %%\" : \"=r\"(r) : \"i\"(21)); return r; }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--target", "x86_64-linux", "-S", "-o", "-"])
+        .arg(src.path())
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    let asm = stdout(output);
+    assert_contains_in_order(&asm, &["pushq %rbx", "cpuid", "movq %rbx,", "popq %rbx"]).unwrap();
+    assert!(asm.contains("addl %"), "{asm}");
+    assert!(
+        asm.contains("movq $21, %") && asm.contains("# 21 %"),
+        "{asm}"
+    );
+}
+
+#[test]
+fn rejects_asm_goto_and_x87_constraints_with_clear_errors() {
+    for (source, needle) in [
+        (
+            "void f(void) { asm goto(\"jmp %l0\" : : : : out); out:; }",
+            "asm goto",
+        ),
+        (
+            "double f(double x) { __asm__(\"fld1\\n\\tfaddp\" : \"=t\"(x) : \"0\"(x)); return x; }",
+            "x87",
+        ),
+    ] {
+        let src = TempPath::new("inline-asm-reject", "c");
+        std::fs::write(src.path(), source).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--target", "x86_64-linux", "-S", "-o", "/dev/null"])
+            .arg(src.path())
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(!output.status.success());
+        assert!(stderr(output).contains(needle), "{source}");
+    }
 }
 
 #[test]
@@ -25996,8 +26109,11 @@ fn answers_gcc_driver_information_queries() {
 #[test]
 fn command_line_define_and_undef_apply_in_order() {
     let source = temp_file("define-undef-order", "c");
-    std::fs::write(&source, "#ifdef X\nint value = X;\n#else\nint value = -1;\n#endif\n")
-        .expect("failed to write source");
+    std::fs::write(
+        &source,
+        "#ifdef X\nint value = X;\n#else\nint value = -1;\n#endif\n",
+    )
+    .expect("failed to write source");
     for internal in [false, true] {
         for (args, expected) in [
             (&["-DX=5", "-UX"][..], "int value = -1;"),
@@ -26016,7 +26132,10 @@ fn command_line_define_and_undef_apply_in_order() {
                 .expect("failed to run rnqcc");
             assert!(output.status.success(), "{}", stderr(output));
             let text = stdout(output);
-            assert!(text.contains(expected), "internal={internal} {args:?}: {text}");
+            assert!(
+                text.contains(expected),
+                "internal={internal} {args:?}: {text}"
+            );
         }
     }
     let _ = std::fs::remove_file(source);

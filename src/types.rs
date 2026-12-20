@@ -1314,6 +1314,12 @@ pub enum StaticInit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
+    /// Start of a GNU `asm [volatile|goto|inline] (...)` statement. The
+    /// parenthesized operands follow as ordinary tokens.
+    AsmStatement {
+        volatile: bool,
+        goto: bool,
+    },
     // Literals
     Identifier(String),
     IntLiteral(i64),
@@ -1581,8 +1587,30 @@ pub enum ForInit {
     Expression(Option<Exp>),
 }
 
+/// One `[name] "constraint" (expression)` operand of a GNU asm statement.
+#[derive(Debug, Clone)]
+pub struct AsmOperandSpec {
+    pub name: Option<String>,
+    pub constraint: String,
+    pub expr: Exp,
+}
+
+/// A GNU extended (or basic) asm statement.
+#[derive(Debug, Clone)]
+pub struct InlineAsmStatement {
+    pub template: String,
+    pub outputs: Vec<AsmOperandSpec>,
+    pub inputs: Vec<AsmOperandSpec>,
+    pub clobbers: Vec<String>,
+    pub labels: Vec<String>,
+    /// Basic asm (no colon section): the template is emitted verbatim, with
+    /// no `%` operand substitution.
+    pub basic: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
+    InlineAsm(Box<InlineAsmStatement>),
     Return(Option<Exp>),
     Expression(Exp),
     If(Exp, Box<Statement>, Option<Box<Statement>>),
@@ -1850,9 +1878,69 @@ pub enum TackyBinaryOp {
     GreaterEqual,
 }
 
+/// How an inline asm operand is materialized for the template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TackyAsmOperandKind {
+    /// A general-purpose register; `specific` names a fixed register class
+    /// letter (x86 `a`, `b`, `c`, `d`, `S`, `D`).
+    Reg { specific: Option<char> },
+    /// A floating-point/SIMD register (`w` on AArch64, `x` on x86-64).
+    Fp,
+    /// A memory operand; the operand value is the object's address.
+    Mem,
+    /// A compile-time constant (`i`, `n`, ...); the value is a constant.
+    Imm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TackyAsmOperand {
+    pub name: Option<String>,
+    pub kind: TackyAsmOperandKind,
+    /// Input value, output destination, or (for `Mem`) the address. A `+`
+    /// output is lowered as an output plus an input tied to it.
+    pub val: TackyVal,
+    /// Input tied to an output by a matching constraint (`"0"`).
+    pub tied_to: Option<usize>,
+    /// `&` early-clobber output.
+    pub early_clobber: bool,
+}
+
+/// GNU inline asm after lowering: operands are numbered outputs first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TackyInlineAsm {
+    pub template: String,
+    pub operands: Vec<TackyAsmOperand>,
+    pub num_outputs: usize,
+    pub clobbers: Vec<String>,
+    pub basic: bool,
+}
+
+impl TackyInlineAsm {
+    /// Values read by the asm (inputs, read-write outputs, memory addresses).
+    pub fn read_vals(&self) -> impl Iterator<Item = &TackyVal> {
+        self.operands
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, operand)| {
+                let output = index < self.num_outputs;
+                let reads = !output || matches!(operand.kind, TackyAsmOperandKind::Mem);
+                reads.then_some(&operand.val)
+            })
+    }
+
+    /// Values written by the asm (register outputs).
+    pub fn written_vals(&self) -> impl Iterator<Item = &TackyVal> {
+        self.operands[..self.num_outputs]
+            .iter()
+            .filter(|operand| !matches!(operand.kind, TackyAsmOperandKind::Mem))
+            .map(|operand| &operand.val)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TackyInstr {
     Nop,
+    InlineAsm(Box<TackyInlineAsm>),
     Return(TackyVal),
     Unary {
         op: TackyUnaryOp,

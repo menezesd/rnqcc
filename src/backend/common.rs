@@ -188,8 +188,42 @@ pub enum CondCode {
     NS,
 }
 
+/// A GNU inline asm operand after register assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InlineAsmArg {
+    Reg(Reg, AsmType),
+    Xmm(XmmReg, AsmType),
+    /// Memory operand whose address is held in the register.
+    Mem(Reg),
+    Imm(i64),
+    /// x86-64 `b` constraint: the value travels through `scratch` and the
+    /// emitter swaps it into the callee-saved `%rbx` around the template.
+    X86Rbx {
+        scratch: Reg,
+        ty: AsmType,
+        input: bool,
+        output: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineAsmInstr {
+    pub template: String,
+    pub args: Vec<InlineAsmArg>,
+    pub names: Vec<Option<String>>,
+    /// Registers the template reads (inputs and memory addresses).
+    pub reads: Vec<AsmOperand>,
+    /// Registers the template writes (outputs).
+    pub writes: Vec<AsmOperand>,
+    /// Callee-saved registers named in the clobber list, by assembler name;
+    /// the emitter saves and restores them around the template.
+    pub saved_clobbers: Vec<String>,
+    pub basic: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum AsmInstr {
+    InlineAsm(Box<InlineAsmInstr>),
     Mov(AsmType, AsmOperand, AsmOperand),
     Movsx(AsmType, AsmType, AsmOperand, AsmOperand), // (src_type, dst_type, src, dst) sign-extend
     MovZeroExtend(AsmType, AsmType, AsmOperand, AsmOperand), // (src_type, dst_type, src, dst) zero-extend
@@ -352,4 +386,436 @@ pub fn weak_symbol_directive(
         (TargetOs::MacOs, true) => format!("\t.weak_definition {label}\n"),
         (TargetOs::MacOs, false) => format!("\t.weak_reference {label}\n"),
     })
+}
+
+/// Next number substituted for `%=` in an inline asm template.
+pub fn next_inline_asm_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One piece of an inline asm template.
+#[derive(Debug, PartialEq)]
+pub enum TemplatePiece<'a> {
+    Text(&'a str),
+    /// `%[modifier]N` or `%[modifier][name]`.
+    Operand {
+        modifier: Option<char>,
+        index: usize,
+    },
+    UniqueId,
+}
+
+/// Split an extended-asm template into text and operand references. `%%`
+/// becomes `%`; `{a|b}` dialect alternatives pick the first (AT&T) form.
+pub fn parse_inline_asm_template<'a>(
+    template: &'a str,
+    names: &[Option<String>],
+) -> Result<Vec<TemplatePiece<'a>>, String> {
+    let bytes = template.as_bytes();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut dialect_depth = 0usize;
+    let mut skipping_alternative = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if dialect_depth > 0 && (byte == b'|' || byte == b'}') {
+            if !skipping_alternative && start < i {
+                pieces.push(TemplatePiece::Text(&template[start..i]));
+            }
+            if byte == b'|' {
+                skipping_alternative = true;
+            } else {
+                dialect_depth -= 1;
+                skipping_alternative = false;
+            }
+            i += 1;
+            start = i;
+            continue;
+        }
+        if byte == b'{' && dialect_depth == 0 && template[i + 1..].contains('|') {
+            if start < i {
+                pieces.push(TemplatePiece::Text(&template[start..i]));
+            }
+            dialect_depth = 1;
+            i += 1;
+            start = i;
+            continue;
+        }
+        if byte != b'%' || skipping_alternative {
+            i += 1;
+            continue;
+        }
+        if start < i {
+            pieces.push(TemplatePiece::Text(&template[start..i]));
+        }
+        let Some(&next) = bytes.get(i + 1) else {
+            return Err("inline asm template ends with '%'".to_string());
+        };
+        match next {
+            b'%' => {
+                pieces.push(TemplatePiece::Text("%"));
+                i += 2;
+            }
+            b'=' => {
+                pieces.push(TemplatePiece::UniqueId);
+                i += 2;
+            }
+            b'{' | b'|' | b'}' => {
+                pieces.push(TemplatePiece::Text(&template[i + 1..i + 2]));
+                i += 2;
+            }
+            _ => {
+                let mut j = i + 1;
+                let mut modifier = None;
+                if bytes[j].is_ascii_alphabetic() {
+                    modifier = Some(bytes[j] as char);
+                    j += 1;
+                }
+                let index = if bytes.get(j) == Some(&b'[') {
+                    let close = template[j..]
+                        .find(']')
+                        .map(|offset| j + offset)
+                        .ok_or_else(|| "unterminated %[name] in inline asm".to_string())?;
+                    let name = &template[j + 1..close];
+                    j = close + 1;
+                    names
+                        .iter()
+                        .position(|candidate| candidate.as_deref() == Some(name))
+                        .ok_or_else(|| format!("unknown inline asm operand name [{name}]"))?
+                } else {
+                    let digits_start = j;
+                    while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                        j += 1;
+                    }
+                    if digits_start == j {
+                        return Err(format!(
+                            "invalid inline asm operand reference '%{}'",
+                            &template[i + 1..j.max(i + 2).min(template.len())]
+                        ));
+                    }
+                    template[digits_start..j]
+                        .parse()
+                        .map_err(|_| "invalid inline asm operand number".to_string())?
+                };
+                if index >= names.len() {
+                    return Err(format!("inline asm operand number {index} out of range"));
+                }
+                pieces.push(TemplatePiece::Operand { modifier, index });
+                i = j;
+            }
+        }
+        start = i;
+    }
+    if start < bytes.len() && !skipping_alternative {
+        pieces.push(TemplatePiece::Text(&template[start..]));
+    }
+    Ok(pieces)
+}
+
+#[cfg(test)]
+mod inline_asm_template_tests {
+    use super::*;
+
+    #[test]
+    fn parses_operands_modifiers_names_and_escapes() {
+        let names = vec![None, Some("acc".to_string())];
+        let pieces = parse_inline_asm_template("add %w0, %[acc], #1 // 100%% %=", &names).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                TemplatePiece::Text("add "),
+                TemplatePiece::Operand {
+                    modifier: Some('w'),
+                    index: 0
+                },
+                TemplatePiece::Text(", "),
+                TemplatePiece::Operand {
+                    modifier: None,
+                    index: 1
+                },
+                TemplatePiece::Text(", #1 // 100"),
+                TemplatePiece::Text("%"),
+                TemplatePiece::Text(" "),
+                TemplatePiece::UniqueId,
+            ]
+        );
+    }
+
+    #[test]
+    fn picks_first_dialect_alternative() {
+        let names = vec![None];
+        let pieces = parse_inline_asm_template("{movl %0, %%eax|mov eax, %0}", &names).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                TemplatePiece::Text("movl "),
+                TemplatePiece::Operand {
+                    modifier: None,
+                    index: 0
+                },
+                TemplatePiece::Text(", "),
+                TemplatePiece::Text("%"),
+                TemplatePiece::Text("eax"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_operand() {
+        assert!(parse_inline_asm_template("mov %3, %0", &[None]).is_err());
+    }
+}
+
+/// How a backend treats a register named in an inline asm clobber list.
+pub enum ClobberedRegister {
+    /// A register the operand allocator could pick: keep operands off it.
+    Gp(Reg),
+    Xmm(XmmReg),
+    /// A callee-saved register (assembler name) to save around the template.
+    Saved(String),
+    /// Caller-saved but never allocated, or not a register at all.
+    Ignore,
+}
+
+/// Target description for [`lower_inline_asm`].
+pub struct InlineAsmTarget<'a> {
+    pub gp_pool: &'a [Reg],
+    pub fp_pool: &'a [XmmReg],
+    pub is_x86: bool,
+    pub clobber: &'a dyn Fn(&str) -> Result<ClobberedRegister, String>,
+}
+
+/// Lower a TACKY inline asm statement: move inputs and memory addresses into
+/// distinct caller-saved registers, run the template, and copy outputs back.
+/// The register allocator treats the asm like a call, so no allocated value
+/// lives in a caller-saved register across it.
+pub fn lower_inline_asm(
+    asm: &crate::types::TackyInlineAsm,
+    target: &InlineAsmTarget<'_>,
+    operand_of: &mut dyn FnMut(&crate::types::TackyVal) -> Result<AsmOperand, String>,
+    type_of: &mut dyn FnMut(&crate::types::TackyVal) -> Result<AsmType, String>,
+    out: &mut Vec<AsmInstr>,
+) -> Result<(), String> {
+    use crate::types::{TackyAsmOperandKind, TackyVal};
+    let mut gp_free: Vec<Reg> = target.gp_pool.to_vec();
+    let mut fp_free: Vec<XmmReg> = target.fp_pool.to_vec();
+    let mut saved_clobbers: Vec<String> = Vec::new();
+    for clobber in &asm.clobbers {
+        let name = clobber.trim().trim_start_matches('%');
+        if matches!(name, "memory" | "cc" | "dirflag" | "fpsr" | "flags" | "") {
+            continue;
+        }
+        match (target.clobber)(name)? {
+            ClobberedRegister::Gp(reg) => gp_free.retain(|free| *free != reg),
+            ClobberedRegister::Xmm(reg) => fp_free.retain(|free| *free != reg),
+            ClobberedRegister::Saved(name) => {
+                if !saved_clobbers.contains(&name) {
+                    saved_clobbers.push(name);
+                }
+            }
+            ClobberedRegister::Ignore => {}
+        }
+    }
+
+    let count = asm.operands.len();
+    let mut args: Vec<Option<InlineAsmArg>> = vec![None; count];
+    let mut types: Vec<Option<AsmType>> = vec![None; count];
+    for (index, operand) in asm.operands.iter().enumerate() {
+        if matches!(
+            operand.kind,
+            TackyAsmOperandKind::Reg { .. } | TackyAsmOperandKind::Fp
+        ) {
+            let ty = type_of(&operand.val)?;
+            if ty == AsmType::Octword || ty == AsmType::LongDouble {
+                return Err("inline asm operands wider than 64 bits are not supported".to_string());
+            }
+            let is_float = matches!(ty, AsmType::Float | AsmType::Double);
+            match operand.kind {
+                TackyAsmOperandKind::Fp if !is_float => {
+                    return Err(
+                        "inline asm floating-point register operand needs a float or double value"
+                            .to_string(),
+                    )
+                }
+                TackyAsmOperandKind::Reg { .. } if is_float => {
+                    return Err(
+                        "inline asm general register operand cannot hold a floating value"
+                            .to_string(),
+                    )
+                }
+                _ => {}
+            }
+            types[index] = Some(ty);
+        }
+    }
+
+    let take_gp = |free: &mut Vec<Reg>| -> Result<Reg, String> {
+        if free.is_empty() {
+            return Err("inline asm needs more registers than are available".to_string());
+        }
+        Ok(free.remove(0))
+    };
+    let specific_reg = |letter: char| -> Option<Reg> {
+        Some(match letter {
+            'a' => Reg::AX,
+            'c' => Reg::CX,
+            'd' => Reg::DX,
+            'S' => Reg::SI,
+            'D' => Reg::DI,
+            _ => return None,
+        })
+    };
+    // Fixed registers first (outputs, then inputs), then the general pool.
+    let mut fixed_owners: Vec<(Reg, bool, bool)> = Vec::new();
+    for pass_specific in [true, false] {
+        for (index, operand) in asm.operands.iter().enumerate() {
+            if args[index].is_some() || operand.tied_to.is_some() {
+                continue;
+            }
+            let output = index < asm.num_outputs;
+            let arg = match operand.kind {
+                TackyAsmOperandKind::Reg {
+                    specific: Some(letter),
+                } if pass_specific => {
+                    let ty = types[index].unwrap_or(AsmType::Quadword);
+                    if letter == 'b' {
+                        InlineAsmArg::X86Rbx {
+                            scratch: take_gp(&mut gp_free)?,
+                            ty,
+                            input: !output,
+                            output,
+                        }
+                    } else {
+                        let reg = specific_reg(letter).ok_or_else(|| {
+                            format!("unsupported inline asm register constraint '{letter}'")
+                        })?;
+                        if gp_free.contains(&reg) {
+                            gp_free.retain(|free| *free != reg);
+                            fixed_owners.push((reg, output, operand.early_clobber));
+                        } else {
+                            // An input may share a fixed register with an output
+                            // that is not early-clobber (it is read first).
+                            let shareable = !output
+                                && fixed_owners.iter().any(|(owner, owner_output, early)| {
+                                    *owner == reg && *owner_output && !*early
+                                })
+                                && !fixed_owners.iter().any(|(owner, owner_output, _)| {
+                                    *owner == reg && !*owner_output
+                                });
+                            if !shareable {
+                                return Err(format!(
+                                    "inline asm register constraint '{letter}' conflicts with another operand or clobber"
+                                ));
+                            }
+                            fixed_owners.push((reg, output, false));
+                        }
+                        InlineAsmArg::Reg(reg, ty)
+                    }
+                }
+                TackyAsmOperandKind::Reg { specific: None } if !pass_specific => InlineAsmArg::Reg(
+                    take_gp(&mut gp_free)?,
+                    types[index].unwrap_or(AsmType::Quadword),
+                ),
+                TackyAsmOperandKind::Fp if !pass_specific => {
+                    if fp_free.is_empty() {
+                        return Err(
+                            "inline asm needs more FP registers than are available".to_string()
+                        );
+                    }
+                    InlineAsmArg::Xmm(fp_free.remove(0), types[index].unwrap_or(AsmType::Double))
+                }
+                TackyAsmOperandKind::Mem if !pass_specific => {
+                    InlineAsmArg::Mem(take_gp(&mut gp_free)?)
+                }
+                TackyAsmOperandKind::Imm if !pass_specific => match &operand.val {
+                    TackyVal::Constant(value) => InlineAsmArg::Imm(*value),
+                    _ => return Err("inline asm immediate operand is not a constant".to_string()),
+                },
+                _ => continue,
+            };
+            args[index] = Some(arg);
+        }
+    }
+    // Tied inputs share their output's register.
+    for (index, operand) in asm.operands.iter().enumerate() {
+        if let Some(target_index) = operand.tied_to {
+            let Some(tied) = args.get_mut(target_index).and_then(Option::as_mut) else {
+                return Err("inline asm matching constraint names an invalid operand".to_string());
+            };
+            if let InlineAsmArg::X86Rbx { input, .. } = tied {
+                *input = true;
+            }
+            if matches!(tied, InlineAsmArg::Mem(_) | InlineAsmArg::Imm(_)) {
+                return Err(
+                    "inline asm matching constraint must name a register output".to_string()
+                );
+            }
+            args[index] = Some(args[target_index].clone().expect("tied output assigned"));
+        }
+    }
+    let args: Vec<InlineAsmArg> = args
+        .into_iter()
+        .map(|arg| arg.ok_or_else(|| "inline asm operand left unassigned".to_string()))
+        .collect::<Result<_, _>>()?;
+
+    let reg_operand = |arg: &InlineAsmArg| -> Option<AsmOperand> {
+        match arg {
+            InlineAsmArg::Reg(reg, _) | InlineAsmArg::Mem(reg) => Some(AsmOperand::Reg(*reg)),
+            InlineAsmArg::X86Rbx { scratch, .. } => Some(AsmOperand::Reg(*scratch)),
+            InlineAsmArg::Xmm(reg, _) => Some(AsmOperand::Xmm(*reg)),
+            InlineAsmArg::Imm(_) => None,
+        }
+    };
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for (index, operand) in asm.operands.iter().enumerate() {
+        let output = index < asm.num_outputs;
+        let arg = &args[index];
+        let Some(reg) = reg_operand(arg) else {
+            continue;
+        };
+        match (output, arg) {
+            (_, InlineAsmArg::Mem(_)) => {
+                out.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    operand_of(&operand.val)?,
+                    reg.clone(),
+                ));
+                reads.push(reg);
+            }
+            (false, _) => {
+                let ty = types[index].unwrap_or(AsmType::Quadword);
+                out.push(AsmInstr::Mov(ty, operand_of(&operand.val)?, reg.clone()));
+                reads.push(reg);
+            }
+            (true, _) => writes.push(reg),
+        }
+    }
+    let names = asm
+        .operands
+        .iter()
+        .map(|operand| operand.name.clone())
+        .collect();
+    out.push(AsmInstr::InlineAsm(Box::new(InlineAsmInstr {
+        template: asm.template.clone(),
+        args: args.clone(),
+        names,
+        reads,
+        writes,
+        saved_clobbers,
+        basic: asm.basic,
+    })));
+    for (index, operand) in asm.operands.iter().enumerate().take(asm.num_outputs) {
+        if matches!(args[index], InlineAsmArg::Mem(_)) {
+            continue;
+        }
+        let ty = types[index].unwrap_or(AsmType::Quadword);
+        if let Some(reg) = reg_operand(&args[index]) {
+            out.push(AsmInstr::Mov(ty, reg, operand_of(&operand.val)?));
+        }
+    }
+    let _ = target.is_x86;
+    Ok(())
 }

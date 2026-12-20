@@ -3868,7 +3868,8 @@ impl TackyGen {
             | Statement::Continue(_)
             | Statement::Goto(_)
             | Statement::IndirectGoto(_)
-            | Statement::Null => {}
+            | Statement::Null
+            | Statement::InlineAsm(_) => {}
         }
     }
 
@@ -3900,7 +3901,8 @@ impl TackyGen {
             | Statement::Continue(_)
             | Statement::Goto(_)
             | Statement::IndirectGoto(_)
-            | Statement::Null => {}
+            | Statement::Null
+            | Statement::InlineAsm(_) => {}
         }
     }
 
@@ -3952,7 +3954,8 @@ impl TackyGen {
             | Statement::Continue(_)
             | Statement::Goto(_)
             | Statement::IndirectGoto(_)
-            | Statement::Null => {}
+            | Statement::Null
+            | Statement::InlineAsm(_) => {}
         }
     }
 
@@ -4043,7 +4046,8 @@ impl TackyGen {
             | Statement::Continue(_)
             | Statement::Goto(_)
             | Statement::IndirectGoto(_)
-            | Statement::Null => {}
+            | Statement::Null
+            | Statement::InlineAsm(_) => {}
         }
     }
 
@@ -4107,7 +4111,8 @@ impl TackyGen {
             | Statement::Continue(_)
             | Statement::Goto(_)
             | Statement::IndirectGoto(_)
-            | Statement::Null => {}
+            | Statement::Null
+            | Statement::InlineAsm(_) => {}
         }
     }
 
@@ -4211,6 +4216,11 @@ impl TackyGen {
 
     pub(super) fn collect_escaped_function_refs_stmt(stmt: &Statement, refs: &mut HashSet<String>) {
         match stmt {
+            Statement::InlineAsm(asm) => {
+                for operand in asm.outputs.iter().chain(&asm.inputs) {
+                    Self::collect_escaped_function_refs_exp(&operand.expr, refs);
+                }
+            }
             Statement::Return(Some(exp))
             | Statement::Expression(exp)
             | Statement::IndirectGoto(exp) => Self::collect_escaped_function_refs_exp(exp, refs),

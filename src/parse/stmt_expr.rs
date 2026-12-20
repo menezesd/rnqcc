@@ -2114,8 +2114,92 @@ impl Parser {
     // Statements
     // --------------------------------------------------------
 
+    /// Parse `asm [qualifiers] ( template [: outputs [: inputs [: clobbers
+    /// [: labels]]]] ) ;` after the lexer's `AsmStatement` token.
+    pub(super) fn parse_asm_statement(&mut self) -> ParseResult<Statement> {
+        let Token::AsmStatement { .. } = self.advance()? else {
+            return Err(self.format_error("expected asm statement"));
+        };
+        self.expect_token(Token::OpenParen)?;
+        let template = self.parse_asm_string()?;
+        let mut asm = InlineAsmStatement {
+            template,
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            clobbers: Vec::new(),
+            labels: Vec::new(),
+            basic: true,
+        };
+        for section in 0..4 {
+            if !self.eat(&Token::Colon) {
+                break;
+            }
+            asm.basic = false;
+            if self.at(&Token::Colon) || self.at(&Token::CloseParen) {
+                continue;
+            }
+            loop {
+                match section {
+                    0 | 1 => {
+                        let name = if self.eat(&Token::OpenBracket) {
+                            let name = self.parse_identifier()?;
+                            self.expect_token(Token::CloseBracket)?;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        let constraint = self.parse_asm_string()?;
+                        self.expect_token(Token::OpenParen)?;
+                        let expr = self.parse_expression()?;
+                        self.expect_token(Token::CloseParen)?;
+                        let operand = AsmOperandSpec {
+                            name,
+                            constraint,
+                            expr,
+                        };
+                        if section == 0 {
+                            asm.outputs.push(operand);
+                        } else {
+                            asm.inputs.push(operand);
+                        }
+                    }
+                    2 => asm.clobbers.push(self.parse_asm_string()?),
+                    _ => asm.labels.push(self.parse_identifier()?),
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_token(Token::CloseParen)?;
+        self.expect_token(Token::Semicolon)?;
+        Ok(Statement::InlineAsm(Box::new(asm)))
+    }
+
+    /// Adjacent narrow string literals, concatenated.
+    fn parse_asm_string(&mut self) -> ParseResult<String> {
+        let mut text = String::new();
+        let mut any = false;
+        while let Some(Token::StringLiteral(_) | Token::StringLiteralWithWideForm(_, _)) =
+            self.peek()
+        {
+            match self.advance()? {
+                Token::StringLiteral(part) | Token::StringLiteralWithWideForm(part, _) => {
+                    text.push_str(&part)
+                }
+                _ => unreachable!(),
+            }
+            any = true;
+        }
+        if !any {
+            return Err(self.format_error("expected string literal in asm statement"));
+        }
+        Ok(text)
+    }
+
     pub(super) fn parse_statement(&mut self) -> ParseResult<Statement> {
         match self.peek() {
+            Some(Token::AsmStatement { .. }) => self.parse_asm_statement(),
             Some(Token::KWReturn) => {
                 self.advance()?;
                 if self.at(&Token::Semicolon) {

@@ -48,6 +48,7 @@ fn cse_copy_from_offset_block(
                 );
             }
             TackyInstr::Store { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::FunCall { .. }
             | TackyInstr::AtomicFence
             | TackyInstr::AtomicFetch { .. }
@@ -478,6 +479,7 @@ fn is_cse_barrier(instr: &TackyInstr) -> bool {
     matches!(
         instr,
         TackyInstr::FunCall { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
             | TackyInstr::CopyToOffset { .. }
             | TackyInstr::CopyStruct { .. }

@@ -1978,6 +1978,77 @@ fn i128_constant_shift_amount(val: &TackyVal) -> Option<i64> {
     }
 }
 
+/// Registers given to inline asm operands: x0-x7 and x11-x13. x8 (indirect
+/// result), x9/x10 (emitter scratch), and x14-x18 are left alone.
+const AARCH64_INLINE_ASM_GP_POOL: [Reg; 11] = [
+    Reg::AX,
+    Reg::DI,
+    Reg::SI,
+    Reg::DX,
+    Reg::CX,
+    Reg::R8,
+    Reg::R9,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+];
+/// v0-v7 (v8-v15 are callee-saved).
+const AARCH64_INLINE_ASM_FP_POOL: [XmmReg; 8] = [
+    XmmReg::XMM0,
+    XmmReg::XMM1,
+    XmmReg::XMM2,
+    XmmReg::XMM3,
+    XmmReg::XMM4,
+    XmmReg::XMM5,
+    XmmReg::XMM6,
+    XmmReg::XMM7,
+];
+
+fn aarch64_inline_asm_clobber(
+    name: &str,
+) -> Result<crate::backend::common::ClobberedRegister, String> {
+    use crate::backend::common::ClobberedRegister;
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "lr" => return Ok(ClobberedRegister::Saved("x30".to_string())),
+        "fp" => return Ok(ClobberedRegister::Saved("x29".to_string())),
+        "sp" | "nzcv" | "ffr" => return Ok(ClobberedRegister::Ignore),
+        _ => {}
+    }
+    let (prefix, number) = lower.split_at(1);
+    let Ok(number) = number.parse::<u32>() else {
+        return Err(format!(
+            "unknown register '{name}' in inline asm clobber list"
+        ));
+    };
+    match prefix {
+        "x" | "w" if number <= 30 => Ok(match number {
+            0 => ClobberedRegister::Gp(Reg::AX),
+            1 => ClobberedRegister::Gp(Reg::DI),
+            2 => ClobberedRegister::Gp(Reg::SI),
+            3 => ClobberedRegister::Gp(Reg::DX),
+            4 => ClobberedRegister::Gp(Reg::CX),
+            5 => ClobberedRegister::Gp(Reg::R8),
+            6 => ClobberedRegister::Gp(Reg::R9),
+            7 => ClobberedRegister::Gp(Reg::R12),
+            11 => ClobberedRegister::Gp(Reg::R13),
+            12 => ClobberedRegister::Gp(Reg::R14),
+            13 => ClobberedRegister::Gp(Reg::R15),
+            19..=30 => ClobberedRegister::Saved(format!("x{number}")),
+            _ => ClobberedRegister::Ignore,
+        }),
+        "v" | "q" | "d" | "s" | "h" | "b" if number <= 31 => Ok(match number {
+            0..=7 => ClobberedRegister::Xmm(AARCH64_INLINE_ASM_FP_POOL[number as usize]),
+            8..=15 => ClobberedRegister::Saved(format!("d{number}")),
+            _ => ClobberedRegister::Ignore,
+        }),
+        _ => Err(format!(
+            "unknown register '{name}' in inline asm clobber list"
+        )),
+    }
+}
+
 fn asm_type_for_val(val: &TackyVal, types: &IndexMap<String, CType>) -> Result<AsmType, String> {
     match val {
         TackyVal::Constant(c) => {
@@ -2767,6 +2838,11 @@ fn collect_stack_slots(
             }
         }
         match instr {
+            TackyInstr::InlineAsm(asm) => {
+                for operand in &asm.operands {
+                    collect_var(&operand.val, &mut vars, &mut seen_vars, global_vars);
+                }
+            }
             TackyInstr::Return(val) => collect_var(val, &mut vars, &mut seen_vars, global_vars),
             TackyInstr::Unary { src, dst, .. } => {
                 collect_var(src, &mut vars, &mut seen_vars, global_vars);
@@ -4829,6 +4905,21 @@ fn convert_function(
                 instructions.push(AsmInstr::Unreachable);
             }
             TackyInstr::Nop => {}
+            TackyInstr::InlineAsm(asm) => {
+                let target = crate::backend::common::InlineAsmTarget {
+                    gp_pool: &AARCH64_INLINE_ASM_GP_POOL,
+                    fp_pool: &AARCH64_INLINE_ASM_FP_POOL,
+                    is_x86: false,
+                    clobber: &aarch64_inline_asm_clobber,
+                };
+                crate::backend::common::lower_inline_asm(
+                    asm,
+                    &target,
+                    &mut |val| val_operand(val, &stack_slots, global_vars),
+                    &mut |val| asm_type_for_val(val, types),
+                    &mut instructions,
+                )?;
+            }
             TackyInstr::AtomicFence => {
                 instructions.push(AsmInstr::AtomicFence);
             }

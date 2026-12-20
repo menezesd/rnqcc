@@ -5117,6 +5117,7 @@ impl TackyGen {
 
     fn emit_statement_inner(&mut self, stmt: Statement) -> TackyResult<()> {
         match stmt {
+            Statement::InlineAsm(asm) => self.emit_inline_asm(*asm)?,
             Statement::Return(exp) => {
                 let ret_type = self
                     .func_types

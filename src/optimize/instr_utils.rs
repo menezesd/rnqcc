@@ -151,6 +151,11 @@ fn collect_static_refs(
         TackyInstr::LoadLabelAddress(_, dst) => {
             collect_static_val_ref(dst, static_var_names, referenced);
         }
+        TackyInstr::InlineAsm(asm) => {
+            for operand in &asm.operands {
+                collect_static_val_ref(&operand.val, static_var_names, referenced);
+            }
+        }
         TackyInstr::AtomicFence
         | TackyInstr::Jump(_)
         | TackyInstr::NonlocalJump(_)
@@ -276,6 +281,13 @@ pub(crate) fn for_each_instr_defined_var(instr: &TackyInstr, mut f: impl FnMut(&
         TackyInstr::CopyToOffset { dst_name, .. } | TackyInstr::CopyStruct { dst_name, .. } => {
             f(dst_name.as_str());
         }
+        TackyInstr::InlineAsm(asm) => {
+            for val in asm.written_vals() {
+                if let TackyVal::Var(name) = val {
+                    f(name.as_str());
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -370,6 +382,11 @@ pub(crate) fn for_each_instr_source_var(instr: &TackyInstr, mut f: impl FnMut(&s
         } => f(name.as_str()),
         TackyInstr::CopyFromOffset { src_name, .. } => f(src_name.as_str()),
         TackyInstr::CopyStruct { src_name, .. } => f(src_name.as_str()),
+        TackyInstr::InlineAsm(asm) => {
+            for val in asm.read_vals() {
+                push_val_var_ref(val, &mut f);
+            }
+        }
         _ => {}
     }
 }

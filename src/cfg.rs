@@ -555,7 +555,8 @@ fn transfer_copy_instr(
         }
         TackyInstr::BuiltinSetjmp { .. }
         | TackyInstr::BuiltinLongjmp { .. }
-        | TackyInstr::VaStart { .. } => {
+        | TackyInstr::VaStart { .. }
+        | TackyInstr::InlineAsm(_) => {
             current.clear();
         }
         TackyInstr::CopyStruct { src_name, dst_name } => {
@@ -1379,6 +1380,16 @@ fn transfer_liveness_and_filter(
                 insert_live_var(&mut current, desired);
                 current.extend(aliased_vars.iter().cloned());
             }
+            TackyInstr::InlineAsm(asm) => {
+                for val in asm.written_vals() {
+                    remove_live_var(&mut current, val);
+                }
+                for val in asm.read_vals() {
+                    insert_live_var(&mut current, val);
+                }
+                // The template may read any addressable object.
+                current.extend(aliased_vars.iter().cloned());
+            }
             _ => {
                 if let Some(d) = get_instr_dst(instr_ref) {
                     current.remove(d);
@@ -1423,6 +1434,7 @@ fn is_unknown_memory_write(instr: &TackyInstr) -> bool {
     matches!(
         instr,
         TackyInstr::FunCall { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
             | TackyInstr::AtomicFence
             | TackyInstr::AtomicFetch { .. }
@@ -1446,6 +1458,7 @@ fn is_dead_store(
     if matches!(
         instr,
         TackyInstr::FunCall { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
             | TackyInstr::AtomicFence
             | TackyInstr::AtomicFetch { .. }

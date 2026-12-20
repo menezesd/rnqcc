@@ -1254,11 +1254,18 @@ fn ordered_cli_macros(matches: &clap::ArgMatches) -> Vec<preprocess_driver::CliM
         if let (Some(values), Some(indices)) =
             (matches.get_many::<String>(id), matches.indices_of(id))
         {
-            ordered.extend(indices.zip(values).map(|(index, value)| (index, make(value.clone()))));
+            ordered.extend(
+                indices
+                    .zip(values)
+                    .map(|(index, value)| (index, make(value.clone()))),
+            );
         }
     }
     ordered.sort_by_key(|(index, _)| *index);
-    ordered.into_iter().map(|(_, cli_macro)| cli_macro).collect()
+    ordered
+        .into_iter()
+        .map(|(_, cli_macro)| cli_macro)
+        .collect()
 }
 
 /// Environment variable recording how many rnqcc processes are on the current
@@ -1297,7 +1304,9 @@ pub fn forward_nested_driver_invocation() -> Option<i32> {
         return None;
     }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let status = std::process::Command::new(DEFAULT_DRIVER).args(&args).status();
+    let status = std::process::Command::new(DEFAULT_DRIVER)
+        .args(&args)
+        .status();
     Some(match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(err) => {
@@ -1899,9 +1908,15 @@ fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
     let query = texts.iter().find(|text| {
         matches!(
             **text,
-            "-dumpversion" | "-dumpfullversion" | "-dumpmachine" | "-print-search-dirs"
-                | "-print-libgcc-file-name" | "-print-multi-os-directory"
-                | "-print-multi-directory" | "-print-multi-lib" | "-print-sysroot"
+            "-dumpversion"
+                | "-dumpfullversion"
+                | "-dumpmachine"
+                | "-print-search-dirs"
+                | "-print-libgcc-file-name"
+                | "-print-multi-os-directory"
+                | "-print-multi-directory"
+                | "-print-multi-lib"
+                | "-print-sysroot"
         ) || text.starts_with("-print-prog-name=")
             || text.starts_with("-print-file-name=")
     })?;

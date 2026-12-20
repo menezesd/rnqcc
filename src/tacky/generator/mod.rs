@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::tacky::{TackyOutput, TackyResult};
 use indexmap::IndexMap;
 
+mod lower_asm;
 mod lower_expr;
 mod lower_init;
 mod static_eval;
@@ -5210,6 +5211,7 @@ impl TackyGen {
             | Statement::Break(_)
             | Statement::Continue(_)
             | Statement::Goto(_)
+            | Statement::InlineAsm(_)
             | Statement::Null => false,
             Statement::If(cond, then_stmt, else_stmt) => {
                 Self::exp_contains_va_arg_pack(cond)

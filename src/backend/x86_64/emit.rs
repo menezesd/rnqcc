@@ -92,6 +92,118 @@ fn reg_name(reg: &Reg, t: AsmType) -> io::Result<&'static str> {
     }
 }
 
+fn inline_asm_operand_text(
+    arg: &crate::backend::common::InlineAsmArg,
+    modifier: Option<char>,
+) -> io::Result<String> {
+    use crate::backend::common::InlineAsmArg;
+    let sized_reg = |reg: Reg, ty: AsmType| -> io::Result<String> {
+        if modifier == Some('h') {
+            return match reg {
+                Reg::AX => Ok("%ah".to_string()),
+                Reg::BX => Ok("%bh".to_string()),
+                Reg::CX => Ok("%ch".to_string()),
+                Reg::DX => Ok("%dh".to_string()),
+                _ => invalid_input("inline asm %h modifier needs register a, b, c, or d"),
+            };
+        }
+        let ty = match modifier {
+            Some('b') => AsmType::Byte,
+            Some('w') => AsmType::Word,
+            Some('k') => AsmType::Longword,
+            Some('q') => AsmType::Quadword,
+            None => ty,
+            Some(other) => {
+                return invalid_input(format!(
+                    "unsupported inline asm modifier '%{other}' for a register"
+                ))
+            }
+        };
+        Ok(reg_name(&reg, ty)?.to_string())
+    };
+    match arg {
+        InlineAsmArg::Reg(reg, ty) => sized_reg(*reg, *ty),
+        InlineAsmArg::X86Rbx { ty, .. } => sized_reg(Reg::BX, *ty),
+        InlineAsmArg::Xmm(reg, _) => Ok(xmm_name(reg).to_string()),
+        InlineAsmArg::Mem(reg) => Ok(format!("({})", reg_name(reg, AsmType::Quadword)?)),
+        InlineAsmArg::Imm(value) => Ok(match modifier {
+            Some('c' | 'P' | 'p') => value.to_string(),
+            _ => format!("${value}"),
+        }),
+    }
+}
+
+fn emit_inline_asm(
+    w: &mut dyn Write,
+    asm: &crate::backend::common::InlineAsmInstr,
+) -> io::Result<()> {
+    use crate::backend::common::{
+        next_inline_asm_id, parse_inline_asm_template, InlineAsmArg, TemplatePiece,
+    };
+    let mut saved: Vec<String> = asm.saved_clobbers.clone();
+    let uses_rbx = asm
+        .args
+        .iter()
+        .any(|arg| matches!(arg, InlineAsmArg::X86Rbx { .. }));
+    if uses_rbx && !saved.iter().any(|name| name == "rbx") {
+        saved.push("rbx".to_string());
+    }
+    for name in &saved {
+        writeln!(w, "\tpushq %{name}")?;
+    }
+    for arg in &asm.args {
+        if let InlineAsmArg::X86Rbx {
+            scratch,
+            input: true,
+            ..
+        } = arg
+        {
+            writeln!(w, "\tmovq {}, %rbx", reg_name(scratch, AsmType::Quadword)?)?;
+        }
+    }
+    let mut text = String::new();
+    if asm.basic {
+        text.push_str(&asm.template);
+    } else {
+        let pieces =
+            parse_inline_asm_template(&asm.template, &asm.names).map_err(std::io::Error::other)?;
+        let id = next_inline_asm_id();
+        for piece in pieces {
+            match piece {
+                TemplatePiece::Text(chunk) => text.push_str(chunk),
+                TemplatePiece::UniqueId => text.push_str(&id.to_string()),
+                TemplatePiece::Operand { modifier, index } => {
+                    text.push_str(&inline_asm_operand_text(&asm.args[index], modifier)?)
+                }
+            }
+        }
+    }
+    for line in text.split(['\n', ';']) {
+        let line = line.trim();
+        if !line.is_empty() {
+            writeln!(w, "\t{line}")?;
+        }
+    }
+    let mut copied_rbx = false;
+    for arg in &asm.args {
+        if let InlineAsmArg::X86Rbx {
+            scratch,
+            output: true,
+            ..
+        } = arg
+        {
+            if !copied_rbx {
+                writeln!(w, "\tmovq %rbx, {}", reg_name(scratch, AsmType::Quadword)?)?;
+                copied_rbx = true;
+            }
+        }
+    }
+    for name in saved.iter().rev() {
+        writeln!(w, "\tpopq %{name}")?;
+    }
+    Ok(())
+}
+
 fn xmm_name(reg: &XmmReg) -> &'static str {
     match reg {
         XmmReg::XMM0 => "%xmm0",
@@ -1251,6 +1363,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
             writeln!(w, "\tmovb ${}, %al", count)
         }
         AsmInstr::AtomicFence => writeln!(w, "\tmfence"),
+        AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm),
         AsmInstr::Jmp(label) => writeln!(w, "\tjmp .L{}", label),
         AsmInstr::NonlocalJmp(label) => {
             writeln!(w, "\tmovq %rbp, %rsp")?;
@@ -1438,7 +1551,8 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
 fn x86_reads_flags(instr: &AsmInstr) -> bool {
     matches!(
         instr,
-        AsmInstr::SetCC(..)
+        AsmInstr::InlineAsm(..)
+            | AsmInstr::SetCC(..)
             | AsmInstr::JmpCC(..)
             | AsmInstr::Binary(
                 _,

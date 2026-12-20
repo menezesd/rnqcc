@@ -37,6 +37,9 @@ pub struct Lexer {
     line_starts: Vec<usize>,
     line_map: Option<Vec<SourceLineMapping>>,
     pending_tokens: VecDeque<Token>,
+    /// True right after `;`, `{`, `}`, or `:` (or at the start of input),
+    /// where a basic `asm("...")` is a statement rather than an asm label.
+    at_statement_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +183,7 @@ impl Lexer {
             line_starts,
             line_map: None,
             pending_tokens: VecDeque::new(),
+            at_statement_start: true,
         }
     }
 
@@ -192,6 +196,7 @@ impl Lexer {
             line_starts,
             line_map: Some(line_map),
             pending_tokens: VecDeque::new(),
+            at_statement_start: true,
         }
     }
 
@@ -1420,6 +1425,7 @@ impl Lexer {
                     self.skip_whitespace_and_comments()?;
                 }
                 if self.peek() == Some('(') {
+                    let open_paren = self.pos;
                     let mut depth = 0;
                     let asm_start = self.pos + 1;
                     loop {
@@ -1439,7 +1445,7 @@ impl Lexer {
                     let text: String = self.chars[asm_start..asm_end].iter().collect();
                     let (nonempty_template, extended) = Self::asm_template_properties(&text);
                     if asm_goto && nonempty_template {
-                        return Err("unsupported executable inline assembly".to_string());
+                        return Err("unsupported inline assembly: asm goto".to_string());
                     }
                     if let Some(tokens) = Self::asm_x87_math_tokens(&text) {
                         let mut tokens = VecDeque::from(tokens);
@@ -1459,8 +1465,13 @@ impl Lexer {
                         self.pending_tokens.extend(tokens);
                         return Ok(first);
                     }
-                    if nonempty_template && (extended || asm_volatile) {
-                        return Err("unsupported executable inline assembly".to_string());
+                    if nonempty_template && (extended || asm_volatile || self.at_statement_start) {
+                        // Re-lex the parenthesized operands as ordinary tokens.
+                        self.pos = open_paren;
+                        return Ok(Token::AsmStatement {
+                            volatile: asm_volatile,
+                            goto: asm_goto,
+                        });
                     }
                 }
                 Token::Skip
@@ -1791,6 +1802,10 @@ impl Lexer {
             self.skip_whitespace_and_comments()?;
             let start = self.pos;
             if let Some(tok) = self.pending_tokens.pop_front() {
+                self.at_statement_start = matches!(
+                    tok,
+                    Token::Semicolon | Token::OpenBrace | Token::CloseBrace | Token::Colon
+                );
                 tokens.push(SpannedToken {
                     token: tok,
                     span: self.span_for_offsets(start, start),
@@ -2036,6 +2051,10 @@ impl Lexer {
 
             // Filter out ignored annotations and extensions.
             if tok != Token::Skip {
+                self.at_statement_start = matches!(
+                    tok,
+                    Token::Semicolon | Token::OpenBrace | Token::CloseBrace | Token::Colon
+                );
                 tokens.push(SpannedToken {
                     token: tok,
                     span: self.span_for_offsets(start, self.pos),
@@ -2296,16 +2315,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_executable_asm_but_accepts_symbol_annotations() -> Result<(), String> {
+    fn lexes_executable_asm_as_statements_and_keeps_symbol_annotations() -> Result<(), String> {
         for source in [
             "void f(void) { asm volatile(\"nop\"); }",
             "void f(int x) { asm(\"add %0, %0, #1\" : \"+r\"(x)); }",
-            "void f(void) { asm goto(\"b %l0\" : : : : label); label:; }",
+            "void f(void) { asm(\"nop\"); }",
         ] {
-            let error = lex(source).expect_err("unsupported executable asm was accepted");
-            assert!(error.contains("unsupported"), "{error}");
+            let tokens = lex(source)?;
+            assert!(
+                tokens
+                    .iter()
+                    .any(|token| matches!(token, Token::AsmStatement { .. })),
+                "{source}"
+            );
         }
-        lex("extern int renamed(void) asm(\"_renamed\"); void f(void) { asm(\"\" ::: \"memory\"); }")?;
+        let error = lex("void f(void) { asm goto(\"b %l0\" : : : : label); label:; }")
+            .expect_err("asm goto was accepted");
+        assert!(error.contains("unsupported"), "{error}");
+        let tokens = lex(
+            "extern int renamed(void) asm(\"_renamed\"); void f(void) { asm(\"\" ::: \"memory\"); }",
+        )?;
+        assert!(!tokens
+            .iter()
+            .any(|token| matches!(token, Token::AsmStatement { .. })));
         Ok(())
     }
 

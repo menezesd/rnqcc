@@ -266,6 +266,8 @@ fn asm_operands_have_pseudo(operands: &[&AsmOperand]) -> bool {
 
 fn asm_instr_has_pseudo(instr: &AsmInstr) -> bool {
     match instr {
+        // Inline asm operands are always assigned hard registers.
+        AsmInstr::InlineAsm(_) => false,
         AsmInstr::Mov(_, src, dst)
         | AsmInstr::Movsx(_, _, src, dst)
         | AsmInstr::MovZeroExtend(_, _, src, dst)

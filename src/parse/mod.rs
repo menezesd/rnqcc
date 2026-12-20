@@ -2739,6 +2739,12 @@ impl Parser {
         let mut gnu_inline_internal: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         while self.peek().is_some() {
+            if matches!(self.peek(), Some(Token::AsmStatement { .. })) {
+                // File-scope asm (`asm(".symver ...")`) has no effect on
+                // the generated code here; parse and drop it.
+                self.parse_asm_statement()?;
+                continue;
+            }
             let mut decl = self.parse_declaration()?;
             // GNU `extern inline` + `gnu_inline` provides an inline body only
             // and never an external definition (SDK headers define libc's ctype

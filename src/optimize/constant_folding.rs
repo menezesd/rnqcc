@@ -305,6 +305,7 @@ fn is_constant_folding_barrier(instr: &TackyInstr) -> bool {
     matches!(
         instr,
         TackyInstr::FunCall { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
             | TackyInstr::AtomicFence
             | TackyInstr::AtomicFetch { .. }

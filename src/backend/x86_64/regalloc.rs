@@ -334,6 +334,23 @@ fn reg_effects(used: Vec<RegId>, updated: Vec<RegId>) -> RegEffects {
 
 fn find_used_and_updated_with_profile(instr: &AsmInstr, profile: &RegAllocProfile) -> RegEffects {
     match instr {
+        // Inline asm reads its input registers and, like a call, may clobber
+        // every caller-saved register (its operands are drawn from them).
+        AsmInstr::InlineAsm(asm) => {
+            let mut used = Vec::with_capacity(asm.reads.len());
+            for read in &asm.reads {
+                push_operand_reads(&mut used, read);
+            }
+            let mut updated = Vec::with_capacity(
+                asm.writes.len() + profile.caller_saved_gp.len() + profile.caller_saved_xmm.len(),
+            );
+            for write in &asm.writes {
+                push_operand_writes(&mut updated, write);
+            }
+            updated.extend(profile.caller_saved_gp.iter().map(|reg| RegId::Gp(*reg)));
+            updated.extend(profile.caller_saved_xmm.iter().map(|reg| RegId::Xmm(*reg)));
+            reg_effects(used, updated)
+        }
         AsmInstr::Mov(_, src, dst) => {
             let mut used = Vec::with_capacity(3);
             push_operand_reads(&mut used, src);

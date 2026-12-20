@@ -55,6 +55,102 @@ fn reg_name(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
     }
 }
 
+fn xmm_number(reg: XmmReg) -> u8 {
+    reg as u8
+}
+
+fn inline_asm_operand_text(
+    arg: &crate::backend::common::InlineAsmArg,
+    modifier: Option<char>,
+) -> io::Result<String> {
+    use crate::backend::common::InlineAsmArg;
+    Ok(match arg {
+        InlineAsmArg::Reg(reg, ty) => {
+            let ty = match modifier {
+                Some('w') => AsmType::Longword,
+                Some('x') => AsmType::Quadword,
+                None => match ty {
+                    AsmType::Quadword => AsmType::Quadword,
+                    _ => AsmType::Longword,
+                },
+                Some(other) => {
+                    return invalid_input(format!(
+                        "unsupported inline asm modifier '%{other}' for a general register"
+                    ))
+                }
+            };
+            reg_name(*reg, ty)?.to_string()
+        }
+        InlineAsmArg::Xmm(reg, ty) => {
+            let prefix = match modifier {
+                Some(letter @ ('b' | 'h' | 's' | 'd' | 'q' | 'v')) => letter,
+                None => {
+                    if *ty == AsmType::Float {
+                        's'
+                    } else {
+                        'd'
+                    }
+                }
+                Some(other) => {
+                    return invalid_input(format!(
+                        "unsupported inline asm modifier '%{other}' for an FP register"
+                    ))
+                }
+            };
+            format!("{prefix}{}", xmm_number(*reg))
+        }
+        InlineAsmArg::Mem(reg) => format!("[{}]", reg_name(*reg, AsmType::Quadword)?),
+        InlineAsmArg::Imm(value) => match modifier {
+            None | Some('c') => value.to_string(),
+            Some(other) => {
+                return invalid_input(format!(
+                    "unsupported inline asm modifier '%{other}' for an immediate"
+                ))
+            }
+        },
+        InlineAsmArg::X86Rbx { .. } => {
+            return invalid_input("x86-64 register constraint used on AArch64")
+        }
+    })
+}
+
+fn emit_inline_asm(
+    w: &mut dyn Write,
+    asm: &crate::backend::common::InlineAsmInstr,
+) -> io::Result<()> {
+    use crate::backend::common::{next_inline_asm_id, parse_inline_asm_template, TemplatePiece};
+    for saved in &asm.saved_clobbers {
+        writeln!(w, "\tstr {saved}, [sp, #-16]!")?;
+    }
+    let mut text = String::new();
+    if asm.basic {
+        text.push_str(&asm.template);
+    } else {
+        let pieces =
+            parse_inline_asm_template(&asm.template, &asm.names).map_err(std::io::Error::other)?;
+        let id = next_inline_asm_id();
+        for piece in pieces {
+            match piece {
+                TemplatePiece::Text(chunk) => text.push_str(chunk),
+                TemplatePiece::UniqueId => text.push_str(&id.to_string()),
+                TemplatePiece::Operand { modifier, index } => {
+                    text.push_str(&inline_asm_operand_text(&asm.args[index], modifier)?)
+                }
+            }
+        }
+    }
+    for line in text.split(['\n', ';']) {
+        let line = line.trim();
+        if !line.is_empty() {
+            writeln!(w, "\t{line}")?;
+        }
+    }
+    for saved in asm.saved_clobbers.iter().rev() {
+        writeln!(w, "\tldr {saved}, [sp], #16")?;
+    }
+    Ok(())
+}
+
 fn fp_name(reg: XmmReg) -> &'static str {
     match reg {
         XmmReg::XMM0 => "d0",
@@ -2717,6 +2813,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             dst_offset,
         } => emit_store_large_local_base(w, *base_offset, *dst_offset),
         AsmInstr::AtomicFence => writeln!(w, "\tdmb ish"),
+        AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm),
         AsmInstr::AllocateStack(bytes) if *bytes > 0 => emit_stack_pointer_adjust(w, "sub", *bytes),
         AsmInstr::DeallocateStack(bytes) if *bytes > 0 => {
             emit_stack_pointer_adjust(w, "add", *bytes)

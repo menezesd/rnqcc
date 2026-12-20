@@ -427,6 +427,7 @@ fn is_memory_write(instr: &TackyInstr) -> bool {
     matches!(
         instr,
         TackyInstr::FunCall { .. }
+            | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
             | TackyInstr::CopyToOffset { .. }
             | TackyInstr::CopyStruct { .. }

@@ -1045,6 +1045,85 @@ struct InstructionContext<'a> {
     va_start_stack_offset: i32,
 }
 
+/// Caller-saved registers given to inline asm operands.
+const X86_INLINE_ASM_GP_POOL: [Reg; 9] = [
+    Reg::SI,
+    Reg::DI,
+    Reg::R8,
+    Reg::R9,
+    Reg::CX,
+    Reg::DX,
+    Reg::AX,
+    Reg::R10,
+    Reg::R11,
+];
+const X86_INLINE_ASM_FP_POOL: [XmmReg; 14] = [
+    XmmReg::XMM0,
+    XmmReg::XMM1,
+    XmmReg::XMM2,
+    XmmReg::XMM3,
+    XmmReg::XMM4,
+    XmmReg::XMM5,
+    XmmReg::XMM6,
+    XmmReg::XMM7,
+    XmmReg::XMM8,
+    XmmReg::XMM9,
+    XmmReg::XMM10,
+    XmmReg::XMM11,
+    XmmReg::XMM12,
+    XmmReg::XMM13,
+];
+
+fn x86_inline_asm_clobber(name: &str) -> Result<crate::backend::common::ClobberedRegister, String> {
+    use crate::backend::common::ClobberedRegister;
+    let lower = name.to_ascii_lowercase();
+    let gp = |reg| Ok(ClobberedRegister::Gp(reg));
+    match lower.as_str() {
+        "rax" | "eax" | "ax" | "al" | "ah" => gp(Reg::AX),
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => gp(Reg::CX),
+        "rdx" | "edx" | "dx" | "dl" | "dh" => gp(Reg::DX),
+        "rsi" | "esi" | "si" | "sil" => gp(Reg::SI),
+        "rdi" | "edi" | "di" | "dil" => gp(Reg::DI),
+        "rbx" | "ebx" | "bx" | "bl" | "bh" => Ok(ClobberedRegister::Saved("rbx".to_string())),
+        "rbp" | "ebp" | "bp" => Ok(ClobberedRegister::Saved("rbp".to_string())),
+        "rsp" | "esp" | "sp" | "st" | "fpcr" | "mxcsr" => Ok(ClobberedRegister::Ignore),
+        _ => {
+            let digits = lower.trim_start_matches('r');
+            let digits = digits.trim_end_matches(['d', 'w', 'b']);
+            if lower.starts_with('r') {
+                if let Ok(number) = digits.parse::<u32>() {
+                    return match number {
+                        8 => gp(Reg::R8),
+                        9 => gp(Reg::R9),
+                        10 => gp(Reg::R10),
+                        11 => gp(Reg::R11),
+                        12..=15 => Ok(ClobberedRegister::Saved(format!("r{number}"))),
+                        _ => Err(format!(
+                            "unknown register '{name}' in inline asm clobber list"
+                        )),
+                    };
+                }
+            }
+            for prefix in ["xmm", "ymm", "zmm"] {
+                if let Some(number) = lower.strip_prefix(prefix) {
+                    if let Ok(number) = number.parse::<usize>() {
+                        return Ok(X86_INLINE_ASM_FP_POOL
+                            .get(number)
+                            .map(|reg| ClobberedRegister::Xmm(*reg))
+                            .unwrap_or(ClobberedRegister::Ignore));
+                    }
+                }
+            }
+            if lower.starts_with("st(") {
+                return Ok(ClobberedRegister::Ignore);
+            }
+            Err(format!(
+                "unknown register '{name}' in inline asm clobber list"
+            ))
+        }
+    }
+}
+
 fn pseudo_mem_offset(offset: i64, extra: i64) -> Result<i32, String> {
     offset
         .checked_add(extra)
@@ -1070,6 +1149,21 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
         }
         TackyInstr::AtomicFence => {
             out.push(AsmInstr::AtomicFence);
+        }
+        TackyInstr::InlineAsm(asm) => {
+            let target = crate::backend::common::InlineAsmTarget {
+                gp_pool: &X86_INLINE_ASM_GP_POOL,
+                fp_pool: &X86_INLINE_ASM_FP_POOL,
+                is_x86: true,
+                clobber: &x86_inline_asm_clobber,
+            };
+            crate::backend::common::lower_inline_asm(
+                asm,
+                &target,
+                &mut |val| Ok(convert_val(val)),
+                &mut |val| Ok(val_type(val, types)),
+                out,
+            )?;
         }
         TackyInstr::AtomicFetch {
             op,

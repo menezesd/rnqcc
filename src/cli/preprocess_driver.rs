@@ -3372,6 +3372,9 @@ pub struct InternalPreprocessContext<'a> {
     saved_macros: &'a mut HashMap<String, Vec<Option<MacroDef>>>,
     token_macro_cache: preprocess::macro_expand::MacroTable,
     token_macro_cache_dirty: bool,
+    /// Macros (re)defined or undefined since the cache was last synced; only
+    /// these are re-lexed unless the whole cache is dirty.
+    token_macro_cache_stale: Vec<String>,
     pragma_pack_stack: &'a mut Vec<Option<usize>>,
     pragma_pack_alignment: &'a mut Option<usize>,
     include_paths: &'a IncludePaths,
@@ -3387,6 +3390,21 @@ pub struct InternalPreprocessContext<'a> {
 impl InternalPreprocessContext<'_> {
     fn invalidate_token_macro_cache(&mut self) {
         self.token_macro_cache_dirty = true;
+        self.token_macro_cache_stale.clear();
+    }
+
+    /// Record that one macro changed; cheaper than invalidating everything.
+    fn invalidate_token_macro(&mut self, name: &str) {
+        // RNQCC_INTERNAL_CPP_FULL_MACRO_REBUILD restores whole-table rebuilds
+        // to cross-check the incremental cache.
+        static FULL_REBUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FULL_REBUILD
+            .get_or_init(|| std::env::var_os("RNQCC_INTERNAL_CPP_FULL_MACRO_REBUILD").is_some())
+        {
+            self.invalidate_token_macro_cache();
+        } else if !self.token_macro_cache_dirty {
+            self.token_macro_cache_stale.push(name.to_string());
+        }
     }
 
     fn token_macro_table(
@@ -3399,6 +3417,19 @@ impl InternalPreprocessContext<'_> {
             }
             self.token_macro_cache = token_macro_table(macros)?;
             self.token_macro_cache_dirty = false;
+            self.token_macro_cache_stale.clear();
+        } else if !self.token_macro_cache_stale.is_empty() {
+            for name in std::mem::take(&mut self.token_macro_cache_stale) {
+                match macros.get(&name) {
+                    Some(def) => {
+                        let def = string_macro_def_to_token(def)?;
+                        self.token_macro_cache.insert(name, def);
+                    }
+                    None => {
+                        self.token_macro_cache.remove(&name);
+                    }
+                }
+            }
         } else if let Some(stats) = self.stats.as_mut() {
             stats.token_macro_cache_hits += 1;
         }
@@ -3614,6 +3645,7 @@ pub fn handle_internal_pragma(
             return Err(format!("malformed #pragma pop_macro: {}", pragma));
         };
         if let Some(saved) = context.saved_macros.get_mut(&name).and_then(Vec::pop) {
+            context.invalidate_token_macro(&name);
             match saved {
                 Some(def) => {
                     macros.insert(name, def);
@@ -3622,7 +3654,6 @@ pub fn handle_internal_pragma(
                     macros.remove(&name);
                 }
             }
-            context.invalidate_token_macro_cache();
         }
     } else if pragma.trim().starts_with("pack") {
         let Some(action) = parse_pragma_pack(pragma) else {
@@ -6207,12 +6238,12 @@ pub fn internal_preprocess_source(
                                         format!("warning: macro {} redefined", name),
                                     )
                                 );
+                                context.invalidate_token_macro(&name);
                                 macros.insert(name, new_def);
-                                context.invalidate_token_macro_cache();
                             }
                         } else {
+                            context.invalidate_token_macro(&name);
                             macros.insert(name, new_def);
-                            context.invalidate_token_macro_cache();
                         }
                         continue;
                     }
@@ -6228,7 +6259,7 @@ pub fn internal_preprocess_source(
                             ));
                         }
                         macros.remove(name.trim());
-                        context.invalidate_token_macro_cache();
+                        context.invalidate_token_macro(name.trim());
                         continue;
                     }
                     Directive::Error { tokens } => {
@@ -6449,6 +6480,7 @@ pub fn internal_preprocess(
         saved_macros: &mut saved_macros,
         token_macro_cache: preprocess::macro_expand::MacroTable::new(),
         token_macro_cache_dirty: true,
+        token_macro_cache_stale: Vec::new(),
         pragma_pack_stack: &mut pragma_pack_stack,
         pragma_pack_alignment: &mut pragma_pack_alignment,
         include_paths: &effective_include_paths,
@@ -7011,6 +7043,7 @@ mod tests {
             saved_macros: &mut saved_macros,
             token_macro_cache: preprocess::macro_expand::MacroTable::new(),
             token_macro_cache_dirty: true,
+            token_macro_cache_stale: Vec::new(),
             pragma_pack_stack: &mut pragma_pack_stack,
             pragma_pack_alignment: &mut pragma_pack_alignment,
             include_paths: &include_paths,
@@ -7127,6 +7160,7 @@ mod tests {
             saved_macros: &mut saved_macros,
             token_macro_cache: preprocess::macro_expand::MacroTable::new(),
             token_macro_cache_dirty: true,
+            token_macro_cache_stale: Vec::new(),
             pragma_pack_stack: &mut pragma_pack_stack,
             pragma_pack_alignment: &mut pragma_pack_alignment,
             include_paths: &include_paths,
@@ -7165,6 +7199,7 @@ mod tests {
             saved_macros: &mut saved_macros,
             token_macro_cache: preprocess::macro_expand::MacroTable::new(),
             token_macro_cache_dirty: true,
+            token_macro_cache_stale: Vec::new(),
             pragma_pack_stack: &mut pragma_pack_stack,
             pragma_pack_alignment: &mut pragma_pack_alignment,
             include_paths: &include_paths,

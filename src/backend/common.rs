@@ -633,11 +633,18 @@ pub fn lower_inline_asm(
             }
             let is_float = matches!(ty, AsmType::Float | AsmType::Double);
             match operand.kind {
+                // An integer in an FP/SIMD register (AArch64 `w` for `pmull`):
+                // move its bits as a same-width floating value.
                 TackyAsmOperandKind::Fp if !is_float => {
-                    return Err(
-                        "inline asm floating-point register operand needs a float or double value"
-                            .to_string(),
-                    )
+                    types[index] = Some(match ty {
+                        AsmType::Quadword => AsmType::Double,
+                        AsmType::Longword => AsmType::Float,
+                        _ => {
+                            return Err("inline asm FP register operand must be 32 or 64 bits wide"
+                                .to_string())
+                        }
+                    });
+                    continue;
                 }
                 TackyAsmOperandKind::Reg { .. } if is_float => {
                     return Err(

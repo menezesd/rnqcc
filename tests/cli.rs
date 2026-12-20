@@ -26023,6 +26023,9 @@ int main(void) {
     unsigned u = 1;
     __asm__("lsl %w0, %w0, %w1" : "=r"(u) : "r"(5), "0"(u));
     if (u != 32) return 11;
+    uint64_t a = 0x5, b = 0x3, r;
+    __asm__("pmull %0.1q, %1.1d, %2.1d" : "=w"(r) : "w"(a), "w"(b));
+    if (r != 0xf) return 12;
     return 0;
 }
 "#;
@@ -26139,6 +26142,32 @@ fn omits_unreferenced_static_inline_functions() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn applies_pragma_pack_when_compiling_preprocessed_input() {
+    let src = TempPath::new("pragma-pack-input", "i");
+    let exe = TempPath::new("pragma-pack-input", "bin");
+    let text = "#pragma pack(push, 4)\n\
+        struct trailer { int a; long b; int c; };\n\
+        #pragma pack(pop)\n\
+        _Static_assert(sizeof(struct trailer) == 16, \"packed\");\n\
+        int main(void) { return sizeof(struct trailer) == 16 ? 0 : 1; }\n";
+    std::fs::write(src.path(), text).unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(exe.path())
+        .arg(src.path())
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(
+        std::fs::read_to_string(src.path()).unwrap(),
+        text,
+        "input was modified"
+    );
+    let status = Command::new(exe.path()).status().expect("failed to run");
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]

@@ -1082,17 +1082,27 @@ pub struct CompileInvocation<'a> {
 }
 
 pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
-    // Temp files from an external preprocessor still carry `#pragma pack`.
-    if invocation.cleanup_preprocessed {
-        if let Ok(text) = std::fs::read_to_string(invocation.preprocessed_src) {
-            let packed = apply_pragma_pack_to_preprocessed_text(&text)?;
-            if packed != text {
-                std::fs::write(invocation.preprocessed_src, packed).map_err(|err| {
-                    format!("could not rewrite {}: {}", invocation.preprocessed_src, err)
-                })?;
+    // External preprocessors leave `#pragma pack` in their output. Generated
+    // temp files are rewritten in place; a user-supplied `.i` is rewritten
+    // into a temporary copy so the input file is left untouched.
+    let mut source = invocation.preprocessed_src.to_string();
+    let mut packed_copy = false;
+    if let Ok(text) = std::fs::read_to_string(invocation.preprocessed_src) {
+        let packed = apply_pragma_pack_to_preprocessed_text(&text)?;
+        if packed != text {
+            if !invocation.cleanup_preprocessed {
+                source = temp_path_for(invocation.preprocessed_src, 0, "i")?;
+                packed_copy = true;
             }
+            std::fs::write(&source, packed)
+                .map_err(|err| format!("could not rewrite {}: {}", source, err))?;
         }
     }
+    let invocation = CompileInvocation {
+        preprocessed_src: &source,
+        cleanup_preprocessed: invocation.cleanup_preprocessed || packed_copy,
+        ..invocation
+    };
     let compile_outcome = compile::compile(
         invocation.stage,
         invocation.preprocessed_src,

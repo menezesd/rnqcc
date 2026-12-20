@@ -129,12 +129,23 @@ fn emit_inline_asm(
         let pieces =
             parse_inline_asm_template(&asm.template, &asm.names).map_err(std::io::Error::other)?;
         let id = next_inline_asm_id();
-        for piece in pieces {
+        for (position, piece) in pieces.iter().enumerate() {
             match piece {
                 TemplatePiece::Text(chunk) => text.push_str(chunk),
                 TemplatePiece::UniqueId => text.push_str(&id.to_string()),
                 TemplatePiece::Operand { modifier, index } => {
-                    text.push_str(&inline_asm_operand_text(&asm.args[index], modifier)?)
+                    // `%0.2d` names a vector arrangement: GCC prints `v0`.
+                    let arrangement = matches!(
+                        pieces.get(position + 1),
+                        Some(TemplatePiece::Text(next)) if next.starts_with('.')
+                    );
+                    let modifier = match (modifier, &asm.args[*index]) {
+                        (None, crate::backend::common::InlineAsmArg::Xmm(..)) if arrangement => {
+                            Some('v')
+                        }
+                        _ => *modifier,
+                    };
+                    text.push_str(&inline_asm_operand_text(&asm.args[*index], modifier)?)
                 }
             }
         }
@@ -1239,6 +1250,38 @@ fn emit_mov(
         return emit_mov(w, target, AsmType::Quadword, &src_high, &dst_high);
     }
     match (src, dst) {
+        // Bit-preserving moves between general and FP/SIMD registers (inline
+        // asm operands that keep integers in `w` registers, and vice versa).
+        (AsmOperand::Reg(src_reg), AsmOperand::Xmm(dst_reg))
+            if matches!(ty, AsmType::Float | AsmType::Double) =>
+        {
+            let int_ty = if ty == AsmType::Float {
+                AsmType::Longword
+            } else {
+                AsmType::Quadword
+            };
+            writeln!(
+                w,
+                "\tfmov {}, {}",
+                fp_name_typed(*dst_reg, ty)?,
+                reg_name(*src_reg, int_ty)?
+            )
+        }
+        (AsmOperand::Xmm(src_reg), AsmOperand::Reg(dst_reg))
+            if matches!(ty, AsmType::Float | AsmType::Double) =>
+        {
+            let int_ty = if ty == AsmType::Float {
+                AsmType::Longword
+            } else {
+                AsmType::Quadword
+            };
+            writeln!(
+                w,
+                "\tfmov {}, {}",
+                reg_name(*dst_reg, int_ty)?,
+                fp_name_typed(*src_reg, ty)?
+            )
+        }
         (AsmOperand::Imm(value), AsmOperand::Xmm(reg))
             if matches!(ty, AsmType::Float | AsmType::Double) =>
         {

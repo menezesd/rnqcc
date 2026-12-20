@@ -1221,8 +1221,7 @@ pub struct DriverOptions<'a> {
     include_paths: IncludePaths,
     macro_includes: Vec<PathBuf>,
     forced_includes: Vec<PathBuf>,
-    defines: Vec<String>,
-    undefs: Vec<String>,
+    cli_macros: Vec<preprocess_driver::CliMacro>,
     dumps: compile::DumpOptions,
     warnings: compile::WarningOptions,
     dependency_options: DependencyOptions,
@@ -1242,6 +1241,24 @@ pub struct DriverArtifact {
     src: String,
     path: String,
     generated: bool,
+}
+
+/// Merge `-D` and `-U` values back into command-line order.
+fn ordered_cli_macros(matches: &clap::ArgMatches) -> Vec<preprocess_driver::CliMacro> {
+    use preprocess_driver::CliMacro;
+    let mut ordered: Vec<(usize, CliMacro)> = Vec::new();
+    for (id, make) in [
+        ("define", CliMacro::Define as fn(String) -> CliMacro),
+        ("undefine", CliMacro::Undef as fn(String) -> CliMacro),
+    ] {
+        if let (Some(values), Some(indices)) =
+            (matches.get_many::<String>(id), matches.indices_of(id))
+        {
+            ordered.extend(indices.zip(values).map(|(index, value)| (index, make(value.clone()))));
+        }
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+    ordered.into_iter().map(|(_, cli_macro)| cli_macro).collect()
 }
 
 /// Environment variable recording how many rnqcc processes are on the current
@@ -1269,6 +1286,29 @@ pub fn enter_nesting_level() -> Result<(), String> {
     std::env::set_var(NESTING_ENV, (depth + 1).to_string());
     Ok(())
 }
+
+/// When an rnqcc process runs another rnqcc as its external driver (through
+/// `$CC` naming an opaque wrapper script), the inner process was handed GCC
+/// driver arguments for preprocessing, assembling, or linking. Re-interpreting
+/// them would apply rnqcc's own target macro adjustments a second time, so
+/// forward them unchanged to the default driver and report its exit status.
+pub fn forward_nested_driver_invocation() -> Option<i32> {
+    if !running_nested() {
+        return None;
+    }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let status = std::process::Command::new(DEFAULT_DRIVER).args(&args).status();
+    Some(match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("rnqcc: failed to run {DEFAULT_DRIVER}: {err}");
+            1
+        }
+    })
+}
+
+/// External driver used when neither `--cc` nor a usable `$CC` is given.
+const DEFAULT_DRIVER: &str = "gcc";
 
 /// True when this rnqcc was started (directly or through wrappers) by another
 /// rnqcc acting as a driver: `$CC` must then not be trusted as a driver because
@@ -1443,8 +1483,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         include_paths,
         macro_includes,
         forced_includes,
-        defines,
-        undefs,
+        cli_macros,
         dumps,
         warnings,
         dependency_options,
@@ -1564,8 +1603,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             include_paths: &include_paths,
             macro_includes: &macro_includes,
             forced_includes: &forced_includes,
-            defines: &defines,
-            undefs: &undefs,
+            cli_macros: &cli_macros,
             target: &target,
             dependency_options: &dependency_options,
             dump_macros,
@@ -2380,7 +2418,7 @@ pub fn real_main() -> Result<(), String> {
                 .ok()
                 .filter(|cc| !running_nested() && !cc_refers_to_self(cc))
         })
-        .unwrap_or_else(|| "gcc".to_string());
+        .unwrap_or_else(|| DEFAULT_DRIVER.to_string());
 
     let all_opts = matches.get_flag("optimize");
     let opt_flags = optimize::OptimizationFlags::from_cli(
@@ -2427,14 +2465,7 @@ pub fn real_main() -> Result<(), String> {
         .get_many::<String>("forced_include")
         .map(|values| values.map(PathBuf::from).collect())
         .unwrap_or_default();
-    let defines: Vec<String> = matches
-        .get_many::<String>("define")
-        .map(|values| values.map(|value| value.to_string()).collect())
-        .unwrap_or_default();
-    let undefs: Vec<String> = matches
-        .get_many::<String>("undefine")
-        .map(|values| values.map(|value| value.to_string()).collect())
-        .unwrap_or_default();
+    let cli_macros = ordered_cli_macros(&matches);
     let linker_args: Vec<OsString> = matches
         .get_many::<String>("linker_arg")
         .map(|values| values.map(OsString::from).collect())
@@ -2481,8 +2512,7 @@ pub fn real_main() -> Result<(), String> {
         include_paths,
         macro_includes,
         forced_includes,
-        defines,
-        undefs,
+        cli_macros,
         dumps,
         warnings,
         dependency_options,

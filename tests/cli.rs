@@ -25928,6 +25928,35 @@ fn opaque_cc_wrapper_around_rnqcc_does_not_recurse() {
     let _ = std::fs::remove_file(object);
 }
 
+#[test]
+fn command_line_define_and_undef_apply_in_order() {
+    let source = temp_file("define-undef-order", "c");
+    std::fs::write(&source, "#ifdef X\nint value = X;\n#else\nint value = -1;\n#endif\n")
+        .expect("failed to write source");
+    for internal in [false, true] {
+        for (args, expected) in [
+            (&["-DX=5", "-UX"][..], "int value = -1;"),
+            (&["-UX", "-DX=7"][..], "int value = 7;"),
+            (&["-D", "X=1", "-U", "X", "-DX=9"][..], "int value = 9;"),
+        ] {
+            let mut command = Command::new(rnqcc());
+            if internal {
+                command.arg("--internal-cpp");
+            }
+            let output = command
+                .args(args)
+                .arg("-E")
+                .arg(&source)
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(output.status.success(), "{}", stderr(output));
+            let text = stdout(output);
+            assert!(text.contains(expected), "internal={internal} {args:?}: {text}");
+        }
+    }
+    let _ = std::fs::remove_file(source);
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_unbounded_self_invocation_through_cc_option() {

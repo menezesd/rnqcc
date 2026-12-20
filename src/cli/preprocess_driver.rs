@@ -6207,21 +6207,42 @@ pub fn parse_define_arg(arg: &str) -> Result<(String, MacroDef), String> {
     }
 }
 
+/// A command-line `-D` or `-U`, kept in command-line order: like GCC, a later
+/// `-U NAME` cancels an earlier `-D NAME` and vice versa.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliMacro {
+    Define(String),
+    Undef(String),
+}
+
+impl CliMacro {
+    pub fn driver_args(&self) -> [OsString; 2] {
+        match self {
+            CliMacro::Define(text) => [OsString::from("-D"), OsString::from(text)],
+            CliMacro::Undef(name) => [OsString::from("-U"), OsString::from(name)],
+        }
+    }
+}
+
 pub fn apply_cli_macros(
     macros: &mut HashMap<String, MacroDef>,
-    defines: &[String],
-    undefs: &[String],
+    cli_macros: &[CliMacro],
 ) -> Result<(), String> {
-    for define in defines {
-        let (name, definition) = parse_define_arg(define)?;
-        macros.insert(name, definition);
-    }
-    for name in undefs {
-        if !name.chars().next().is_some_and(is_ident_start) || !name.chars().all(is_ident_continue)
-        {
-            return Err(format!("malformed macro undefinition: -U{}", name));
+    for cli_macro in cli_macros {
+        match cli_macro {
+            CliMacro::Define(define) => {
+                let (name, definition) = parse_define_arg(define)?;
+                macros.insert(name, definition);
+            }
+            CliMacro::Undef(name) => {
+                if !name.chars().next().is_some_and(is_ident_start)
+                    || !name.chars().all(is_ident_continue)
+                {
+                    return Err(format!("malformed macro undefinition: -U{}", name));
+                }
+                macros.remove(name);
+            }
         }
-        macros.remove(name);
     }
     Ok(())
 }
@@ -6233,8 +6254,7 @@ pub struct InternalPreprocessInvocation<'a> {
     include_paths: &'a IncludePaths,
     macro_includes: &'a [PathBuf],
     forced_includes: &'a [PathBuf],
-    defines: &'a [String],
-    undefs: &'a [String],
+    cli_macros: &'a [CliMacro],
     target: &'a Target,
     std_flags: &'a [OsString],
     user_dependencies_only: bool,
@@ -6253,7 +6273,7 @@ pub fn internal_preprocess(
     seed_extended_predefined_macros(&mut macros, invocation.target);
     apply_language_standard(&mut macros, invocation.std_flags);
     apply_optimization_flags(&mut macros, invocation.std_flags);
-    apply_cli_macros(&mut macros, invocation.defines, invocation.undefs)?;
+    apply_cli_macros(&mut macros, invocation.cli_macros)?;
     let mut include_stack = Vec::new();
     let mut once_files = HashSet::new();
     let mut system_header_files = HashSet::new();
@@ -6408,8 +6428,7 @@ pub struct PreprocessInvocation<'a> {
     pub(crate) include_paths: &'a IncludePaths,
     pub(crate) macro_includes: &'a [PathBuf],
     pub(crate) forced_includes: &'a [PathBuf],
-    pub(crate) defines: &'a [String],
-    pub(crate) undefs: &'a [String],
+    pub(crate) cli_macros: &'a [CliMacro],
     pub(crate) target: &'a Target,
     pub(crate) dependency_options: &'a DependencyOptions,
     pub(crate) dump_macros: bool,
@@ -6494,8 +6513,7 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 include_paths: invocation.include_paths,
                 macro_includes: invocation.macro_includes,
                 forced_includes: invocation.forced_includes,
-                defines: invocation.defines,
-                undefs: invocation.undefs,
+                cli_macros: invocation.cli_macros,
                 target: invocation.target,
                 std_flags: invocation.extra_preprocessor_args,
                 user_dependencies_only: invocation.dependency_options.user_only,
@@ -6569,18 +6587,7 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                     args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
                 }
                 args.extend(invocation.extra_preprocessor_args.iter().cloned());
-                args.extend(
-                    invocation
-                        .defines
-                        .iter()
-                        .flat_map(|define| [OsString::from("-D"), OsString::from(define)]),
-                );
-                args.extend(
-                    invocation
-                        .undefs
-                        .iter()
-                        .flat_map(|undef| [OsString::from("-U"), OsString::from(undef)]),
-                );
+                args.extend(invocation.cli_macros.iter().flat_map(CliMacro::driver_args));
                 args.push(OsString::from("-E"));
                 if let Some(path) = &dependency_path {
                     let dep_flag = match (

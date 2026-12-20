@@ -45,6 +45,9 @@ fn main() {
         eprintln!("rnqcc: {err}");
         std::process::exit(1);
     }
+    if let Some(status) = cli::forward_nested_driver_invocation() {
+        std::process::exit(status);
+    }
     let result = std::thread::Builder::new()
         .name("rnqcc-driver".to_string())
         .stack_size(DRIVER_STACK_SIZE)

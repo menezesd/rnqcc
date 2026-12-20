@@ -38,6 +38,26 @@ impl Drop for TempPath {
     }
 }
 
+/// Compile `source` (plus `extra_args`) into an executable, run it, and return
+/// its exit code. Panics with the compiler's stderr if compilation fails.
+fn compile_and_run(name: &str, source: &str, extra_args: &[&str]) -> Option<i32> {
+    let src = TempPath::new(name, "c");
+    let exe = TempPath::new(name, "bin");
+    std::fs::write(src.path(), source).expect("failed to write input");
+    let output = Command::new(rnqcc())
+        .args(extra_args)
+        .arg("-o")
+        .arg(exe.path())
+        .arg(src.path())
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    Command::new(exe.path())
+        .status()
+        .expect("failed to run executable")
+        .code()
+}
+
 fn non_host_target() -> &'static str {
     if cfg!(target_os = "macos") {
         "x86_64-linux"
@@ -25926,6 +25946,31 @@ fn opaque_cc_wrapper_around_rnqcc_does_not_recurse() {
     assert!(object.exists());
     let _ = std::fs::remove_file(script);
     let _ = std::fs::remove_file(object);
+}
+
+#[test]
+fn function_pointer_parameters_keep_struct_return_types() {
+    let source = "typedef struct A { int a; } A;\n\
+        typedef struct B { int b; } B;\n\
+        struct C { int c; };\n\
+        static A ga = {11};\n\
+        static A *make(B *rt) { ga.a += rt->b; return &ga; }\n\
+        static struct C *mk2(struct B *b, int x) { static struct C c; c.c = b->b + x; return &c; }\n\
+        int callit(A *(*func)(B *rt), B *b) { return func(b)->a; }\n\
+        int call2(struct C *(*f)(struct B *, int), struct B *b) { return f(b, 5)->c; }\n\
+        int oldstyle(f, b) A *(*f)(B *); B *b; { return f(b)->a; }\n\
+        int main(void) {\n\
+            B b = {3};\n\
+            A *(*local)(B *) = make;\n\
+            struct C *(*l2)(struct B *, int) = mk2;\n\
+            if (callit(make, &b) != 14) return 1;\n\
+            if (call2(mk2, &b) != 8) return 2;\n\
+            if (local(&b)->a != 17) return 3;\n\
+            if (l2(&b, 1)->c != 4) return 4;\n\
+            if (oldstyle(make, &b) != 20) return 5;\n\
+            return 0;\n\
+        }\n";
+    assert_eq!(compile_and_run("fnptr-param-struct-return", source, &[]), Some(0));
 }
 
 #[test]

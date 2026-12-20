@@ -1228,13 +1228,16 @@ impl Parser {
             s.pending_flexible_array_bound = false;
             s.param_parse_depth += 1;
             let base = s.parse_type()?;
+            // Capture the base type's typedef/tag before the declarator: a
+            // function-pointer declarator's own parameter list overwrites them.
+            let td_ft = s.last_typedef_full_type.take();
+            let base_struct_tag = s.last_struct_tag.clone();
             // Use abstract declarator parsing (name optional) for params
             let tree = s.parse_declarator_tree_inner(true)?;
             s.consume_declarator_qualifiers()?;
             s.param_parse_depth -= 1;
             s.pending_flexible_array_bound = enclosing_flexible_bound;
             let deprecated_message = s.pending_deprecated_param.take();
-            let td_ft = s.last_typedef_full_type.take();
             let (name, full_type, decl_params) =
                 Self::process_declarator(&tree, base, td_ft.as_ref());
             let full_type = decl_params
@@ -1256,7 +1259,7 @@ impl Parser {
             });
             // Replace Scalar(Struct) with FullType::Struct(tag)
             let full_type = if base == CType::Struct {
-                if let Some(ref tag) = s.last_struct_tag {
+                if let Some(ref tag) = base_struct_tag {
                     Self::replace_scalar_struct(&full_type, tag)
                 } else {
                     full_type
@@ -1316,6 +1319,7 @@ impl Parser {
         while !self.at(&Token::OpenBrace) {
             let (_sc, base_type) = self.parse_specifiers()?;
             let td_ft = self.last_typedef_full_type.take();
+            let base_struct_tag = self.last_struct_tag.clone();
             loop {
                 let decl_tree = self.parse_declarator_tree()?;
                 let (name, full_type, decl_params) =
@@ -1326,7 +1330,7 @@ impl Parser {
                     );
                 }
                 let full_type = if base_type == CType::Struct {
-                    if let Some(ref tag) = self.last_struct_tag {
+                    if let Some(ref tag) = base_struct_tag {
                         Self::replace_scalar_struct(&full_type, tag)
                     } else {
                         full_type

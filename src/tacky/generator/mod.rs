@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 mod lower_asm;
 mod lower_expr;
 mod lower_init;
+mod prune;
 mod static_eval;
 use static_eval::*;
 
@@ -6246,6 +6247,10 @@ pub fn generate_with_target_options_and_warnings(
         }
     }
 
+    // Internal inline definitions (and statics emitted inside them) are only
+    // kept when referenced; see `prune`.
+    let mut prunable_inline_functions: HashSet<String> = HashSet::new();
+    let mut static_owner: HashMap<String, String> = HashMap::new();
     for decl in program.declarations {
         match decl {
             Declaration::FunDecl(fd) => {
@@ -6263,22 +6268,29 @@ pub fn generate_with_target_options_and_warnings(
                 {
                     continue;
                 }
+                let is_inline = fd.is_inline;
                 if let Some(mut tf) = gen
                     .emit_function(fd)
                     .map_err(|err| format!("in function '{fname}': {err}"))?
                 {
                     tf.global = *linkage.get(&fname).unwrap_or(&true);
+                    if is_inline && !tf.global {
+                        prunable_inline_functions.insert(fname.clone());
+                    }
                     top_level.push(TackyTopLevel::Function(tf));
                 }
                 for nested in gen.nested_functions.drain(..) {
+                    static_owner.insert(nested.name.clone(), fname.clone());
                     top_level.push(TackyTopLevel::Function(nested));
                 }
                 for sv in gen.static_vars.drain(..) {
                     global_vars.insert(sv.name.clone());
+                    static_owner.insert(sv.name.clone(), fname.clone());
                     top_level.push(TackyTopLevel::StaticVar(sv));
                 }
                 for sc in gen.static_constants.drain(..) {
                     global_vars.insert(sc.name.clone());
+                    static_owner.insert(sc.name.clone(), fname.clone());
                     top_level.push(TackyTopLevel::StaticConstant(sc));
                 }
                 for ev in gen.extern_vars.drain(..) {
@@ -6382,6 +6394,11 @@ pub fn generate_with_target_options_and_warnings(
         .cloned()
         .collect::<std::collections::HashSet<_>>();
 
+    prune::prune_unreferenced_inline_functions(
+        &mut top_level,
+        &prunable_inline_functions,
+        &static_owner,
+    );
     Ok(TackyOutput {
         program: TackyProgram {
             top_level,

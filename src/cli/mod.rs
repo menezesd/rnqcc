@@ -793,6 +793,39 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
     normalized
 }
 
+/// Whether the last normalized argument is an option still waiting for its
+/// separate value.
+fn previous_option_takes_value(normalized: &[OsString]) -> bool {
+    normalized
+        .last()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| {
+            matches!(
+                arg,
+                "-o" | "-I"
+                    | "-D"
+                    | "-U"
+                    | "-x"
+                    | "-t"
+                    | "--target"
+                    | "--cc"
+                    | "--sysroot"
+                    | "--isysroot"
+                    | "--MF"
+                    | "--MT"
+                    | "--MQ"
+                    | "--linker-arg"
+                    | "--assembler-arg"
+                    | "--Xpreprocessor"
+                    | "--include"
+                    | "--imacros"
+                    | "--iquote"
+                    | "--isystem"
+                    | "--idirafter"
+            )
+        })
+}
+
 pub fn normalize_driver_args<I>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = OsString>,
@@ -925,6 +958,14 @@ where
         if text == "--" {
             normalized.extend_from_slice(&args[index..]);
             break;
+        }
+
+        // Makefiles expand unset variables inside quotes (`"$(EXTRA)"`); GCC
+        // and Clang ignore such an empty argument unless an option takes it
+        // as its value.
+        if text.is_empty() && !previous_option_takes_value(&normalized) {
+            index += 1;
+            continue;
         }
 
         // Compiler drivers permit repeated optimization levels; the last
@@ -2683,6 +2724,18 @@ mod tests {
         assert_eq!(
             normalize(&["-O2", "--", "-O0"]),
             ["--optimize", "--Xpreprocessor", "-O2", "--", "-O0"]
+        );
+    }
+
+    #[test]
+    fn drops_stray_empty_arguments_but_keeps_empty_option_values() {
+        let normalized =
+            normalize_driver_args(["-shared", "-o", "", "a.o", "", "-D", ""].map(OsString::from));
+        assert_eq!(
+            normalized,
+            ["--linker-arg", "-shared", "-o", "", "a.o", "-D", ""]
+                .map(OsString::from)
+                .to_vec()
         );
     }
 

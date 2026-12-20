@@ -26121,6 +26121,27 @@ fn rejects_subscript_and_indirection_of_non_pointers() {
 }
 
 #[test]
+fn omits_unreferenced_static_inline_functions() {
+    // Header-style inline helpers that call symbols the program never links
+    // must not be emitted when unused (GCC and Clang drop them).
+    let source = "extern int missing_symbol(void);\n\
+        static inline int unused_helper(void) { return missing_symbol(); }\n\
+        static inline int chain2(void) { return missing_symbol(); }\n\
+        static inline int chain1(void) { return chain2(); }\n\
+        static inline int used_helper(int x) { static int calls; calls++; return x + calls; }\n\
+        static inline int via_ptr(int x) { return x * 2; }\n\
+        int (*table[])(int) = { via_ptr };\n\
+        int main(void) { return used_helper(1) + table[0](3) - 8; }\n";
+    for args in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("unused-static-inline", source, args),
+            Some(0),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());
@@ -26691,7 +26712,10 @@ fn internal_cpp_exposes_common_predefined_limit_macros() {
     assert!(output.status.success(), "{}", stderr(output));
     let stdout = stdout(output);
     assert!(stdout.contains("signed char signed_byte;"), "{stdout}");
-    assert!(stdout.contains("long unsigned int uintptr_value;"), "{stdout}");
+    assert!(
+        stdout.contains("long unsigned int uintptr_value;"),
+        "{stdout}"
+    );
     assert!(stdout.contains("char *version = \"rnqcc\";"), "{stdout}");
     assert!(stdout.contains("int ok = 32;"), "{stdout}");
 }

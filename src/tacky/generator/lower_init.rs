@@ -4773,7 +4773,10 @@ mod tests {
 /// Error for a static initializer that is not a constant expression, quoting
 /// a bounded rendering of the expression to locate it.
 pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
-    let mut rendered = format!("{exp:?}").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut rendered = format!("{exp:?}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if rendered.len() > 160 {
         let mut cut = 160;
         while !rendered.is_char_boundary(cut) {

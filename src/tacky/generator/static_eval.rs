@@ -279,8 +279,12 @@ pub(super) fn eval_static_integer_constant_exp_with_context(
 /// expressions (`NAN` and `INFINITY` expand to them in system headers).
 pub(super) fn static_floating_builtin(name: &str, args: &[Exp]) -> Option<f64> {
     match name {
-        "__builtin_inf" | "__builtin_inff" | "__builtin_infl" | "__builtin_huge_val"
-        | "__builtin_huge_valf" | "__builtin_huge_vall"
+        "__builtin_inf"
+        | "__builtin_inff"
+        | "__builtin_infl"
+        | "__builtin_huge_val"
+        | "__builtin_huge_valf"
+        | "__builtin_huge_vall"
             if args.is_empty() =>
         {
             Some(f64::INFINITY)

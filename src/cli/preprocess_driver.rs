@@ -5019,7 +5019,11 @@ pub fn aarch64_identity_macros(target: &Target) -> Vec<(&'static str, &'static s
     ];
     if target.os == TargetOs::MacOs {
         // Apple silicon's baseline: LSE atomics are always present.
-        defines.extend([("__arm64", "1"), ("__ARM64_ARCH_8__", "1"), ("__ARM_FEATURE_ATOMICS", "1")]);
+        defines.extend([
+            ("__arm64", "1"),
+            ("__ARM64_ARCH_8__", "1"),
+            ("__ARM_FEATURE_ATOMICS", "1"),
+        ]);
     }
     defines
 }

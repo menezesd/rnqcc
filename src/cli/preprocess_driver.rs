@@ -101,27 +101,16 @@ impl PreprocessorState {
     }
 }
 
-pub fn expand_macros_with_context(
+/// Expand `line` with an already-converted token macro table.
+pub fn expand_macros_with_table(
     line: &str,
-    macros: &HashMap<String, MacroDef>,
-    file: &str,
-    line_number: usize,
-    include_level: usize,
-    state: &mut PreprocessorState,
-) -> Result<String, String> {
-    expand_macros_with_tokens(line, macros, file, line_number, include_level, state)
-}
-
-pub fn expand_macros_with_tokens(
-    line: &str,
-    macros: &HashMap<String, MacroDef>,
+    token_macros: &preprocess::macro_expand::MacroTable,
     file: &str,
     line_number: usize,
     include_level: usize,
     state: &mut PreprocessorState,
 ) -> Result<String, String> {
     let tokens = preprocess::lexer::lex(line)?;
-    let token_macros = token_macro_table(macros)?;
     let mut hooks = LiveMacroExpansionHooks {
         file,
         line_number,
@@ -129,7 +118,7 @@ pub fn expand_macros_with_tokens(
         state,
     };
     let expanded =
-        preprocess::macro_expand::expand_macros_with_hooks(&tokens, &token_macros, &mut hooks)?;
+        preprocess::macro_expand::expand_macros_with_hooks(&tokens, token_macros, &mut hooks)?;
     Ok(preprocess::emit::emit_tokens(&expanded))
 }
 
@@ -532,13 +521,32 @@ pub fn expand_preprocessor_tokens(
     state: &mut PreprocessorState,
 ) -> Result<Vec<preprocess::token::PpToken>, String> {
     let token_macros = token_macro_table(macros)?;
+    expand_preprocessor_tokens_with_table(
+        tokens,
+        &token_macros,
+        file,
+        line_number,
+        include_level,
+        state,
+    )
+}
+
+/// [`expand_preprocessor_tokens`] with an already-converted macro table.
+pub fn expand_preprocessor_tokens_with_table(
+    tokens: &[preprocess::token::PpToken],
+    token_macros: &preprocess::macro_expand::MacroTable,
+    file: &str,
+    line_number: usize,
+    include_level: usize,
+    state: &mut PreprocessorState,
+) -> Result<Vec<preprocess::token::PpToken>, String> {
     let mut hooks = LiveMacroExpansionHooks {
         file,
         line_number,
         include_level,
         state,
     };
-    preprocess::macro_expand::expand_macros_with_hooks(tokens, &token_macros, &mut hooks)
+    preprocess::macro_expand::expand_macros_with_hooks(tokens, token_macros, &mut hooks)
 }
 
 pub fn parse_token_line_operand(
@@ -3906,6 +3914,8 @@ impl IfValue {
 }
 
 pub struct IfEvalContext<'a> {
+    /// The live macro table in token form (kept in sync by the caller).
+    token_macros: &'a preprocess::macro_expand::MacroTable,
     file: &'a str,
     line_number: usize,
     base_dir: &'a Path,
@@ -4620,9 +4630,9 @@ pub fn eval_internal_if(
     context: IfEvalContext<'_>,
 ) -> Result<bool, String> {
     let expr = replace_preprocessor_predicates(expr.trim(), macros, state, &context)?;
-    let expanded = expand_macros_with_context(
+    let expanded = expand_macros_with_table(
         &expr,
-        macros,
+        context.token_macros,
         context.file,
         context.line_number,
         context.include_level,
@@ -5931,16 +5941,19 @@ pub fn internal_preprocess_source(
                     Directive::If { expr } => {
                         let parent_active = conditionals_active(&conditionals);
                         let condition_active = if parent_active {
+                            let include_paths = context.include_paths;
+                            let token_macros = context.token_macro_table(macros)?;
                             eval_internal_if(
                                 &preprocess::emit::emit_tokens(&expr),
                                 macros,
                                 state,
                                 IfEvalContext {
+                                    token_macros,
                                     file: &logical_file,
                                     line_number: current_line_number,
                                     base_dir,
                                     search_origin,
-                                    include_paths: context.include_paths,
+                                    include_paths,
                                     include_level,
                                 },
                             )
@@ -6000,16 +6013,19 @@ pub fn internal_preprocess_source(
                         if !frame.parent_active || frame.branch_taken {
                             frame.condition_active = false;
                         } else {
+                            let include_paths = context.include_paths;
+                            let token_macros = context.token_macro_table(macros)?;
                             frame.condition_active = eval_internal_if(
                                 &preprocess::emit::emit_tokens(&expr),
                                 macros,
                                 state,
                                 IfEvalContext {
+                                    token_macros,
                                     file: &logical_file,
                                     line_number: current_line_number,
                                     base_dir,
                                     search_origin,
-                                    include_paths: context.include_paths,
+                                    include_paths,
                                     include_level,
                                 },
                             )
@@ -6143,9 +6159,10 @@ pub fn internal_preprocess_source(
                         continue;
                     }
                     Directive::Embed { tokens } => {
-                        let expanded = expand_preprocessor_tokens(
+                        let token_macros = context.token_macro_table(macros)?;
+                        let expanded = expand_preprocessor_tokens_with_table(
                             &tokens,
-                            macros,
+                            token_macros,
                             &logical_file,
                             current_line_number,
                             include_level,
@@ -6297,9 +6314,10 @@ pub fn internal_preprocess_source(
                         continue;
                     }
                     Directive::Pragma { tokens } => {
-                        let expanded = expand_preprocessor_tokens(
+                        let token_macros = context.token_macro_table(macros)?;
+                        let expanded = expand_preprocessor_tokens_with_table(
                             &tokens,
-                            macros,
+                            token_macros,
                             &logical_file,
                             current_line_number,
                             include_level,

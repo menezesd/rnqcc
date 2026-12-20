@@ -201,6 +201,9 @@ pub(super) fn eval_static_integer_expr_ctype(
         Exp::UInt128Constant(_) => Some(CType::UInt128),
         Exp::DoubleConstant(_) => Some(CType::Double),
         Exp::LongDoubleConstant(_) => Some(CType::LongDouble),
+        Exp::FunctionCall(name, args) if static_floating_builtin(name, args).is_some() => {
+            Some(CType::Double)
+        }
         Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::ULong),
         Exp::Cast(ctype, None, _) => Some(*ctype),
         Exp::Cast(_, Some(ft), _) => Some(ft.to_ctype()),
@@ -271,6 +274,31 @@ pub(super) fn eval_static_integer_constant_exp_with_context(
     )
 }
 
+/// Value of `__builtin_inf*`, `__builtin_huge_val*`, and `__builtin_nan*`
+/// with a string-literal tag, which GCC and Clang fold in constant
+/// expressions (`NAN` and `INFINITY` expand to them in system headers).
+pub(super) fn static_floating_builtin(name: &str, args: &[Exp]) -> Option<f64> {
+    match name {
+        "__builtin_inf" | "__builtin_inff" | "__builtin_infl" | "__builtin_huge_val"
+        | "__builtin_huge_valf" | "__builtin_huge_vall"
+            if args.is_empty() =>
+        {
+            Some(f64::INFINITY)
+        }
+        "__builtin_nan" | "__builtin_nanf" | "__builtin_nanl"
+            if matches!(args, [Exp::StringLiteral(_)]) =>
+        {
+            Some(f64::NAN)
+        }
+        "__builtin_nans" | "__builtin_nansf" | "__builtin_nansl"
+            if matches!(args, [Exp::StringLiteral(_)]) =>
+        {
+            Some(f64::from_bits(0x7ff4_0000_0000_0000))
+        }
+        _ => None,
+    }
+}
+
 fn eval_static_floating_operand(
     exp: &Exp,
     target: CType,
@@ -315,6 +343,8 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
         Exp::DoubleConstant(d) | Exp::LongDoubleConstant(d) => {
             Some(static_integer_constant(d.to_bits() as i64, true, false))
         }
+        Exp::FunctionCall(name, args) => static_floating_builtin(name, args)
+            .map(|value| static_integer_constant(value.to_bits() as i64, true, false)),
         Exp::Var(name) => static_const_values.get(name).map(|value| {
             static_integer_constant(
                 value.value,

@@ -2121,8 +2121,16 @@ impl TackyGen {
     }
 
     pub(super) fn emit_deref(&mut self, inner: Exp) -> TackyResult<(TackyVal, CType)> {
-        let (ptr, _) = self.emit_exp(inner)?;
+        let (ptr, ptr_type) = self.emit_exp(inner)?;
         let ptr_full = self.val_full_type(&ptr);
+        if ptr_type != CType::Pointer
+            && !matches!(
+                ptr_full,
+                FullType::Pointer(_) | FullType::Array { .. } | FullType::Function { .. }
+            )
+        {
+            return Err("indirection requires a pointer operand".to_string());
+        }
         if let FullType::Pointer(ref inner_ft) = ptr_full {
             if matches!(inner_ft.as_ref(), FullType::Function { .. }) {
                 return Ok((ptr, CType::Pointer));
@@ -2185,23 +2193,6 @@ impl TackyGen {
     }
 
     pub(super) fn emit_subscript(&mut self, arr: Exp, idx: Exp) -> TackyResult<(TackyVal, CType)> {
-        if let FullType::Scalar(elem_type) = self.typeof_exp(&arr) {
-            if let Some(index) = eval_static_integer_constant_exp_with_context(
-                &idx,
-                &self.struct_defs,
-                &self.full_types,
-            )
-            .map(|constant| constant.value)
-            {
-                let (arr_val, arr_type) = self.emit_exp(arr)?;
-                if index == 0 {
-                    return Ok((self.convert_to(arr_val, arr_type, elem_type), elem_type));
-                }
-                let zero = self.convert_to(TackyVal::Constant(0), CType::Int, elem_type);
-                return Ok((zero, elem_type));
-            }
-        }
-
         let (ptr, _elem_type, elem_full) = self.emit_subscript_addr(arr, idx)?;
 
         if elem_full.is_array() {
@@ -4275,6 +4266,15 @@ impl TackyGen {
                 dst: ptr.clone(),
             });
             return Ok((ptr, elem_type, elem_full));
+        }
+        let pointer_like = |ty: CType, full: &FullType| {
+            ty == CType::Pointer || full.is_pointer() || full.is_array()
+        };
+        if !pointer_like(first_type, &first_full) {
+            let second_full = self.val_full_type(&second_val);
+            if !pointer_like(second_type, &second_full) {
+                return Err("subscripted value is not an array, pointer, or vector".to_string());
+            }
         }
         let (arr_val, idx_val, idx_type, arr_full) =
             if first_full.is_pointer() || first_type == CType::Pointer {

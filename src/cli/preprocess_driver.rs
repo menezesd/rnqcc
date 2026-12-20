@@ -4949,6 +4949,139 @@ fn integer_type_info(ty: &str) -> Option<(u32, bool, &'static str)> {
 /// GCC/clang predefined macros derived from the integer typedef macros already
 /// seeded (`__INT64_TYPE__`, ...): `*_WIDTH__`, `*_FMT*__`, `*_C_SUFFIX__`, plus
 /// atomics, limits and ABI constants that real projects probe.
+/// AArch64 feature macros that announce intrinsics, vector types, or
+/// half/brain-float types rnqcc cannot compile. They are never predefined
+/// by the internal preprocessor and are undefined on external ones.
+pub const AARCH64_UNSUPPORTED_FEATURE_MACROS: &[&str] = &[
+    "__ARM_NEON",
+    "__ARM_NEON__",
+    "__ARM_NEON_FP",
+    "__ARM_NEON_SVE_BRIDGE",
+    "__AARCH64_SIMD__",
+    "__ARM_FEATURE_SVE",
+    "__ARM_FEATURE_SVE2",
+    "__ARM_FEATURE_SME",
+    "__ARM_FEATURE_SME2",
+    "__ARM_STATE_ZA",
+    "__ARM_STATE_ZT0",
+    "__ARM_ACLE",
+    "__ARM_ACLE_VERSION",
+    "__ARM_FP16_FORMAT_IEEE",
+    "__ARM_FP16_ARGS",
+    "__ARM_FEATURE_FP16_SCALAR_ARITHMETIC",
+    "__ARM_FEATURE_FP16_VECTOR_ARITHMETIC",
+    "__ARM_FEATURE_FP16_FML",
+    "__ARM_FEATURE_BF16",
+    "__ARM_FEATURE_BF16_SCALAR_ARITHMETIC",
+    "__ARM_FEATURE_BF16_VECTOR_ARITHMETIC",
+    "__ARM_FEATURE_AES",
+    "__ARM_FEATURE_SHA2",
+    "__ARM_FEATURE_SHA3",
+    "__ARM_FEATURE_SHA512",
+    "__ARM_FEATURE_SM3",
+    "__ARM_FEATURE_SM4",
+    "__ARM_FEATURE_CRYPTO",
+    "__ARM_FEATURE_DOTPROD",
+    "__ARM_FEATURE_COMPLEX",
+    "__ARM_FEATURE_FRINT",
+    "__ARM_FEATURE_JCVT",
+    "__ARM_FEATURE_QRDMX",
+    "__ARM_FEATURE_MATMUL_INT8",
+    "__ARM_FEATURE_MEMORY_TAGGING",
+    "__ARM_FEATURE_RNG",
+    "__ARM_FEATURE_LS64",
+    "__ARM_FEATURE_CRC32",
+];
+
+/// Architecture identity and ABI macros of rnqcc's AArch64 model, shared by
+/// the internal preprocessor and the external one (which may run on a host
+/// of another architecture).
+pub fn aarch64_identity_macros(target: &Target) -> Vec<(&'static str, &'static str)> {
+    let mut defines = vec![
+        ("__AARCH64EL__", "1"),
+        ("__AARCH64_CMODEL_SMALL__", "1"),
+        ("__ARM_64BIT_STATE", "1"),
+        ("__ARM_ARCH", "8"),
+        ("__ARM_ARCH_ISA_A64", "1"),
+        ("__ARM_ARCH_PROFILE", "'A'"),
+        ("__ARM_PCS_AAPCS64", "1"),
+        ("__ARM_ALIGN_MAX_STACK_PWR", "4"),
+        ("__ARM_SIZEOF_MINIMAL_ENUM", "4"),
+        ("__ARM_SIZEOF_WCHAR_T", "4"),
+        ("__ARM_FEATURE_CLZ", "1"),
+        ("__ARM_FEATURE_DIV", "1"),
+        ("__ARM_FEATURE_IDIV", "1"),
+        ("__ARM_FEATURE_UNALIGNED", "1"),
+        ("__ARM_FEATURE_FMA", "1"),
+        ("__ARM_FEATURE_NUMERIC_MAXMIN", "1"),
+        ("__ARM_FEATURE_DIRECTED_ROUNDING", "1"),
+        ("__ARM_FP", "0xE"),
+    ];
+    if target.os == TargetOs::MacOs {
+        // Apple silicon's baseline: LSE atomics are always present.
+        defines.extend([("__arm64", "1"), ("__ARM64_ARCH_8__", "1"), ("__ARM_FEATURE_ATOMICS", "1")]);
+    }
+    defines
+}
+
+/// Spell predefined type macros the way GCC and Clang do (`long int`,
+/// `long unsigned int`, ...), so preprocessed output and stringification
+/// match the external preprocessor.
+fn canonicalize_predefined_type_spellings(macros: &mut HashMap<String, MacroDef>) {
+    for (name, definition) in macros.iter_mut() {
+        if !name.starts_with("__") || !name.ends_with("_TYPE__") {
+            continue;
+        }
+        if let MacroDef::Object(body) = definition {
+            let canonical = match body.trim() {
+                "long" => "long int",
+                "unsigned long" => "long unsigned int",
+                "long long" => "long long int",
+                "unsigned long long" => "long long unsigned int",
+                _ => continue,
+            };
+            *body = canonical.to_string();
+        }
+    }
+}
+
+/// `__ENVIRONMENT_*_VERSION_MIN_REQUIRED__` value: MACOSX_DEPLOYMENT_TARGET
+/// when set, otherwise the running macOS version (Clang's default), as
+/// major*10000 + minor*100 + patch.
+fn macos_deployment_target_macro() -> String {
+    fn encode(version: &str) -> Option<String> {
+        let mut parts = version.trim().split('.').map(|part| part.parse::<u32>());
+        let major = parts.next()?.ok()?;
+        let minor = parts.next().unwrap_or(Ok(0)).ok()?;
+        let patch = parts.next().unwrap_or(Ok(0)).ok()?;
+        (major >= 11).then(|| format!("{}", major * 10000 + minor * 100 + patch))
+    }
+    if let Some(encoded) = std::env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .and_then(|version| encode(&version))
+    {
+        return encoded;
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(plist) =
+            std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+        {
+            let version = plist
+                .split("<key>ProductVersion</key>")
+                .nth(1)
+                .and_then(|rest| rest.split("<string>").nth(1))
+                .and_then(|rest| rest.split("</string>").next());
+            if let Some(version) = version {
+                let major_minor: String = version.split('.').take(2).collect::<Vec<_>>().join(".");
+                if let Some(encoded) = encode(&major_minor) {
+                    return encoded;
+                }
+            }
+        }
+    }
+    "140000".to_string()
+}
+
 pub fn seed_extended_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
     let apple = target.os == TargetOs::MacOs;
     let aarch64 = target.arch == Arch::AArch64;
@@ -5087,12 +5220,17 @@ pub fn seed_extended_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
         define_builtin_macro(macros, "__DYNAMIC__", "1");
         // Apple's Availability headers derive __MAC_OS_X_VERSION_{MIN_REQUIRED,MAX_ALLOWED}
         // from these; projects test them (e.g. `>= 1060`) to choose stat vs stat64.
+        let deployment_target = macos_deployment_target_macro();
         define_builtin_macro(
             macros,
             "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__",
-            "140000",
+            &deployment_target,
         );
-        define_builtin_macro(macros, "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__", "140000");
+        define_builtin_macro(
+            macros,
+            "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__",
+            &deployment_target,
+        );
     }
 
     // GNU/C11 atomics.
@@ -6271,6 +6409,12 @@ pub fn internal_preprocess(
     let mut macros = HashMap::new();
     seed_internal_predefined_macros(&mut macros, invocation.target);
     seed_extended_predefined_macros(&mut macros, invocation.target);
+    canonicalize_predefined_type_spellings(&mut macros);
+    if invocation.target.arch == Arch::AArch64 {
+        for (name, value) in aarch64_identity_macros(invocation.target) {
+            define_builtin_macro(&mut macros, name, value);
+        }
+    }
     apply_language_standard(&mut macros, invocation.std_flags);
     apply_optimization_flags(&mut macros, invocation.std_flags);
     apply_cli_macros(&mut macros, invocation.cli_macros)?;

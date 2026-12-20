@@ -26087,6 +26087,40 @@ fn rejects_asm_goto_and_x87_constraints_with_clear_errors() {
 }
 
 #[test]
+fn folds_infinity_and_nan_builtins_in_static_initializers() {
+    let source = "static double a = __builtin_inf();\n\
+        static float b = __builtin_huge_valf();\n\
+        static double c = __builtin_nan(\"\");\n\
+        static const float tbl[] = { __builtin_nanf(\"0x7fc00000\"), -__builtin_inff(), 1.5f };\n\
+        struct S { float f; double d; } s = { __builtin_nanf(\"\"), -__builtin_huge_val() };\n\
+        int main(void) {\n\
+            if (!(a > 1e308) || !(b > 3e38f) || c == c) return 1;\n\
+            if (tbl[0] == tbl[0] || !(tbl[1] < -3e38f) || tbl[2] != 1.5f) return 2;\n\
+            if (s.f == s.f || !(s.d < -1e308)) return 3;\n\
+            return 0;\n\
+        }\n";
+    assert_eq!(compile_and_run("static-inf-nan", source, &[]), Some(0));
+}
+
+#[test]
+fn rejects_subscript_and_indirection_of_non_pointers() {
+    for source in [
+        "int f(void); int g(void) { return f()[0]; }",
+        "int g(int x) { return x[1]; }",
+        "int g(void) { int a = 0; return *a; }",
+    ] {
+        let src = TempPath::new("non-pointer-subscript", "c");
+        std::fs::write(src.path(), source).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["-S", "-o", "/dev/null"])
+            .arg(src.path())
+            .output()
+            .expect("failed to run rnqcc");
+        assert!(!output.status.success(), "{source} was accepted");
+    }
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());
@@ -26657,7 +26691,7 @@ fn internal_cpp_exposes_common_predefined_limit_macros() {
     assert!(output.status.success(), "{}", stderr(output));
     let stdout = stdout(output);
     assert!(stdout.contains("signed char signed_byte;"), "{stdout}");
-    assert!(stdout.contains("unsigned long uintptr_value;"), "{stdout}");
+    assert!(stdout.contains("long unsigned int uintptr_value;"), "{stdout}");
     assert!(stdout.contains("char *version = \"rnqcc\";"), "{stdout}");
     assert!(stdout.contains("int ok = 32;"), "{stdout}");
 }

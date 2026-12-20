@@ -5,3 +5,10 @@
 #
 # Keep this file as small as possible. By default the runner fails if an
 # expected failure starts passing, so entries can be removed as rnqcc improves.
+# asm goto needs control-flow edges from the template to C labels.
+compile/asmgoto-6.c | unsupported inline assembly: asm goto
+compile/pr98096.c | unsupported inline assembly: asm goto
+# Templates that are not valid assembly ("f", "%0" with a float in a
+# general register); GCC's dg-do compile never assembles them.
+compile/920520-1.c | general register operand cannot hold a floating value
+compile/920521-1.c | command failed

@@ -1095,14 +1095,19 @@ pub fn external_cpp_target_macro_args(target: &Target) -> Vec<OsString> {
         "__APPLE_CC__",
         "__APPLE_CPP__",
         "__LDBL_MAX__",
-        // Libraries such as xxHash include <arm_neon.h> when these are set; the
-        // host header declares vector builtins rnqcc cannot parse.
-        "__ARM_NEON",
-        "__ARM_NEON__",
-        "__ARM_FEATURE_SVE",
-        "__ARM_FEATURE_SVE2",
     ] {
         args.push(OsString::from(format!("-U{name}")));
+    }
+    // Libraries such as xxHash include <arm_neon.h> (or use ACLE, FP16, and
+    // crypto intrinsics) when these are set; rnqcc cannot compile those.
+    for name in preprocess_driver::AARCH64_UNSUPPORTED_FEATURE_MACROS {
+        args.push(OsString::from(format!("-U{name}")));
+    }
+    if target.arch == Arch::AArch64 {
+        for (name, value) in preprocess_driver::aarch64_identity_macros(target) {
+            args.push(OsString::from(format!("-U{name}")));
+            args.push(OsString::from(format!("-D{name}={value}")));
+        }
     }
     args.push(OsString::from(format!(
         "-D__LDBL_MAX__={}",

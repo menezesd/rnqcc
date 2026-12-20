@@ -3157,7 +3157,8 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, target: &Target) -> std
                 w,
                 "\t.comm {},{},{}",
                 label,
-                size,
+                // A zero-size common symbol is dropped by the linker.
+                size.max(1),
                 alignment_log2(alignment)?
             );
         }

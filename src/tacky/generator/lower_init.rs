@@ -1870,7 +1870,7 @@ impl TackyGen {
                 &self.static_const_values,
             )
             .map(StaticIntegerConstant::as_scalar_value)
-            .ok_or_else(|| "Static variable initializer must be a constant".to_string())
+            .ok_or_else(|| non_constant_static_initializer(exp))
         } else {
             Ok(StaticScalarValue::integer(0))
         }
@@ -4768,4 +4768,19 @@ mod tests {
             Some(1)
         );
     }
+}
+
+/// Error for a static initializer that is not a constant expression, quoting
+/// a bounded rendering of the expression to locate it.
+pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
+    let mut rendered = format!("{exp:?}").split_whitespace().collect::<Vec<_>>().join(" ");
+    if rendered.len() > 160 {
+        let mut cut = 160;
+        while !rendered.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        rendered.truncate(cut);
+        rendered.push_str("...");
+    }
+    format!("Static variable initializer must be a constant (found {rendered})")
 }

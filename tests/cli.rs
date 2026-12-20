@@ -25899,6 +25899,49 @@ fn cc_option_overrides_cc_environment() {
 
 #[cfg(unix)]
 #[test]
+fn opaque_cc_wrapper_around_rnqcc_does_not_recurse() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // `CC=<wrapper>` where the wrapper runs rnqcc through a variable, so the
+    // static self-detection cannot see it. Nested rnqcc processes must ignore
+    // `$CC` instead of forking themselves without bound.
+    let script = temp_file("opaque-rnqcc-wrapper", "sh");
+    std::fs::write(&script, "#!/bin/sh\nexec \"$RNQCC_TEST_COMPILER\" \"$@\"\n")
+        .expect("failed to write wrapper");
+    let mut perms = std::fs::metadata(&script).expect("missing wrapper").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("failed to chmod wrapper");
+    let object = temp_file("opaque-rnqcc-wrapper", "o");
+
+    let output = Command::new(&script)
+        .env("CC", &script)
+        .env("RNQCC_TEST_COMPILER", rnqcc())
+        .env_remove("RNQCC_NESTING_DEPTH")
+        .args(["-c", "tests/return_42.c", "-o"])
+        .arg(&object)
+        .output()
+        .expect("failed to run wrapper");
+
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(object.exists());
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(object);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_unbounded_self_invocation_through_cc_option() {
+    let output = Command::new(rnqcc())
+        .env("RNQCC_NESTING_DEPTH", "4")
+        .args(["-S", "tests/return_42.c", "-o", "/dev/null"])
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(!output.status.success());
+    assert!(stderr(output).contains("recursively"));
+}
+
+#[cfg(unix)]
+#[test]
 fn uses_cc_environment_for_preprocessing() {
     let log = temp_file("cc-env", "log");
     let cc_script = write_cc_script("cc-env", &log);

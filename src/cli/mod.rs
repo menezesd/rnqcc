@@ -1244,6 +1244,39 @@ pub struct DriverArtifact {
     generated: bool,
 }
 
+/// Environment variable recording how many rnqcc processes are on the current
+/// process chain. rnqcc exports it (incremented) to every child it spawns.
+const NESTING_ENV: &str = "RNQCC_NESTING_DEPTH";
+/// Refuse to run beyond this depth: an explicit `--cc` or a `$CC` wrapper that
+/// escaped [`cc_refers_to_self`] would otherwise fork without bound.
+const MAX_NESTING_DEPTH: u32 = 4;
+static NESTING_DEPTH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Record this process's nesting depth and export it for child processes.
+/// Must run before any threads are spawned.
+pub fn enter_nesting_level() -> Result<(), String> {
+    let depth = std::env::var(NESTING_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "rnqcc invoked itself recursively {depth} times; the external compiler \
+             driver (`--cc` or `$CC`) appears to run rnqcc"
+        ));
+    }
+    let _ = NESTING_DEPTH.set(depth);
+    std::env::set_var(NESTING_ENV, (depth + 1).to_string());
+    Ok(())
+}
+
+/// True when this rnqcc was started (directly or through wrappers) by another
+/// rnqcc acting as a driver: `$CC` must then not be trusted as a driver because
+/// it is almost certainly what invoked us.
+fn running_nested() -> bool {
+    NESTING_DEPTH.get().is_some_and(|depth| *depth > 0)
+}
+
 /// Build systems export `CC=<this compiler>` (or a wrapper script around it).
 /// Using that as the external preprocessor/assembler/linker driver would make
 /// rnqcc invoke itself without end, so `$CC` is ignored when it resolves to
@@ -2342,7 +2375,11 @@ pub fn real_main() -> Result<(), String> {
         .get_one::<String>("cc")
         .map(String::as_str)
         .map(str::to_string)
-        .or_else(|| std::env::var("CC").ok().filter(|cc| !cc_refers_to_self(cc)))
+        .or_else(|| {
+            std::env::var("CC")
+                .ok()
+                .filter(|cc| !running_nested() && !cc_refers_to_self(cc))
+        })
         .unwrap_or_else(|| "gcc".to_string());
 
     let all_opts = matches.get_flag("optimize");

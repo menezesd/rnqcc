@@ -41,6 +41,10 @@ fn dependency_targets_from_args(args: &[OsString]) -> Vec<String> {
 const DRIVER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 fn main() {
+    if let Err(err) = cli::enter_nesting_level() {
+        eprintln!("rnqcc: {err}");
+        std::process::exit(1);
+    }
     let result = std::thread::Builder::new()
         .name("rnqcc-driver".to_string())
         .stack_size(DRIVER_STACK_SIZE)

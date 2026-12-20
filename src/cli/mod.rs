@@ -1855,8 +1855,97 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// GNU-style triple reported by `-dumpmachine` for a target.
+fn gnu_triple(target: Target) -> &'static str {
+    match target.triple_name() {
+        "x86_64-linux" => "x86_64-pc-linux-gnu",
+        "aarch64-linux" => "aarch64-unknown-linux-gnu",
+        "x86_64-macos" => "x86_64-apple-darwin",
+        _ => "arm64-apple-darwin",
+    }
+}
+
+/// Answer GCC driver information queries (`-dumpversion`, `-dumpmachine`,
+/// `-print-*`) that build systems issue before compiling anything. Returns
+/// `None` when the command line is an ordinary compilation.
+fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
+    let texts: Vec<&str> = args.iter().skip(1).filter_map(|arg| arg.to_str()).collect();
+    let mut target = Target::host();
+    let mut cc: Option<String> = None;
+    let mut index = 0;
+    while index < texts.len() {
+        let text = texts[index];
+        let value = |prefix: &str| text.strip_prefix(prefix).map(str::to_string);
+        if text == "-t" || text == "--target" || text == "--cc" {
+            if let Some(next) = texts.get(index + 1) {
+                if text == "--cc" {
+                    cc = Some(next.to_string());
+                } else if let Some(parsed) = Target::parse(next) {
+                    target = parsed;
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(name) = value("--target=").or_else(|| value("-target=")) {
+            if let Some(parsed) = Target::parse(&name) {
+                target = parsed;
+            }
+        } else if let Some(name) = value("--cc=") {
+            cc = Some(name);
+        }
+        index += 1;
+    }
+    let query = texts.iter().find(|text| {
+        matches!(
+            **text,
+            "-dumpversion" | "-dumpfullversion" | "-dumpmachine" | "-print-search-dirs"
+                | "-print-libgcc-file-name" | "-print-multi-os-directory"
+                | "-print-multi-directory" | "-print-multi-lib" | "-print-sysroot"
+        ) || text.starts_with("-print-prog-name=")
+            || text.starts_with("-print-file-name=")
+    })?;
+    Some(match *query {
+        // Matches the predefined __GNUC__/__GNUC_MINOR__/__GNUC_PATCHLEVEL__.
+        "-dumpversion" | "-dumpfullversion" => {
+            println!("4.2.1");
+            Ok(())
+        }
+        "-dumpmachine" => {
+            println!("{}", gnu_triple(target));
+            Ok(())
+        }
+        // Library and program locations belong to the external driver.
+        _ => {
+            let driver = cc
+                .or_else(|| {
+                    std::env::var("CC")
+                        .ok()
+                        .filter(|cc| !running_nested() && !cc_refers_to_self(cc))
+                })
+                .unwrap_or_else(|| DEFAULT_DRIVER.to_string());
+            let mut words = driver.split_whitespace();
+            let program = words.next().unwrap_or(DEFAULT_DRIVER);
+            match std::process::Command::new(program)
+                .args(words)
+                .args(target.cc_arch_args())
+                .arg(query)
+                .status()
+            {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("{program} {query} failed ({status})")),
+                Err(err) => Err(format!("failed to run {program}: {err}")),
+            }
+        }
+    })
+}
+
 pub fn real_main() -> Result<(), String> {
-    let args = normalize_driver_args(expand_response_args(std::env::args_os())?);
+    let raw_args = expand_response_args(std::env::args_os())?;
+    if let Some(result) = driver_information_query(&raw_args) {
+        return result;
+    }
+    let args = normalize_driver_args(raw_args);
     let dependency_targets = crate::dependency_targets_from_args(&args);
     let matches = Command::new("rnqcc")
         .version("0.2.0")

@@ -25929,6 +25929,26 @@ fn opaque_cc_wrapper_around_rnqcc_does_not_recurse() {
 }
 
 #[test]
+fn answers_gcc_driver_information_queries() {
+    let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(stdout(version).trim(), "4.2.1");
+
+    let machine = Command::new(rnqcc())
+        .args(["--target", "x86_64-linux", "-dumpmachine"])
+        .output()
+        .unwrap();
+    assert!(machine.status.success());
+    assert_eq!(stdout(machine).trim(), "x86_64-pc-linux-gnu");
+
+    let machine = Command::new(rnqcc())
+        .args(["--target=aarch64-linux", "-dumpmachine"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(machine).trim(), "aarch64-unknown-linux-gnu");
+}
+
+#[test]
 fn command_line_define_and_undef_apply_in_order() {
     let source = temp_file("define-undef-order", "c");
     std::fs::write(&source, "#ifdef X\nint value = X;\n#else\nint value = -1;\n#endif\n")

@@ -171,6 +171,7 @@ fn empty_function(body: Vec<TackyInstr>) -> TackyFunction {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     }
 }
 
@@ -2513,6 +2514,7 @@ fn inline_functions_expands_small_straight_line_callee() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2540,6 +2542,7 @@ fn inline_functions_expands_small_straight_line_callee() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2586,6 +2589,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2613,6 +2617,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2656,6 +2661,7 @@ fn inline_functions_leaves_self_call_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let mut program = program_with_functions(vec![recursive], int_types(&["__rnqcc_tmp.0"]));
 
@@ -2689,6 +2695,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2716,6 +2723,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let mut program = program_with_functions(
         vec![callee, caller],
@@ -2746,6 +2754,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let caller = TackyFunction {
         name: "main".to_string(),
@@ -2786,6 +2795,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        hidden_return: false,
     };
     let mut program = program_with_functions(
         vec![callee, caller],

@@ -1205,7 +1205,7 @@ impl TackyGen {
                         return false;
                     }
                     matches!(
-                        def.classify_with(&self.struct_defs).as_slice(),
+                        self.classify_struct_abi(def).as_slice(),
                         [ParamClass::Memory]
                     )
                 })
@@ -1214,6 +1214,14 @@ impl TackyGen {
                 (ft.is_complex() && Self::complex_abi_struct_name(ft).is_none())
                     || self.vector_requires_memory_abi(ft)
             }
+        }
+    }
+
+    fn classify_struct_abi(&self, def: &StructDef) -> Vec<ParamClass> {
+        if self.target.arch == Arch::AArch64 {
+            def.classify_aarch64_with(&self.struct_defs)
+        } else {
+            def.classify_with(&self.struct_defs)
         }
     }
 
@@ -1522,6 +1530,13 @@ impl TackyGen {
                 vec![CType::Pointer, CType::Int, CType::ULong],
                 Some((CType::Void, 1)),
             )),
+            "__builtin_bzero" => Some((
+                "bzero",
+                CType::Void,
+                FullType::Scalar(CType::Void),
+                vec![CType::Pointer, CType::ULong],
+                None,
+            )),
             "__builtin_memcmp" => Some((
                 "memcmp",
                 CType::Int,
@@ -1633,6 +1648,17 @@ impl TackyGen {
                 char_ptr,
                 vec![CType::Pointer, CType::Pointer, CType::ULong],
                 Some((CType::plain_char_for(self.target), 1)),
+            )),
+            "__builtin___strlcpy_chk" | "__builtin___strlcat_chk" => Some((
+                if name == "__builtin___strlcpy_chk" {
+                    "__strlcpy_chk"
+                } else {
+                    "__strlcat_chk"
+                },
+                CType::ULong,
+                FullType::Scalar(CType::ULong),
+                vec![CType::Pointer, CType::Pointer, CType::ULong, CType::ULong],
+                None,
             )),
             "__builtin_snprintf" => Some((
                 "snprintf",
@@ -2357,6 +2383,11 @@ impl TackyGen {
                         | "__va_copy"
                 ) {
                     FullType::Scalar(CType::Void)
+                } else if let Some((_, _, ret, _, _)) = self
+                    .builtin_function_info(name)
+                    .filter(|_| name.starts_with("__builtin_"))
+                {
+                    ret
                 } else if let Some(ft) = self.func_full_types.get(name) {
                     ft.clone()
                 } else {
@@ -2500,6 +2531,51 @@ impl TackyGen {
     /// Get the byte size of an expression's type (for sizeof) without evaluating it
     fn sizeof_exp(&self, exp: &Exp) -> usize {
         self.typeof_exp(exp).byte_size_with(&self.struct_defs)
+    }
+
+    // Unevaluated operands still require valid member names. Type inference is
+    // deliberately permissive elsewhere, so check these before its fallback
+    // to int can turn an invalid sizeof into a successful feature probe.
+    fn validate_unevaluated_members(&self, exp: &Exp) -> TackyResult<()> {
+        match exp {
+            Exp::Dot(inner, member) | Exp::Arrow(inner, member) => {
+                self.validate_unevaluated_members(inner)?;
+                let tag = self.dot_inner_tag(inner)?;
+                self.struct_member(&tag, member)?;
+            }
+            Exp::Cast(_, _, inner)
+            | Exp::Unary(_, inner)
+            | Exp::SizeOf(inner)
+            | Exp::AtomicOrdered(inner) => self.validate_unevaluated_members(inner)?,
+            Exp::Binary(_, left, right)
+            | Exp::Assign(left, right)
+            | Exp::CompoundAssign(_, left, right)
+            | Exp::Subscript(left, right)
+            | Exp::Comma(left, right) => {
+                self.validate_unevaluated_members(left)?;
+                self.validate_unevaluated_members(right)?;
+            }
+            Exp::Conditional(cond, yes, no) => {
+                self.validate_unevaluated_members(cond)?;
+                self.validate_unevaluated_members(yes)?;
+                self.validate_unevaluated_members(no)?;
+            }
+            Exp::BuiltinExpect(value, args) | Exp::IndirectCall(value, args) => {
+                self.validate_unevaluated_members(value)?;
+                for arg in args {
+                    self.validate_unevaluated_members(arg)?;
+                }
+            }
+            Exp::FunctionCall(_, args)
+            | Exp::ImplicitFunctionCall(_, args)
+            | Exp::ArrayInit(args) => {
+                for arg in args {
+                    self.validate_unevaluated_members(arg)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn static_init_size(v: &StaticInit) -> usize {
@@ -3197,6 +3273,7 @@ impl TackyGen {
                 Ok((dst, CType::ULong))
             }
             Exp::SizeOf(inner) => {
+                self.validate_unevaluated_members(&inner)?;
                 let size = i64::try_from(self.sizeof_exp(&inner))
                     .map_err(|_| "sizeof operand is too large".to_string())?;
                 let dst = self.fresh_tmp(CType::ULong);
@@ -5949,7 +6026,8 @@ pub fn generate_with_target_options_and_warnings(
                 &vd.array_dims,
                 vd.init
                     .as_ref()
-                    .and_then(TackyGen::string_array_initializer),
+                    .and_then(TackyGen::string_array_initializer)
+                    .filter(|_| !matches!(vd.var_type, CType::Pointer | CType::Struct)),
             ) {
                 let base_type = vd.var_type;
                 if !matches!(

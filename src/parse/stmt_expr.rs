@@ -4,6 +4,16 @@
 use super::*;
 
 impl Parser {
+    fn consume_standalone_enum_attributes(&mut self) {
+        let mut end = self.pos;
+        while matches!(self.tokens.get(end), Some(Token::AttributeDeprecated(_))) {
+            end += 1;
+        }
+        if matches!(self.tokens.get(end), Some(Token::Semicolon)) {
+            self.pos = end;
+        }
+    }
+
     fn character_literal_exp(&self, token: &Token) -> Option<Exp> {
         match token {
             Token::CharLiteral(value) => Some(Exp::Constant(*value)),
@@ -210,7 +220,7 @@ impl Parser {
             loop {
                 self.last_typedef_full_type = base_typedef_full_type.clone();
                 self.pending_flexible_array_bound = false;
-                let (name, full_type, _) =
+                let (name, full_type, function) =
                     if base_type == CType::Struct && self.at(&Token::Semicolon) {
                         let Some(tag) = self.last_struct_tag.clone() else {
                             return Err(self.format_error("anonymous aggregate member has no type"));
@@ -221,6 +231,11 @@ impl Parser {
                     } else {
                         self.parse_declarator_full(base_type)?
                     };
+                if function.is_some() {
+                    return Err(
+                        self.format_error("struct or union member cannot have function type")
+                    );
+                }
                 let flexible_array = self.pending_flexible_array_bound;
                 self.pending_flexible_array_bound = false;
                 // Replace Scalar(Struct) with FullType::Struct(tag)
@@ -254,9 +269,11 @@ impl Parser {
                 if base_was_enum && bit_width.is_some() && base_type == CType::Int {
                     member_full_type = FullType::Scalar(CType::UInt);
                 }
-                let member_type = member_full_type.to_ctype();
                 let post_attrs = self.consume_member_attributes()?;
-                let member_attrs = Self::merge_member_attributes(member_attrs, post_attrs);
+                let member_attrs = Self::merge_member_attributes(member_attrs.clone(), post_attrs);
+                member_full_type =
+                    Self::apply_declarator_mode(member_full_type, member_attrs.mode.as_deref());
+                let member_type = member_full_type.to_ctype();
                 if let Some(alignment) = member_attrs.alignment {
                     if let FullType::Array { elem, .. } = &member_full_type {
                         if let FullType::Struct(tag) = elem.as_ref() {
@@ -556,6 +573,12 @@ impl Parser {
         let spec_inline = std::mem::take(&mut self.pending_inline);
         let decl_alignment = self.pending_alignment.take();
         sc = self.consume_post_type_storage_class(sc)?;
+        if self.last_type_was_enum {
+            // Availability annotations may follow a standalone enum body.
+            // Leave attributes on declarations with a declarator for the
+            // normal declarator parser to handle.
+            self.consume_standalone_enum_attributes();
+        }
         if self.at(&Token::Semicolon) && (base_type == CType::Struct || self.last_type_was_enum) {
             self.advance()?;
             return Ok(Declaration::TypedefDecl);
@@ -583,6 +606,10 @@ impl Parser {
         self.last_typedef_full_type = None;
         let (name, full_type, decl_params) =
             Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
+        let full_type = Self::apply_declarator_mode(
+            full_type,
+            post_attrs.mode.as_deref().or(pre_attrs.mode.as_deref()),
+        );
         let full_type = self
             .apply_vector_size_attr(full_type, post_attrs.vector_size.or(pre_attrs.vector_size));
 
@@ -634,9 +661,11 @@ impl Parser {
             while self.eat(&Token::Comma) {
                 self.last_typedef_full_type = td_ft.clone();
                 let decl_tree = self.parse_declarator_tree()?;
+                let attrs = self.consume_declaration_attributes()?;
                 let (name2, full_type2, decl_params2) =
                     Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
-                let full_type2 = self.apply_vector_size_attr(full_type2, post_attrs.vector_size);
+                let full_type2 = Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                let full_type2 = self.apply_vector_size_attr(full_type2, attrs.vector_size);
                 let full_type2 = if base_type == CType::Struct {
                     if let Some(ref tag) = saved_struct_tag {
                         Self::replace_scalar_struct(&full_type2, tag)
@@ -659,7 +688,7 @@ impl Parser {
                         struct_tag: saved_struct_tag.clone(),
                         is_enum: self.last_type_was_enum,
                         vla_size,
-                        alignment: first_alignment,
+                        alignment: decl_alignment.max(attrs.alignment),
                     },
                 )?;
             }
@@ -703,8 +732,12 @@ impl Parser {
                     let mut extra = Vec::new();
                     loop {
                         let decl_tree = self.parse_declarator_tree()?;
+                        let attrs = self.consume_declaration_attributes()?;
                         let (name2, full_type2, decl_params2) =
                             Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
+                        let full_type2 =
+                            Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                        let full_type2 = self.apply_vector_size_attr(full_type2, attrs.vector_size);
                         let full_type2 = if base_type == CType::Struct {
                             if let Some(ref tag) = saved_struct_tag {
                                 Self::replace_scalar_struct(&full_type2, tag)
@@ -753,7 +786,7 @@ impl Parser {
                                 ctype2,
                                 pi2,
                                 sc.clone(),
-                                first_alignment,
+                                decl_alignment.max(attrs.alignment),
                             )?;
                             self.add_value_type(
                                 decl.name.clone(),
@@ -855,8 +888,12 @@ impl Parser {
                     let mut extra = Vec::new();
                     loop {
                         let decl_tree = self.parse_declarator_tree()?;
+                        let attrs = self.consume_declaration_attributes()?;
                         let (name2, full_type2, decl_params2) =
                             Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
+                        let full_type2 =
+                            Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                        let full_type2 = self.apply_vector_size_attr(full_type2, attrs.vector_size);
                         let full_type2 = if base_type == CType::Struct {
                             if let Some(ref tag) = saved_struct_tag {
                                 Self::replace_scalar_struct(&full_type2, tag)
@@ -901,7 +938,7 @@ impl Parser {
                                 ctype2,
                                 pi2,
                                 sc.clone(),
-                                first_alignment,
+                                decl_alignment.max(attrs.alignment),
                             )?;
                             self.add_value_type(
                                 decl.name.clone(),
@@ -953,13 +990,16 @@ impl Parser {
                 let decl_tree = self.parse_declarator_tree()?;
                 let (name2, full_type2, decl_params2) =
                     Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
-                let post_alignment = self.consume_alignment_specifiers()?;
+                let attrs = self.consume_declaration_attributes()?;
+                let post_alignment = attrs.alignment;
                 let declarator_alignment = match (decl_alignment, post_alignment) {
                     (Some(current), Some(post)) => Some(current.max(post)),
                     (Some(current), None) => Some(current),
                     (None, Some(post)) => Some(post),
                     (None, None) => None,
                 };
+                let full_type2 = Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                let full_type2 = self.apply_vector_size_attr(full_type2, attrs.vector_size);
                 let full_type2 = if base_type == CType::Struct {
                     if let Some(ref tag) = saved_struct_tag {
                         Self::replace_scalar_struct(&full_type2, tag)
@@ -1182,12 +1222,17 @@ impl Parser {
                                vla_bounds: &mut Vec<Exp>|
          -> ParseResult<(ParamDecl, Option<DeprecatedParam>)> {
             s.pending_deprecated_param = None;
+            // Array parameters decay to pointers. Their empty bounds belong to
+            // the parameter declarator, not an enclosing aggregate member.
+            let enclosing_flexible_bound = s.pending_flexible_array_bound;
+            s.pending_flexible_array_bound = false;
             s.param_parse_depth += 1;
             let base = s.parse_type()?;
             // Use abstract declarator parsing (name optional) for params
             let tree = s.parse_declarator_tree_inner(true)?;
             s.consume_declarator_qualifiers()?;
             s.param_parse_depth -= 1;
+            s.pending_flexible_array_bound = enclosing_flexible_bound;
             let deprecated_message = s.pending_deprecated_param.take();
             let td_ft = s.last_typedef_full_type.take();
             let (name, full_type, decl_params) =
@@ -1643,6 +1688,7 @@ impl Parser {
                     self.pos = save_pos;
                     let (_sc, _base_type) = self.parse_specifiers()?;
                     self.last_typedef_full_type = None;
+                    self.consume_standalone_enum_attributes();
                     if self.at(&Token::Semicolon) {
                         self.advance()?;
                         return Ok(BlockItem::Declaration(Declaration::TypedefDecl));
@@ -1726,6 +1772,10 @@ impl Parser {
             let (name, full_type, decl_params) =
                 Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
             let post_attrs = self.consume_declaration_attributes()?;
+            let full_type = Self::apply_declarator_mode(
+                full_type,
+                post_attrs.mode.as_deref().or(pre_attrs.mode.as_deref()),
+            );
             let full_type = self.apply_vector_size_attr(
                 full_type,
                 post_attrs.vector_size.or(pre_attrs.vector_size),
@@ -1769,19 +1819,54 @@ impl Parser {
 
             // Handle typedef declarations
             if sc.as_ref().is_some_and(StorageClass::is_typedef) {
-                self.expect_token(Token::Semicolon)?;
+                let full_type = decl_params
+                    .as_ref()
+                    .map(|info| Self::function_full_type(full_type.clone(), info))
+                    .unwrap_or(full_type);
                 let vla_size = self.typedef_vla_size_expr(&full_type);
                 self.add_typedef(
                     name,
                     TypedefInfo {
                         base_type: full_type.to_ctype(),
                         full_type: full_type.clone(),
-                        struct_tag: saved_struct_tag,
+                        struct_tag: saved_struct_tag.clone(),
                         is_enum: self.last_type_was_enum,
                         vla_size,
                         alignment: decl_alignment,
                     },
                 )?;
+                while self.eat(&Token::Comma) {
+                    let tree = self.parse_declarator_tree()?;
+                    let attrs = self.consume_declaration_attributes()?;
+                    let (name, full_type, info) =
+                        Self::process_declarator(&tree, base_type, td_ft.as_ref());
+                    let full_type = Self::apply_declarator_mode(full_type, attrs.mode.as_deref());
+                    let full_type = self.apply_vector_size_attr(full_type, attrs.vector_size);
+                    let full_type = if base_type == CType::Struct {
+                        saved_struct_tag.as_ref().map_or(full_type.clone(), |tag| {
+                            Self::replace_scalar_struct(&full_type, tag)
+                        })
+                    } else {
+                        full_type
+                    };
+                    let full_type = info
+                        .as_ref()
+                        .map(|info| Self::function_full_type(full_type.clone(), info))
+                        .unwrap_or(full_type);
+                    let vla_size = self.typedef_vla_size_expr(&full_type);
+                    self.add_typedef(
+                        name,
+                        TypedefInfo {
+                            base_type: full_type.to_ctype(),
+                            full_type,
+                            struct_tag: saved_struct_tag.clone(),
+                            is_enum: self.last_type_was_enum,
+                            vla_size,
+                            alignment: decl_alignment.max(attrs.alignment),
+                        },
+                    )?;
+                }
+                self.expect_token(Token::Semicolon)?;
                 return Ok(BlockItem::Declaration(Declaration::TypedefDecl));
             }
 
@@ -1842,10 +1927,13 @@ impl Parser {
                         let mut extra = Vec::new();
                         loop {
                             let decl_tree = self.parse_declarator_tree()?;
+                            let attrs = self.consume_declaration_attributes()?;
                             let (name2, full_type2, decl_params2) =
                                 Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
                             let full_type2 =
-                                self.apply_vector_size_attr(full_type2, post_attrs.vector_size);
+                                Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                            let full_type2 =
+                                self.apply_vector_size_attr(full_type2, attrs.vector_size);
                             let full_type2 = if base_type == CType::Struct {
                                 if let Some(ref tag) = saved_struct_tag {
                                     Self::replace_scalar_struct(&full_type2, tag)
@@ -1892,9 +1980,12 @@ impl Parser {
                                     ctype2,
                                     pi2,
                                     sc.clone(),
-                                    decl_alignment,
+                                    decl_alignment.max(attrs.alignment),
                                 )?;
-                                self.add_value_type(decl.name.clone(), full_type2.clone())?;
+                                self.add_value_type(
+                                    decl.name.clone(),
+                                    self.var_decl_full_type(&decl)?,
+                                )?;
                                 extra.push(BlockItem::Declaration(Declaration::VarDecl(decl)));
                             }
                             if !self.eat(&Token::Comma) {
@@ -1932,14 +2023,18 @@ impl Parser {
             } else {
                 let first =
                     self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), decl_alignment)?;
-                self.add_value_type(first.name.clone(), full_type.clone())?;
+                self.add_value_type(first.name.clone(), self.var_decl_full_type(&first)?)?;
                 // Check for multiple declarators: int x = 1, y, *z;
                 if self.eat(&Token::Comma) {
                     let mut extra = Vec::new();
                     loop {
                         let decl_tree = self.parse_declarator_tree()?;
+                        let attrs = self.consume_declaration_attributes()?;
                         let (name2, full_type2, decl_params2) =
                             Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
+                        let full_type2 =
+                            Self::apply_declarator_mode(full_type2, attrs.mode.as_deref());
+                        let full_type2 = self.apply_vector_size_attr(full_type2, attrs.vector_size);
                         let full_type2 = if base_type == CType::Struct {
                             if let Some(ref tag) = saved_struct_tag {
                                 Self::replace_scalar_struct(&full_type2, tag)
@@ -1986,9 +2081,12 @@ impl Parser {
                                 ctype2,
                                 pi2,
                                 sc.clone(),
-                                decl_alignment,
+                                decl_alignment.max(attrs.alignment),
                             )?;
-                            self.add_value_type(decl.name.clone(), full_type2.clone())?;
+                            self.add_value_type(
+                                decl.name.clone(),
+                                self.var_decl_full_type(&decl)?,
+                            )?;
                             extra.push(BlockItem::Declaration(Declaration::VarDecl(decl)));
                         }
                         if !self.eat(&Token::Comma) {
@@ -3213,6 +3311,19 @@ impl Parser {
                             }
                         }
                     }
+                    let generic_atomic_arity = match name.as_str() {
+                        "__atomic_load" | "__atomic_store" => Some(3),
+                        "__atomic_exchange" => Some(4),
+                        "__atomic_compare_exchange" => Some(6),
+                        _ => None,
+                    };
+                    if let Some(expected) = generic_atomic_arity {
+                        if args.len() != expected {
+                            return Err(
+                                self.format_error(&format!("{name} requires {expected} arguments"))
+                            );
+                        }
+                    }
                     if name == "__atomic_load_n" && args.len() == 2 {
                         return Ok(Self::atomic_after_args(
                             &args[1..],
@@ -3256,6 +3367,55 @@ impl Parser {
                             )),
                         ));
                     }
+                    if name == "__atomic_store" && args.len() == 3 {
+                        let ty = self.atomic_pointee_expression_type(&args[0])?;
+                        if !matches!(ty, FullType::Scalar(_) | FullType::Pointer(_))
+                            || ty.byte_size_with(&self.struct_defs) > 8
+                        {
+                            return Err(self.format_error(
+                                "__atomic_store currently supports scalar objects up to 8 bytes",
+                            ));
+                        }
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(
+                                &args[2..],
+                                Self::ordered_atomic_builtin_exp(Exp::Assign(
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[0].clone()))),
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[1].clone()))),
+                                )),
+                            )),
+                        ));
+                    }
+                    if name == "__atomic_exchange" && args.len() == 4 {
+                        let ty = self.atomic_pointee_expression_type(&args[0])?;
+                        if !matches!(ty, FullType::Scalar(_) | FullType::Pointer(_))
+                            || ty.to_ctype().is_floating()
+                            || ty.byte_size_with(&self.struct_defs) > 8
+                        {
+                            return Err(self.format_error(
+                                "__atomic_exchange currently supports integer and pointer objects up to 8 bytes",
+                            ));
+                        }
+                        return Ok(Exp::Cast(
+                            CType::Void,
+                            None,
+                            Box::new(Self::atomic_after_args(
+                                &args[3..],
+                                Exp::Assign(
+                                    Box::new(Exp::Unary(UnaryOp::Deref, Box::new(args[2].clone()))),
+                                    Box::new(Exp::AtomicExchange {
+                                        ptr: Box::new(args[0].clone()),
+                                        value: Box::new(Exp::Unary(
+                                            UnaryOp::Deref,
+                                            Box::new(args[1].clone()),
+                                        )),
+                                    }),
+                                ),
+                            )),
+                        ));
+                    }
                     if name == "__atomic_exchange_n" && args.len() == 3 {
                         return Ok(Self::atomic_after_args(
                             &args[2..],
@@ -3294,6 +3454,28 @@ impl Parser {
                                 ptr: Box::new(args[0].clone()),
                                 expected: Box::new(args[1].clone()),
                                 desired: Box::new(args[2].clone()),
+                            },
+                        ));
+                    }
+                    if name == "__atomic_compare_exchange" && args.len() == 6 {
+                        let ty = self.atomic_pointee_expression_type(&args[0])?;
+                        if !matches!(ty, FullType::Scalar(_) | FullType::Pointer(_))
+                            || ty.to_ctype().is_floating()
+                            || ty.byte_size_with(&self.struct_defs) > 8
+                        {
+                            return Err(self.format_error(
+                                "__atomic_compare_exchange currently supports integer and pointer objects up to 8 bytes",
+                            ));
+                        }
+                        return Ok(Self::atomic_after_args(
+                            &args[3..],
+                            Exp::AtomicCompareExchange {
+                                ptr: Box::new(args[0].clone()),
+                                expected: Box::new(args[1].clone()),
+                                desired: Box::new(Exp::Unary(
+                                    UnaryOp::Deref,
+                                    Box::new(args[2].clone()),
+                                )),
                             },
                         ));
                     }

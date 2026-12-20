@@ -6020,6 +6020,7 @@ mod tests {
             struct_param_groups: Vec::new(),
             hfa_param_groups: Vec::new(),
             return_hfa: None,
+            hidden_return: false,
         }
     }
 

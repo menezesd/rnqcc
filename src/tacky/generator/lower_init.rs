@@ -103,9 +103,19 @@ impl TackyGen {
                         *index += 1;
                         continue;
                     }
-                    if (Self::static_aggregate_initializer(elem_init).is_some()
-                        || matches!(elem_init, Exp::StringLiteral(_)))
-                        && (elem.is_array() || elem.is_struct())
+                    let string_literal = matches!(
+                        elem_init,
+                        Exp::StringLiteral(_)
+                            | Exp::WideStringLiteral(_)
+                            | Exp::Utf16StringLiteral(_)
+                            | Exp::Utf32StringLiteral(_)
+                    );
+                    if (elem.is_array()
+                        && (Self::static_aggregate_initializer(elem_init).is_some()
+                            || string_literal))
+                        || (elem.is_struct()
+                            && !string_literal
+                            && Self::static_aggregate_initializer(elem_init).is_some())
                     {
                         let elem_offset = Self::checked_indexed_offset(
                             base_offset,
@@ -150,11 +160,20 @@ impl TackyGen {
                         *index += 1;
                         continue;
                     }
-                    if mem.member_full_type.is_struct()
-                        || ((Self::static_aggregate_initializer(elem_init).is_some()
-                            || matches!(elem_init, Exp::StringLiteral(_)))
-                            && (mem.member_full_type.is_array()
-                                || mem.member_full_type.is_struct()))
+                    let string_literal = matches!(
+                        elem_init,
+                        Exp::StringLiteral(_)
+                            | Exp::WideStringLiteral(_)
+                            | Exp::Utf16StringLiteral(_)
+                            | Exp::Utf32StringLiteral(_)
+                    );
+                    if (mem.member_full_type.is_struct()
+                        && (self.typeof_exp(elem_init) == mem.member_full_type
+                            || (!string_literal
+                                && Self::static_aggregate_initializer(elem_init).is_some())))
+                        || (mem.member_full_type.is_array()
+                            && (string_literal
+                                || Self::static_aggregate_initializer(elem_init).is_some()))
                     {
                         let member_offset =
                             Self::checked_offset(base_offset, mem.offset, "struct initializer")?;
@@ -2052,9 +2071,19 @@ impl TackyGen {
                         break;
                     }
                     let elem_init = &elems[*index];
-                    if (Self::static_aggregate_initializer(elem_init).is_some()
-                        || matches!(elem_init, Exp::StringLiteral(_)))
-                        && (elem.is_array() || elem.is_struct())
+                    let string_literal = matches!(
+                        elem_init,
+                        Exp::StringLiteral(_)
+                            | Exp::WideStringLiteral(_)
+                            | Exp::Utf16StringLiteral(_)
+                            | Exp::Utf32StringLiteral(_)
+                    );
+                    if (elem.is_array()
+                        && (Self::static_aggregate_initializer(elem_init).is_some()
+                            || string_literal))
+                        || (elem.is_struct()
+                            && !string_literal
+                            && Self::static_aggregate_initializer(elem_init).is_some())
                     {
                         self.put_static_initializer(
                             builder,
@@ -2114,9 +2143,19 @@ impl TackyGen {
                         *index += 1;
                         continue;
                     }
-                    if (Self::static_aggregate_initializer(elem_init).is_some()
-                        || matches!(elem_init, Exp::StringLiteral(_)))
-                        && (mem.member_full_type.is_array() || mem.member_full_type.is_struct())
+                    let string_literal = matches!(
+                        elem_init,
+                        Exp::StringLiteral(_)
+                            | Exp::WideStringLiteral(_)
+                            | Exp::Utf16StringLiteral(_)
+                            | Exp::Utf32StringLiteral(_)
+                    );
+                    if (mem.member_full_type.is_array()
+                        && (Self::static_aggregate_initializer(elem_init).is_some()
+                            || string_literal))
+                        || (mem.member_full_type.is_struct()
+                            && !string_literal
+                            && Self::static_aggregate_initializer(elem_init).is_some())
                     {
                         self.put_static_initializer(
                             builder,
@@ -2337,6 +2376,19 @@ impl TackyGen {
                 if elems
                     .iter()
                     .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
+                    || (def
+                        .members
+                        .iter()
+                        .any(|member| member.member_full_type.is_struct())
+                        && elems.iter().any(|elem| {
+                            matches!(
+                                elem,
+                                Exp::StringLiteral(_)
+                                    | Exp::WideStringLiteral(_)
+                                    | Exp::Utf16StringLiteral(_)
+                                    | Exp::Utf32StringLiteral(_)
+                            )
+                        }))
                 {
                     self.emit_struct_init_at(&vd.name, init_ref, &tag, 0)?;
                     return Ok(());
@@ -2553,7 +2605,7 @@ impl TackyGen {
                                     member_addr,
                                     struct_size,
                                 );
-                            } else if let Exp::ArrayInit(ref sub_elems) = elem {
+                            } else if let Exp::ArrayInit(_) = elem {
                                 if mem_ft.is_array() {
                                     if let FullType::Array {
                                         elem: array_elem,
@@ -2591,118 +2643,12 @@ impl TackyGen {
                                         }
                                     }
                                 } else if let FullType::Struct(ref inner_tag) = mem_ft {
-                                    // Nested struct compound init
-                                    let inner_def =
-                                        self.struct_defs.get(inner_tag).cloned().ok_or_else(
-                                            || format!("Undefined struct: {}", inner_tag),
-                                        )?;
-                                    for (j, sub_elem) in sub_elems.iter().enumerate() {
-                                        if j >= inner_def.members.len() {
-                                            break;
-                                        }
-                                        let inner_mem = &inner_def.members[j];
-                                        if inner_mem.member_full_type.is_array() {
-                                            let elem_sizes = Self::compute_elem_sizes(
-                                                &inner_mem.member_full_type,
-                                                &self.struct_defs,
-                                            )?;
-                                            let scalar_t = {
-                                                let mut t = &inner_mem.member_full_type;
-                                                while let FullType::Array { elem: e, .. } = t {
-                                                    t = e;
-                                                }
-                                                t.to_ctype()
-                                            };
-                                            self.emit_array_init_flat(
-                                                &vd.name,
-                                                sub_elem,
-                                                scalar_t,
-                                                Self::checked_offset(
-                                                    0,
-                                                    member
-                                                        .offset
-                                                        .checked_add(inner_mem.offset)
-                                                        .ok_or_else(|| {
-                                                            "nested initializer offset overflows"
-                                                                .to_string()
-                                                        })?,
-                                                    "nested initializer",
-                                                )?,
-                                                &elem_sizes,
-                                            )?;
-                                        } else if inner_mem.member_full_type.is_struct() {
-                                            if let (
-                                                Exp::ArrayInit(_),
-                                                FullType::Struct(ref nested_tag),
-                                            ) = (sub_elem, &inner_mem.member_full_type)
-                                            {
-                                                self.emit_struct_init_at(
-                                                &vd.name,
-                                                sub_elem,
-                                                nested_tag,
-                                                Self::checked_offset(
-                                                    0,
-                                                    member.offset
-                                                        .checked_add(inner_mem.offset)
-                                                        .ok_or_else(|| {
-                                                            "nested initializer offset overflows"
-                                                                .to_string()
-                                                        })?,
-                                                    "nested initializer",
-                                                )?,
-                                                )?;
-                                            } else {
-                                                self.assert_pointer_initializer_assignable(
-                                                    &inner_mem.member_full_type,
-                                                    sub_elem,
-                                                )?;
-                                                let (val, val_type) =
-                                                    self.emit_exp(sub_elem.clone())?;
-                                                let target_type = inner_mem.member_type;
-                                                let val_conv =
-                                                    self.convert_to(val, val_type, target_type);
-                                                self.emit(TackyInstr::CopyToOffset {
-                                                    src: val_conv,
-                                                    dst_name: vd.name.clone(),
-                                                    offset: Self::checked_offset(
-                                                        0,
-                                                        member.offset
-                                                            .checked_add(inner_mem.offset)
-                                                            .ok_or_else(|| {
-                                                                "nested initializer offset overflows"
-                                                                    .to_string()
-                                                            })?,
-                                                        "nested initializer",
-                                                    )?,
-                                                });
-                                            }
-                                        } else {
-                                            self.assert_pointer_initializer_assignable(
-                                                &inner_mem.member_full_type,
-                                                sub_elem,
-                                            )?;
-                                            let (val, val_type) =
-                                                self.emit_exp(sub_elem.clone())?;
-                                            let target_type = inner_mem.member_type;
-                                            let val_conv =
-                                                self.convert_to(val, val_type, target_type);
-                                            self.emit(TackyInstr::CopyToOffset {
-                                                src: val_conv,
-                                                dst_name: vd.name.clone(),
-                                                offset: Self::checked_offset(
-                                                    0,
-                                                    member
-                                                        .offset
-                                                        .checked_add(inner_mem.offset)
-                                                        .ok_or_else(|| {
-                                                            "nested initializer offset overflows"
-                                                                .to_string()
-                                                        })?,
-                                                    "nested initializer",
-                                                )?,
-                                            });
-                                        }
-                                    }
+                                    self.emit_struct_init_at(
+                                        &vd.name,
+                                        elem,
+                                        inner_tag,
+                                        member_offset,
+                                    )?;
                                 }
                             }
                         } else {
@@ -4502,6 +4448,7 @@ impl TackyGen {
         let mut struct_param_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
         let mut hfa_param_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut hfa_param_fixups: Vec<(String, Vec<(String, i64)>)> = Vec::new();
+        let mut indirect_param_fixups: Vec<(String, String, usize)> = Vec::new();
         let mut complex_param_fixups: Vec<(String, usize)> = Vec::new();
         if let Some(ref ret_ptr) = hidden_ret_ptr_name {
             tacky_params.push(ret_ptr.clone());
@@ -4536,7 +4483,7 @@ impl TackyGen {
 
             if let FullType::Struct(ref tag) = ft {
                 if let Some(def) = self.struct_defs.get(tag).cloned() {
-                    let classes = def.classify_with(&self.struct_defs);
+                    let classes = self.classify_struct_abi(&def);
                     let hfa_fields = if self.target.arch == Arch::AArch64 {
                         def.hfa_fields_with(&self.struct_defs)
                     } else {
@@ -4565,6 +4512,12 @@ impl TackyGen {
                         struct_param_groups.push((group_start, count, vec![true; count]));
                         hfa_param_groups.push((group_start, count, hfa_elem, count));
                         hfa_param_fixups.push((name.clone(), fixups));
+                    } else if self.target.arch == Arch::AArch64 && def.size > 16 {
+                        let param_name = format!("{}_indirect", name);
+                        self.var_types.insert(param_name.clone(), CType::Pointer);
+                        self.symbol_types.insert(param_name.clone(), CType::Pointer);
+                        tacky_params.push(param_name.clone());
+                        indirect_param_fixups.push((name.clone(), param_name, def.size));
                     } else if classes.len() == 1 && classes[0] == ParamClass::Memory {
                         let param_name = format!("{}_mem", name);
                         let param_idx = tacky_params.len();
@@ -4593,7 +4546,7 @@ impl TackyGen {
                         }
                     }
                     // Register the original struct var — allocate enough for eightbyte storage
-                    let classes = def.classify_with(&self.struct_defs);
+                    let classes = self.classify_struct_abi(&def);
                     let alloc_size = std::cmp::max(def.size, classes.len() * 8);
                     if !is_hfa_param {
                         struct_param_fixups.push((name.clone(), tag.clone(), def));
@@ -4633,6 +4586,11 @@ impl TackyGen {
                 }
                 let is_fp = elem_type.is_floating();
                 struct_param_groups.push((group_start, 2, vec![is_fp, is_fp]));
+                if self.target.arch == Arch::AArch64
+                    && matches!(elem_type, CType::Float | CType::Double)
+                {
+                    hfa_param_groups.push((group_start, 2, elem_type, 2));
+                }
                 complex_param_fixups.push((name.clone(), elem_size));
                 self.register_var(name, ft.clone());
                 self.array_sizes
@@ -4656,7 +4614,7 @@ impl TackyGen {
 
         // Reassemble struct params from eightbytes
         for (name, _tag, def) in &struct_param_fixups {
-            let classes = def.classify_with(&self.struct_defs);
+            let classes = self.classify_struct_abi(def);
             if classes.len() == 1 && classes[0] == ParamClass::Memory {
                 continue;
             }
@@ -4679,6 +4637,11 @@ impl TackyGen {
                     offset: eb_offset,
                 });
             }
+        }
+
+        // Copy indirectly passed parameters into their local parameter objects.
+        for (name, pointer, size) in &indirect_param_fixups {
+            self.emit_struct_copy_to(TackyVal::Var(pointer.clone()), name, *size);
         }
 
         // Reassemble AArch64 HFA params from their per-member registers.
@@ -4732,6 +4695,7 @@ impl TackyGen {
             struct_param_groups,
             hfa_param_groups,
             return_hfa,
+            hidden_return: ret_needs_hidden_ptr,
         }))
     }
 }

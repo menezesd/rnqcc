@@ -10,6 +10,43 @@ impl TackyGen {
         args: Vec<Exp>,
         no_visible_prototype: bool,
     ) -> TackyResult<(TackyVal, CType)> {
+        if name == "__builtin_flt_rounds" && !args.is_empty() {
+            return Err("__builtin_flt_rounds requires no arguments".to_string());
+        }
+        let typed_overflow = name
+            .strip_prefix("__builtin_")
+            .and_then(|typed| typed.strip_suffix("_overflow"))
+            .and_then(|stem| stem.split_at_checked(1))
+            .filter(|(signedness, _)| matches!(*signedness, "s" | "u"));
+        if let Some((signedness, rest)) = typed_overflow {
+            let operation = ["add", "sub", "mul"]
+                .into_iter()
+                .find_map(|op| rest.strip_prefix(op).map(|suffix| (op, suffix)));
+            if let Some((op, suffix @ ("" | "l" | "ll"))) = operation {
+                if args.len() != 3 {
+                    return Err(format!("{name} requires three arguments"));
+                }
+                let ty = match (signedness, suffix) {
+                    ("s", "") => CType::Int,
+                    ("u", "") => CType::UInt,
+                    ("s", _) => CType::Long,
+                    _ => CType::ULong,
+                };
+                match self.typeof_exp(&args[2]) {
+                    FullType::Pointer(inner) if inner.to_ctype() == ty => {}
+                    _ => return Err(format!("{name} requires a pointer to its result type")),
+                }
+                let mut converted = args;
+                for arg in &mut converted[..2] {
+                    *arg = Exp::Cast(ty, None, Box::new(arg.clone()));
+                }
+                return self.emit_function_call(
+                    format!("__builtin_{op}_overflow"),
+                    converted,
+                    false,
+                );
+            }
+        }
         if let Some(inlined) = self.expand_inline_va_arg_pack_call(&name, &args) {
             return self.emit_exp(inlined);
         }
@@ -395,6 +432,13 @@ impl TackyGen {
             let tag = self.resolve_struct_tag_name(tag);
             let ft = FullType::Struct(tag.to_string());
             let struct_size = ft.byte_size_with(&self.struct_defs);
+            let indirect = self.target.arch == Arch::AArch64
+                && self.target.os == crate::target::TargetOs::MacOs
+                && struct_size > 16
+                && self
+                    .struct_defs
+                    .get(&tag)
+                    .is_some_and(|def| def.hfa_fields_with(&self.struct_defs).is_none());
             let (slot_ptr, ap_store) = match &args[0] {
                 Exp::Var(ap_name) => (
                     self.emit_exp(args[0].clone())?.0,
@@ -413,13 +457,29 @@ impl TackyGen {
                 }
             };
             let dst = self.fresh_tmp_full(&ft);
-            let slot_ptr =
-                self.emit_aligned_pointer(slot_ptr, ft.alignment_with(&self.struct_defs).min(16));
+            let slot_ptr = self.emit_aligned_pointer(
+                slot_ptr,
+                if indirect {
+                    8
+                } else {
+                    ft.alignment_with(&self.struct_defs).min(16)
+                },
+            );
+            let value_ptr = if indirect {
+                let ptr = self.fresh_tmp(CType::Pointer);
+                self.emit(TackyInstr::Load {
+                    src_ptr: slot_ptr.clone(),
+                    dst: ptr.clone(),
+                });
+                ptr
+            } else {
+                slot_ptr.clone()
+            };
             if let TackyVal::Var(ref dst_name) = dst {
-                self.emit_struct_copy_to(slot_ptr.clone(), dst_name, struct_size);
+                self.emit_struct_copy_to(value_ptr, dst_name, struct_size);
             }
             let next = self.fresh_tmp(CType::Pointer);
-            let slot_size = struct_size
+            let slot_size = if indirect { 8 } else { struct_size }
                 .checked_add(7)
                 .map(|rounded| rounded / 8 * 8)
                 .ok_or_else(|| "__builtin_va_arg struct slot size overflow".to_string())?;
@@ -1239,6 +1299,11 @@ impl TackyGen {
                 tacky_args.push(imag);
                 let lane_is_float = elem_type.is_floating();
                 struct_arg_groups.push((group_start, 2, vec![lane_is_float, lane_is_float]));
+                if self.target.arch == Arch::AArch64
+                    && matches!(elem_type, CType::Float | CType::Double)
+                {
+                    hfa_arg_groups.push((group_start, 2, elem_type, 2));
+                }
                 if i + 1 == param_types.len() {
                     fixed_flat_arg_count = tacky_args.len();
                 }
@@ -1269,11 +1334,18 @@ impl TackyGen {
                 };
 
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
-                    let classes = def.classify_with(&self.struct_defs);
-                    let is_variadic_extra = variadic && i >= param_types.len();
+                    let classes = self.classify_struct_abi(&def);
+                    let is_variadic_extra = variadic
+                        && i >= param_types.len()
+                        && !(self.target.arch == Arch::AArch64
+                            && self.target.os == crate::target::TargetOs::Linux);
                     let is_aarch64_hfa = self.target.arch == Arch::AArch64
                         && def.hfa_fields_with(&self.struct_defs).is_some();
-                    if is_variadic_extra
+                    if self.target.arch == Arch::AArch64 && !is_aarch64_hfa && def.size > 16 {
+                        tacky_args.push(
+                            self.emit_aarch64_indirect_struct_arg(val, &val_ft, &tag, def.size),
+                        );
+                    } else if is_variadic_extra
                         || (!is_aarch64_hfa
                             && classes.len() == 1
                             && classes[0] == ParamClass::Memory)
@@ -1479,7 +1551,7 @@ impl TackyGen {
             if let FullType::Struct(ref tag) = rft {
                 if let TackyVal::Var(ref tmp_name) = tmp {
                     if let Some(def) = self.struct_defs.get(tag) {
-                        let classes = def.classify_with(&self.struct_defs);
+                        let classes = self.classify_struct_abi(def);
                         let alloc_size = std::cmp::max(def.size, classes.len() * 8);
                         self.array_sizes.insert(tmp_name.clone(), alloc_size);
                     }
@@ -1674,6 +1746,11 @@ impl TackyGen {
                 tacky_args.push(imag);
                 let lane_is_float = elem_type.is_floating();
                 struct_arg_groups.push((group_start, 2, vec![lane_is_float, lane_is_float]));
+                if self.target.arch == Arch::AArch64
+                    && matches!(elem_type, CType::Float | CType::Double)
+                {
+                    hfa_arg_groups.push((group_start, 2, elem_type, 2));
+                }
                 if i + 1 == param_types.len() {
                     fixed_flat_arg_count = tacky_args.len();
                 }
@@ -1704,11 +1781,18 @@ impl TackyGen {
                 };
 
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
-                    let classes = def.classify_with(&self.struct_defs);
-                    let is_variadic_extra = variadic && i >= param_types.len();
+                    let classes = self.classify_struct_abi(&def);
+                    let is_variadic_extra = variadic
+                        && i >= param_types.len()
+                        && !(self.target.arch == Arch::AArch64
+                            && self.target.os == crate::target::TargetOs::Linux);
                     let is_aarch64_hfa = self.target.arch == Arch::AArch64
                         && def.hfa_fields_with(&self.struct_defs).is_some();
-                    if is_variadic_extra
+                    if self.target.arch == Arch::AArch64 && !is_aarch64_hfa && def.size > 16 {
+                        tacky_args.push(
+                            self.emit_aarch64_indirect_struct_arg(val, &val_ft, &tag, def.size),
+                        );
+                    } else if is_variadic_extra
                         || (!is_aarch64_hfa
                             && classes.len() == 1
                             && classes[0] == ParamClass::Memory)
@@ -1887,7 +1971,7 @@ impl TackyGen {
         if let FullType::Struct(ref tag) = ret_ft {
             if let TackyVal::Var(ref dst_name) = dst {
                 if let Some(def) = self.struct_defs.get(tag) {
-                    let classes = def.classify_with(&self.struct_defs);
+                    let classes = self.classify_struct_abi(def);
                     let alloc_size = std::cmp::max(def.size, classes.len() * 8);
                     self.array_sizes.insert(dst_name.clone(), alloc_size);
                 }
@@ -3375,7 +3459,7 @@ impl TackyGen {
         let ft = self.typeof_exp(exp);
         match ft {
             FullType::Struct(t) => Ok(t),
-            FullType::Pointer(inner) => match *inner {
+            FullType::Pointer(inner) | FullType::Array { elem: inner, .. } => match *inner {
                 FullType::Struct(t) => Ok(t),
                 _ => Err(format!("dot_inner_tag: pointer to non-struct: {:?}", inner)),
             },
@@ -3833,6 +3917,37 @@ impl TackyGen {
         val
     }
 
+    /// AAPCS64 passes large composites by pointer to a caller-owned copy.
+    fn emit_aarch64_indirect_struct_arg(
+        &mut self,
+        value: TackyVal,
+        value_type: &FullType,
+        tag: &str,
+        size: usize,
+    ) -> TackyVal {
+        let src = if value_type.is_struct() {
+            let addr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::GetAddress {
+                src: value,
+                dst: addr.clone(),
+            });
+            addr
+        } else {
+            value
+        };
+        let copy = self.fresh_tmp_full(&FullType::Struct(tag.to_string()));
+        let TackyVal::Var(copy_name) = &copy else {
+            unreachable!()
+        };
+        self.emit_struct_copy_to(src, copy_name, size);
+        let addr = self.fresh_tmp(CType::Pointer);
+        self.emit(TackyInstr::GetAddress {
+            src: copy,
+            dst: addr.clone(),
+        });
+        addr
+    }
+
     /// Emit a word-by-word struct copy from src address to dst name
     pub(super) fn emit_struct_copy_to(
         &mut self,
@@ -3840,6 +3955,15 @@ impl TackyGen {
         dst_name: &str,
         struct_size: usize,
     ) {
+        if struct_size > 128 {
+            let dst_addr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::GetAddress {
+                src: TackyVal::Var(dst_name.to_string()),
+                dst: dst_addr.clone(),
+            });
+            self.emit_struct_copy_ptr_to_ptr(src_addr, dst_addr, struct_size);
+            return;
+        }
         let mut off = 0usize;
         while off + 8 <= struct_size {
             let ptr = self.fresh_tmp(CType::Pointer);
@@ -4001,6 +4125,51 @@ impl TackyGen {
         struct_size: usize,
     ) {
         let mut off = 0usize;
+        if struct_size > 128 {
+            let bulk_size = struct_size / 8 * 8;
+            let offset = self.fresh_tmp(CType::Long);
+            self.emit(TackyInstr::Copy {
+                src: TackyVal::Constant(0),
+                dst: offset.clone(),
+            });
+            let loop_label = self.fresh_label("aggregate_copy");
+            self.emit(TackyInstr::Label(loop_label.clone()));
+            let src_ptr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::Binary {
+                op: TackyBinaryOp::Add,
+                left: src_addr.clone(),
+                right: offset.clone(),
+                dst: src_ptr.clone(),
+            });
+            let word = self.fresh_tmp(CType::Long);
+            self.emit(TackyInstr::Load {
+                src_ptr,
+                dst: word.clone(),
+            });
+            let dst_ptr = self.fresh_tmp(CType::Pointer);
+            self.emit(TackyInstr::Binary {
+                op: TackyBinaryOp::Add,
+                left: dst_addr.clone(),
+                right: offset.clone(),
+                dst: dst_ptr.clone(),
+            });
+            self.emit(TackyInstr::Store { src: word, dst_ptr });
+            self.emit(TackyInstr::Binary {
+                op: TackyBinaryOp::Add,
+                left: offset.clone(),
+                right: TackyVal::Constant(8),
+                dst: offset.clone(),
+            });
+            let more = self.fresh_tmp(CType::Int);
+            self.emit(TackyInstr::Binary {
+                op: TackyBinaryOp::LessThan,
+                left: offset,
+                right: TackyVal::Constant(bulk_size as i64),
+                dst: more.clone(),
+            });
+            self.emit(TackyInstr::JumpIfNotZero(more, loop_label));
+            off = bulk_size;
+        }
         while off + 8 <= struct_size {
             let src_ptr = self.fresh_tmp(CType::Pointer);
             self.emit(TackyInstr::Binary {

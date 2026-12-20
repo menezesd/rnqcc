@@ -5433,8 +5433,8 @@ fn aarch64_linux_long_double_uses_binary128_helpers() {
     let id_after_label = id_start + id_label.len();
     let id_rest = &asm[id_after_label..];
     let id_body = &id_rest[..id_rest.find("\nadd:\n").unwrap_or(id_rest.len())];
-    assert!(!id_body.contains("\tstr q9,"), "{id_body}");
-    assert!(!id_body.contains("\tldr q9, [sp"), "{id_body}");
+    assert!(!id_body.contains("\tstr q16,"), "{id_body}");
+    assert!(!id_body.contains("\tldr q16, [sp"), "{id_body}");
     assert!(!id_body.contains("\tmov v0.16b"), "{id_body}");
     assert!(asm.contains("str q0, [sp"), "{asm}");
     assert!(asm.contains("str q1, [sp"), "{asm}");
@@ -6515,6 +6515,43 @@ fn warning_controls_can_disable_or_promote_warnings() {
 }
 
 #[test]
+fn warning_error_flags_follow_command_line_order() {
+    let src = TempPath::new("warning-error-order", "i");
+    std::fs::write(src.path(), "int f(void) { return 1; 1 + 2; }\n").unwrap();
+    for (flags, success) in [
+        (&["-Werror", "-Werror", "-Wno-error"][..], true),
+        (&["-Wno-error", "-Wno-error", "-Werror"][..], false),
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .args(["--stage", "validate"])
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{}", stderr(output));
+    }
+}
+
+#[test]
+fn repeated_driver_flags_are_accepted() {
+    let src = TempPath::new("repeated-driver-flags", "i");
+    std::fs::write(src.path(), "int main(void) { return 0; }\n").unwrap();
+    let output = Command::new(rnqcc())
+        .args([
+            "-Wall",
+            "-Wall",
+            "--optimize",
+            "--optimize",
+            "--stage",
+            "validate",
+        ])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+}
+
+#[test]
 fn warns_on_comparison_of_distinct_pointer_types() {
     let src = temp_file("distinct-pointer-comparison-warning", "i");
     let out = temp_file("distinct-pointer-comparison-warning", "s");
@@ -7066,7 +7103,7 @@ fn emits_aarch64_macos_varargs_tail_on_stack() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("ldr x0, [sp]"));
-    assert!(asm.contains("str d9, [sp]"));
+    assert!(asm.contains("str d16, [sp]"));
     assert!(asm.contains("bl _printf"));
     assert!(!asm.contains("fmov d0"));
 
@@ -7496,7 +7533,7 @@ fn emits_aarch64_assembly_for_double_return_constant() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("fmov d0, #1.5"));
-    assert!(!asm.contains("str d9, [sp"));
+    assert!(!asm.contains("str d16, [sp"));
     assert!(!asm.contains("ldr d0, [sp"));
 
     let _ = std::fs::remove_file(src);
@@ -7522,7 +7559,7 @@ fn emits_aarch64_assembly_for_double_arithmetic() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("str d0, [sp]"));
     assert!(asm.contains("str d1, [sp, #8]"));
-    assert!(asm.contains("fadd d0, d0, d10"));
+    assert!(asm.contains("fadd d0, d0, d17"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -7545,7 +7582,7 @@ fn emits_aarch64_assembly_for_double_comparison() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    assert!(asm.contains("fcmp d9, d10"));
+    assert!(asm.contains("fcmp d16, d17"));
     assert!(asm.contains("cset w0, lo"));
 
     let _ = std::fs::remove_file(src);
@@ -7603,8 +7640,8 @@ fn emits_aarch64_assembly_for_stack_double_argument() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("str d7, [sp, #56]"));
     assert!(asm.contains("sub sp, sp, #16"));
-    assert!(asm.contains("str d9, [sp]"));
-    assert!(asm.contains("ldr d9, [sp, #80]"));
+    assert!(asm.contains("str d16, [sp]"));
+    assert!(asm.contains("ldr d16, [sp, #80]"));
     assert!(asm.contains("bl ninth"));
 
     let _ = std::fs::remove_file(src);
@@ -7702,7 +7739,7 @@ fn emits_aarch64_assembly_for_double_negation_and_logical_not() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("fneg d0, d0"));
-    assert!(asm.contains("fcmp d9, #0.0"));
+    assert!(asm.contains("fcmp d16, #0.0"));
     assert!(asm.contains("cset w0, eq"));
 
     let _ = std::fs::remove_file(src);
@@ -7733,7 +7770,7 @@ fn emits_aarch64_assembly_for_mixed_integer_and_double_arguments() {
     assert!(asm.contains("str d0, [sp, #8]"));
     assert!(asm.contains("str w1, [sp, #16]"));
     assert!(asm.contains("str d1, [sp, #24]"));
-    assert!(asm.contains("fadd d0, d0, d10"));
+    assert!(asm.contains("fadd d0, d0, d17"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -9911,7 +9948,687 @@ fn emits_aarch64_assembly_for_float_struct_argument_and_return() {
 }
 
 #[test]
-fn emits_aarch64_assembly_for_large_stack_struct_argument() {
+fn inferred_local_array_bounds_are_visible_to_later_declarators() {
+    let src = TempPath::new("inferred-local-array-bound", "c");
+    let exe = TempPath::new("inferred-local-array-bound", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        int main(void) {
+            char text[] = "hello";
+            char copy[sizeof(text) - 1];
+            int first[] = {1, 2, 3}, second[] = {4, 5}, third[sizeof(second) / sizeof(int)];
+            copy[4] = 'o';
+            third[1] = first[2] + second[1];
+            return !(sizeof(copy) == 5 && sizeof(third) == 2 * sizeof(int) &&
+                     copy[4] == 'o' && third[1] == 8);
+        }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(exe.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn static_initializers_can_use_sizeof_dereferenced_arrays() {
+    let src = TempPath::new("static-sizeof-array-deref", "c");
+    let exe = TempPath::new("static-sizeof-array-deref", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        static unsigned char values[][16] = {{1}, {2}, {3}};
+        static unsigned long count = sizeof(values) / sizeof(*values);
+        static unsigned long row = sizeof(*values);
+        int main(void) {
+            static int local_count = sizeof(values) / sizeof(*values);
+            return !(count == 3 && row == 16 && local_count == 3);
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn function_typedef_declarations_are_functions_not_objects() {
+    let src = TempPath::new("function-typedef-declaration", "c");
+    let exe = TempPath::new("function-typedef-declaration", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        typedef int callback(int);
+        typedef callback callback_alias;
+        callback compute, other;
+        callback_alias aliased;
+        callback *pointer = compute;
+        int compute(int x) { return x + 1; }
+        int other(int x) { return x * 2; }
+        int aliased(int x) { return x - 1; }
+        int apply(callback f, int x) { return f(x); }
+        int main(void) {
+            typedef int local_callback(int);
+            local_callback other;
+            return !(compute(41) == 42 && other(21) == 42 && aliased(43) == 42 &&
+                     pointer(41) == 42 && apply(compute, 41) == 42);
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn rejects_function_typed_struct_members() {
+    let src = TempPath::new("function-typed-member", "c");
+    std::fs::write(
+        src.path(),
+        "typedef int callback(int); struct invalid { callback member; };\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--stage", "parse"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(output).contains("member cannot have function type"));
+}
+
+#[test]
+fn builtin_bzero_links_and_clears_only_requested_bytes() {
+    let src = TempPath::new("builtin-bzero", "c");
+    let exe = TempPath::new("builtin-bzero", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        int main(void) {
+            unsigned char data[] = {1, 2, 3, 4};
+            int offset = 1;
+            __builtin_bzero(data + offset++, 2);
+            return !(offset == 2 && data[0] == 1 && data[1] == 0 &&
+                     data[2] == 0 && data[3] == 4);
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn compound_assignment_through_array_arrow() {
+    let src = TempPath::new("array-arrow-compound", "c");
+    let exe = TempPath::new("array-arrow-compound", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        struct item { int flags; };
+        int main(void) {
+            struct item items[1];
+            items->flags = 4;
+            items->flags |= 2;
+            items->flags += 3;
+            return items[0].flags != 9;
+        }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(exe.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn aarch64_hfa_register_exhaustion_interoperates_with_host_compiler() {
+    let host_src = TempPath::new("hfa-host", "c");
+    let host_obj = TempPath::new("hfa-host", "o");
+    let src = TempPath::new("hfa-rnqcc", "c");
+    let exe = TempPath::new("hfa-interop", "bin");
+    let declarations = r#"
+        struct pair { double x, y; };
+        struct __attribute__((aligned(16))) aligned_pair { float x, y; };
+        struct mixed { long x; double y; };
+        struct ints { long x, y; };
+        union floats { float x; float a[2]; };
+        struct nested { union floats u; float z; };
+        int host_fn(double, double, double, double, double, double, double, struct pair, double);
+        int rn_fn(double, double, double, double, double, double, double, struct pair, double);
+        struct aligned_pair host_aligned(struct aligned_pair);
+        struct aligned_pair rn_aligned(struct aligned_pair);
+        struct mixed host_mixed(struct mixed);
+        struct mixed rn_mixed(struct mixed);
+        int host_ints(long, long, long, long, long, long, long, struct ints, long);
+        int rn_ints(long, long, long, long, long, long, long, struct ints, long);
+        struct nested host_nested(struct nested);
+        struct nested rn_nested(struct nested);
+    "#;
+    std::fs::write(
+        host_src.path(),
+        format!(
+            r#"{declarations}
+        int host_fn(double a, double b, double c, double d, double e, double f,
+                    double g, struct pair p, double tail) {{
+            return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 &&
+                   g == 7 && p.x == 8 && p.y == 9 && tail == 10;
+        }}
+        int host_calls_rn(void) {{
+            struct pair p = {{8, 9}};
+            struct aligned_pair a = {{3, 4}};
+            struct aligned_pair b = rn_aligned(a);
+            struct mixed m = {{12, 3.5}};
+            struct mixed n = rn_mixed(m);
+            struct ints i = {{8, 9}};
+            struct nested j; j.u.a[0] = 1; j.u.a[1] = 2; j.z = 3;
+            struct nested k = rn_nested(j);
+            return rn_fn(1, 2, 3, 4, 5, 6, 7, p, 10) && b.x == 4 && b.y == 6 &&
+                   n.x == 13 && n.y == 5.5 && rn_ints(1, 2, 3, 4, 5, 6, 7, i, 10) &&
+                   k.u.a[0] == 2 && k.u.a[1] == 4 && k.z == 6;
+        }}
+        struct aligned_pair host_aligned(struct aligned_pair a) {{ a.x++; a.y += 2; return a; }}
+        struct mixed host_mixed(struct mixed a) {{ a.x++; a.y += 2; return a; }}
+        struct nested host_nested(struct nested a) {{ a.u.a[0]++; a.u.a[1] += 2; a.z += 3; return a; }}
+        int host_ints(long a, long b, long c, long d, long e, long f, long g,
+                      struct ints i, long tail) {{
+            return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 &&
+                   g == 7 && i.x == 8 && i.y == 9 && tail == 10;
+        }}
+    "#
+        ),
+    )
+    .unwrap();
+    let output = Command::new("cc")
+        .arg("-O2")
+        .arg("-c")
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(
+        src.path(),
+        format!(
+            r#"{declarations}
+        int host_calls_rn(void);
+        int rn_fn(double a, double b, double c, double d, double e, double f,
+                  double g, struct pair p, double tail) {{
+            return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 &&
+                   g == 7 && p.x == 8 && p.y == 9 && tail == 10;
+        }}
+        struct aligned_pair rn_aligned(struct aligned_pair a) {{ a.x++; a.y += 2; return a; }}
+        struct mixed rn_mixed(struct mixed a) {{ a.x++; a.y += 2; return a; }}
+        struct nested rn_nested(struct nested a) {{ a.u.a[0]++; a.u.a[1] += 2; a.z += 3; return a; }}
+        int rn_ints(long a, long b, long c, long d, long e, long f, long g,
+                    struct ints i, long tail) {{
+            return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 &&
+                   g == 7 && i.x == 8 && i.y == 9 && tail == 10;
+        }}
+        int main(void) {{
+            struct pair p = {{8, 9}};
+            struct aligned_pair a = {{3, 4}};
+            struct aligned_pair b = host_aligned(a);
+            struct mixed m = {{12, 3.5}};
+            struct mixed n = host_mixed(m);
+            struct ints i = {{8, 9}};
+            struct nested j; j.u.a[0] = 1; j.u.a[1] = 2; j.z = 3;
+            struct nested k = host_nested(j);
+            return !(host_fn(1, 2, 3, 4, 5, 6, 7, p, 10) && host_calls_rn() &&
+                     b.x == 4 && b.y == 6 && n.x == 13 && n.y == 5.5 &&
+                     host_ints(1, 2, 3, 4, 5, 6, 7, i, 10) &&
+                     k.u.a[0] == 2 && k.u.a[1] == 4 && k.z == 6);
+        }}
+    "#
+        ),
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .arg(host_obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn aarch64_darwin_variadic_hfa_interoperates_with_host_compiler() {
+    let host_src = TempPath::new("hfa-varargs-host", "c");
+    let host_obj = TempPath::new("hfa-varargs-host", "o");
+    let src = TempPath::new("hfa-varargs-rnqcc", "c");
+    let exe = TempPath::new("hfa-varargs", "bin");
+    std::fs::write(
+        host_src.path(),
+        r#"
+        #include <stdarg.h>
+        struct pair { double x, y; };
+        struct big { long x, y, z; };
+        int host_check(int marker, ...) {
+            va_list ap;
+            va_start(ap, marker);
+            struct pair p = va_arg(ap, struct pair);
+            struct big b = va_arg(ap, struct big);
+            double tail = va_arg(ap, double);
+            va_end(ap);
+            return marker == 42 && p.x == 8 && p.y == 9 && tail == 10 &&
+                   b.x == 11 && b.y == 12 && b.z == 13;
+        }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new("cc")
+        .arg("-c")
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(
+        src.path(),
+        r#"
+        struct pair { double x, y; };
+        struct big { long x, y, z; };
+        int host_check(int, ...);
+        int main(void) {
+            struct pair p = {8, 9};
+            struct big b = {11, 12, 13};
+            return !host_check(42, p, b, 10.0);
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .arg(host_obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn aarch64_large_returns_interoperate_with_host_compiler() {
+    let host_src = TempPath::new("large-return-host", "c");
+    let host_obj = TempPath::new("large-return-host", "o");
+    let src = TempPath::new("large-return-rnqcc", "c");
+    let exe = TempPath::new("large-return", "bin");
+    let declarations = r#"
+        struct big { long x, y, z; };
+        struct big host_make(long, long, long, long, long, long, long, long, long);
+        struct big rn_make(long, long, long, long, long, long, long, long, long);
+        long host_take(long, long, long, long, long, long, long, long, struct big, long);
+        long rn_take(long, long, long, long, long, long, long, long, struct big, long);
+        long host_short(struct big, long);
+        long rn_short(struct big, long);
+    "#;
+    std::fs::write(host_src.path(), format!(r#"{declarations}
+        struct big host_make(long a,long b,long c,long d,long e,long f,long g,long h,long i) {{
+            struct big v = {{a+b+c, d+e+f, g+h+i}}; return v;
+        }}
+        int host_check(void) {{
+            struct big v = rn_make(1,2,3,4,5,6,7,8,9);
+            long result = rn_take(1,2,3,4,5,6,7,8,v,10);
+            long (*fn)(struct big, long) = rn_short;
+            return v.x == 6 && v.y == 15 && v.z == 24 && result == 99 && fn(v, 10) == 55;
+        }}
+        long host_short(struct big v, long i) {{ v.x++; return v.x + v.y + v.z + i - 1; }}
+        long host_take(long a,long b,long c,long d,long e,long f,long g,long h,struct big v,long i) {{
+            v.x += 1; return a+b+c+d+e+f+g+h+v.x+v.y+v.z+i+7;
+        }}
+    "#)).unwrap();
+    let output = Command::new("cc")
+        .arg("-c")
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(
+        src.path(),
+        format!(
+            r#"{declarations}
+        int host_check(void);
+        struct big rn_make(long a,long b,long c,long d,long e,long f,long g,long h,long i) {{
+            struct big v = {{a+b+c, d+e+f, g+h+i}}; return v;
+        }}
+        long rn_take(long a,long b,long c,long d,long e,long f,long g,long h,struct big v,long i) {{
+            v.x += 1; return a+b+c+d+e+f+g+h+v.x+v.y+v.z+i+7;
+        }}
+        long rn_short(struct big v, long i) {{ v.x++; return v.x + v.y + v.z + i - 1; }}
+        int main(void) {{
+            struct big v = host_make(1,2,3,4,5,6,7,8,9);
+            long result = host_take(1,2,3,4,5,6,7,8,v,10);
+            long (*fn)(struct big, long) = host_short;
+            return !(fn(v, 10) == 55 && v.x == 6 && v.y == 15 && v.z == 24 &&
+                     result == 99 && host_check());
+        }}
+    "#
+        ),
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .arg(host_obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn aarch64_darwin_packs_fixed_stack_arguments_for_host_interop() {
+    let host_src = TempPath::new("darwin-packed-stack-host", "c");
+    let host_obj = TempPath::new("darwin-packed-stack-host", "o");
+    let src = TempPath::new("darwin-packed-stack-rnqcc", "c");
+    let exe = TempPath::new("darwin-packed-stack", "bin");
+    let decls = r#"
+        struct hfa { float x,y,z; };
+        struct small { unsigned char x,y,z; };
+        int host_fixed(long,long,long,long,long,long,long,long,char,unsigned short,int,char,
+                       double,double,double,double,double,double,double,double,float,float,double);
+        int rn_fixed(long,long,long,long,long,long,long,long,char,unsigned short,int,char,
+                     double,double,double,double,double,double,double,double,float,float,double);
+        int host_variadic(long,long,long,long,long,long,long,long,char,char,...);
+        int rn_variadic(long,long,long,long,long,long,long,long,char,char,...);
+        int host_hfa(long,long,long,long,long,long,long,long,char,double,double,double,double,double,double,double,struct hfa,float,char);
+        int rn_hfa(long,long,long,long,long,long,long,long,char,double,double,double,double,double,double,double,struct hfa,float,char);
+        int host_small(long,long,long,long,long,long,long,long,char,struct small,char);
+        int rn_small(long,long,long,long,long,long,long,long,char,struct small,char);
+        int host_wide(long,long,long,long,long,long,long,__int128,long);
+        int rn_wide(long,long,long,long,long,long,long,__int128,long);
+        int host_wide_stack(long,long,long,long,long,long,long,long,char,__int128,char);
+        int rn_wide_stack(long,long,long,long,long,long,long,long,char,__int128,char);
+        int host_identity(int);
+    "#;
+    std::fs::write(host_src.path(), format!(r#"{decls}
+        #include <stdarg.h>
+        int host_identity(int x) {{ return x; }}
+        int host_fixed(long a,long b,long c,long d,long e,long f,long g,long h,
+                       char x,unsigned short y,int z,char q,
+                       double p0,double p1,double p2,double p3,double p4,double p5,double p6,double p7,
+                       float r,float s,double t) {{
+            return a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && g==7 && h==8 &&
+                   host_identity(x)==-9 && y==60000 && z==123456 && q==11 && p0==1 && p7==8 &&
+                   r==1.25f && s==-2.5f && t==7.5 && p1==2 && p2==3 && p3==4 && p4==5 && p5==6 && p6==7;
+        }}
+        int host_variadic(long a,long b,long c,long d,long e,long f,long g,long h,char x,char y,...) {{
+            va_list ap; va_start(ap,y); int i=va_arg(ap,int); double v=va_arg(ap,double); va_end(ap);
+            return a==1 && h==8 && x==9 && y==10 && i==11 && v==12.5;
+        }}
+        int host_hfa(long a,long b,long c,long d,long e,long f,long g,long h,char x,
+                     double p0,double p1,double p2,double p3,double p4,double p5,double p6,
+                     struct hfa v,float t,char y) {{
+            return a==1 && h==8 && x==9 && p0==1 && p6==7 && v.x==2 && v.y==3 && v.z==4 && t==5 && y==6;
+        }}
+        int host_small(long a,long b,long c,long d,long e,long f,long g,long h,char x,struct small v,char y) {{
+            return a==1 && h==8 && x==9 && v.x==10 && v.y==11 && v.z==12 && y==13;
+        }}
+        int host_wide(long a,long b,long c,long d,long e,long f,long g,__int128 v,long tail) {{
+            return a==1 && g==7 && (unsigned long)(v>>64)==(1UL<<36) && (unsigned long)v==42 && tail==13;
+        }}
+        int host_wide_stack(long a,long b,long c,long d,long e,long f,long g,long h,char x,__int128 v,char y) {{
+            return a==1 && h==8 && x==9 && (unsigned long)(v>>64)==(1UL<<36) && (unsigned long)v==42 && y==13;
+        }}
+        int host_calls_rn(void) {{
+            struct hfa h = {{2,3,4}}; struct small s = {{10,11,12}};
+            __int128 w = ((__int128)1 << 100) | 42;
+            return rn_fixed(1,2,3,4,5,6,7,8,-9,60000,123456,11,1,2,3,4,5,6,7,8,1.25f,-2.5f,7.5) &&
+                   rn_hfa(1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,h,5,6) &&
+                   rn_small(1,2,3,4,5,6,7,8,9,s,13) &&
+                   rn_variadic(1,2,3,4,5,6,7,8,9,10,11,12.5) &&
+                   rn_wide(1,2,3,4,5,6,7,w,13) && rn_wide_stack(1,2,3,4,5,6,7,8,9,w,13);
+        }}
+    "#)).unwrap();
+    let output = Command::new("cc")
+        .arg("-c")
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(src.path(), format!(r#"{decls}
+        #include <stdarg.h>
+        int host_calls_rn(void);
+        int rn_variadic(long a,long b,long c,long d,long e,long f,long g,long h,char x,char y,...) {{
+            va_list ap; va_start(ap,y); int i=va_arg(ap,int); double v=va_arg(ap,double); va_end(ap);
+            return a==1 && h==8 && x==9 && y==10 && i==11 && v==12.5;
+        }}
+        int rn_fixed(long a,long b,long c,long d,long e,long f,long g,long h,
+                     char x,unsigned short y,int z,char q,
+                     double p0,double p1,double p2,double p3,double p4,double p5,double p6,double p7,
+                     float r,float s,double t) {{
+            return a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && g==7 && h==8 &&
+                   host_identity(x)==-9 && y==60000 && z==123456 && q==11 && p0==1 && p7==8 &&
+                   r==1.25f && s==-2.5f && t==7.5 && p1==2 && p2==3 && p3==4 && p4==5 && p5==6 && p6==7;
+        }}
+        int rn_hfa(long a,long b,long c,long d,long e,long f,long g,long h,char x,
+                   double p0,double p1,double p2,double p3,double p4,double p5,double p6,
+                   struct hfa v,float t,char y) {{
+            return a==1 && h==8 && x==9 && p0==1 && p6==7 && v.x==2 && v.y==3 && v.z==4 && t==5 && y==6;
+        }}
+        int rn_small(long a,long b,long c,long d,long e,long f,long g,long h,char x,struct small v,char y) {{
+            return a==1 && h==8 && x==9 && v.x==10 && v.y==11 && v.z==12 && y==13;
+        }}
+        int rn_wide(long a,long b,long c,long d,long e,long f,long g,__int128 v,long tail) {{
+            return a==1 && g==7 && (unsigned long)(v>>64)==(1UL<<36) && (unsigned long)v==42 && tail==13;
+        }}
+        int rn_wide_stack(long a,long b,long c,long d,long e,long f,long g,long h,char x,__int128 v,char y) {{
+            return a==1 && h==8 && x==9 && (unsigned long)(v>>64)==(1UL<<36) && (unsigned long)v==42 && y==13;
+        }}
+        int main(void) {{
+            struct hfa h = {{2,3,4}}; struct small s = {{10,11,12}};
+            __int128 w = ((__int128)1 << 100) | 42;
+            return !(host_fixed(1,2,3,4,5,6,7,8,-9,60000,123456,11,1,2,3,4,5,6,7,8,1.25f,-2.5f,7.5) &&
+                     host_calls_rn() && host_variadic(1,2,3,4,5,6,7,8,9,10,11,12.5) &&
+                     host_hfa(1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,h,5,6) &&
+                     host_small(1,2,3,4,5,6,7,8,9,s,13) &&
+                     host_wide(1,2,3,4,5,6,7,w,13) && host_wide_stack(1,2,3,4,5,6,7,8,9,w,13));
+        }}
+    "#)).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .arg(host_obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn large_struct_copies_are_compact_and_preserve_tail_bytes() {
+    let src = TempPath::new("large-struct-copy-loop", "c");
+    let asm = TempPath::new("large-struct-copy-loop", "s");
+    let exe = TempPath::new("large-struct-copy-loop", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        struct big { unsigned char bytes[4103]; };
+        static struct big original;
+        struct big change(struct big x) {
+            x.bytes[0] += 1; x.bytes[4096] += 2; x.bytes[4102] += 3; return x;
+        }
+        int main(void) {
+            original.bytes[0] = 10; original.bytes[4096] = 20; original.bytes[4102] = 30;
+            struct big result = change(original);
+            return !(original.bytes[0] == 10 && original.bytes[4096] == 20 &&
+                     original.bytes[4102] == 30 && result.bytes[0] == 11 &&
+                     result.bytes[4096] == 22 && result.bytes[4102] == 33);
+        }
+    "#,
+    )
+    .unwrap();
+    for target in ["aarch64-linux", "x86_64-linux"] {
+        let output = Command::new(rnqcc())
+            .args(["--target", target, "-S", "-o"])
+            .arg(asm.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{target}: {}", stderr(output));
+        let size = std::fs::metadata(asm.path()).unwrap().len();
+        assert!(size < 100_000, "{target} emitted {size} bytes of assembly");
+    }
+    for flags in [
+        &[][..],
+        &["--optimize"][..],
+        &["--optimize", "--licm"][..],
+        &["--optimize", "--cse"][..],
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn aarch64_linux_variadic_struct_arguments_use_registers() {
+    let src = TempPath::new("aarch64-linux-variadic-struct", "i");
+    let asm = TempPath::new("aarch64-linux-variadic-struct", "s");
+    std::fs::write(
+        src.path(),
+        r#"
+        struct pair { double x, y; };
+        struct mixed { long x; double y; };
+        void sink(int, ...);
+        void call(struct pair p, struct mixed m) { sink(1, p, m); }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
+        .args(["--target", "aarch64-linux", "-S", "-o"])
+        .arg(asm.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let text = std::fs::read_to_string(asm.path()).unwrap();
+    let call = text.split("bl sink").next().unwrap();
+    assert!(call.contains("ldr d0, [sp"), "{text}");
+    assert!(call.contains("ldr d1, [sp"), "{text}");
+    assert!(call.contains("ldr x1, [sp"), "{text}");
+    assert!(call.contains("ldr x2, [sp"), "{text}");
+}
+
+#[test]
+fn aarch64_linux_aligns_wide_integer_argument_registers() {
+    let src = TempPath::new("aarch64-wide-register-alignment", "i");
+    let asm = TempPath::new("aarch64-wide-register-alignment", "s");
+    std::fs::write(
+        src.path(),
+        r#"
+        long consume(long a, __int128 x, long y) { return a + (long)(x >> 64) + y; }
+        long call(long a, __int128 x, long y) { return consume(a, x, y); }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
+        .args(["--target", "aarch64-linux", "-S", "-o"])
+        .arg(asm.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let text = std::fs::read_to_string(asm.path()).unwrap();
+    let consume = text
+        .split("consume:")
+        .nth(1)
+        .unwrap()
+        .split(".globl call")
+        .next()
+        .unwrap();
+    assert!(consume.contains("str x0, [sp"), "{consume}");
+    assert!(consume.contains("str x2, [sp"), "{consume}");
+    assert!(consume.contains("str x3, [sp"), "{consume}");
+    assert!(consume.contains("str x4, [sp"), "{consume}");
+    let call = text
+        .split("call:")
+        .nth(1)
+        .unwrap()
+        .split("bl consume")
+        .next()
+        .unwrap();
+    assert!(call.contains("ldr x2, [sp"), "{call}");
+    assert!(call.contains("ldr x3, [sp"), "{call}");
+    assert!(call.contains("ldr x4, [sp"), "{call}");
+}
+
+#[test]
+fn emits_aarch64_assembly_for_large_indirect_struct_argument() {
     let src = temp_file("aarch64-large-stack-struct-arg", "i");
     let out = temp_file("aarch64-large-stack-struct-arg", "s");
     std::fs::write(
@@ -9931,11 +10648,8 @@ fn emits_aarch64_assembly_for_large_stack_struct_argument() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    // The 24-byte aggregate is copied into the outgoing stack argument area.
-    assert!(asm.contains("sub sp, sp, #32"), "{asm}");
-    assert!(asm.contains("ldp x10, x14, [x11], #16"), "{asm}");
-    assert!(asm.contains("stp x10, x14, [x12], #16"), "{asm}");
-    assert!(asm.contains("str x10, [x12], #8"), "{asm}");
+    // A copy of the 24-byte aggregate is passed indirectly in x0.
+    assert!(asm.contains("ldr x0, [sp"), "{asm}");
     assert!(asm.contains("bl f"), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -9997,10 +10711,10 @@ fn keeps_aarch64_fp_struct_argument_group_on_stack_when_not_enough_registers() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("ldr d6, [sp"));
     assert!(!asm.contains("ldr d7, [sp"));
-    assert!(asm.contains("ldr d9, [sp, #96]"));
-    assert!(asm.contains("ldr d9, [sp, #104]"));
-    assert!(asm.contains("str d9, [sp]"));
-    assert!(asm.contains("str d9, [sp, #8]"));
+    assert!(asm.contains("ldr d16, [sp, #96]"));
+    assert!(asm.contains("ldr d16, [sp, #104]"));
+    assert!(asm.contains("str d16, [sp]"));
+    assert!(asm.contains("str d16, [sp, #8]"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -10028,8 +10742,8 @@ fn emits_aarch64_assembly_for_large_struct_return_via_hidden_pointer() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
-    assert!(asm.contains("str x0, [sp]"));
-    assert!(asm.contains("ldr x0, [sp]"));
+    assert!(asm.contains("str x8, [sp]"));
+    assert!(asm.contains("ldr x8, [sp"));
     assert!(asm.contains("add x9, sp, #"));
     assert!(asm.contains("bl make"));
 
@@ -10227,6 +10941,93 @@ fn compiles_preprocessed_input() {
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn last_driver_optimization_level_controls_the_optimizer() {
+    let src = TempPath::new("optimization-level-order", "i");
+    let asm = TempPath::new("optimization-level-order", "s");
+    std::fs::write(src.path(), "int f(void) { int a = 1 + 2; return a; }\n").unwrap();
+    for (flags, optimized) in [
+        (&["-O2", "-O3"][..], true),
+        (&["--optimize", "-O0"][..], false),
+        (&["-O0", "-O2"][..], true),
+    ] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .args(["--dump-tacky", "-S", "-o"])
+            .arg(asm.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        let dump = stderr(output);
+        assert_eq!(!dump.contains("op: Add"), optimized, "{flags:?}: {dump}");
+    }
+}
+
+#[test]
+fn optimization_macros_match_driver_options_in_both_preprocessors() {
+    let src = TempPath::new("optimization-macros", "c");
+    std::fs::write(
+        src.path(),
+        r#"
+        #ifdef __OPTIMIZE__
+        int optimized = __OPTIMIZE__;
+        #else
+        int optimized = 0;
+        #endif
+        #ifdef __OPTIMIZE_SIZE__
+        int size = 1;
+        #else
+        int size = 0;
+        #endif
+        int finite = __FINITE_MATH_ONLY__;
+    "#,
+    )
+    .unwrap();
+    for (flags, expected) in [
+        (&[][..], (0, 0, 0)),
+        (&["-O2"][..], (1, 0, 0)),
+        (&["--optimize"][..], (1, 0, 0)),
+        (&["-Os"][..], (1, 1, 0)),
+        (&["-Ofast"][..], (1, 0, 1)),
+        (&["-Ofast", "-O0"][..], (0, 0, 0)),
+        (&["-Os", "-O2"][..], (1, 0, 0)),
+        (&["-O2", "-O0"][..], (0, 0, 0)),
+        (&["-O2", "-U__OPTIMIZE__"][..], (0, 0, 0)),
+    ] {
+        for internal in [false, true] {
+            let mut cmd = Command::new(rnqcc());
+            if internal {
+                cmd.arg("--internal-cpp");
+            }
+            let output = cmd
+                .args(flags)
+                .args(["-E", "-P"])
+                .arg(src.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{flags:?} internal={internal}: {}",
+                stderr(output)
+            );
+            let text = stdout(output);
+            assert!(
+                text.contains(&format!("int optimized = {};", expected.0)),
+                "{flags:?}: {text}"
+            );
+            assert!(
+                text.contains(&format!("int size = {};", expected.1)),
+                "{flags:?}: {text}"
+            );
+            assert!(
+                text.contains(&format!("int finite = {};", expected.2)),
+                "{flags:?}: {text}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -13634,6 +14435,28 @@ fn compiles_union_designated_initializers() {
 }
 
 #[test]
+fn initializes_designated_union_member_nested_in_struct() {
+    let src = TempPath::new("nested-union-designator", "c");
+    let exe = TempPath::new("nested-union-designator", "bin");
+    std::fs::write(src.path(), r#"
+        struct value { int kind; union { void *ptr; double number; } data; };
+        struct value make(double x) { struct value v = {4, {.number = x}}; return v; }
+        int main(void) { struct value v = make(42.5); return !(v.kind == 4 && v.data.number == 42.5); }
+    "#).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
 fn compiles_flexible_array_member_layout() {
     let src = temp_file("flexible-array-member", "c");
     let exe = temp_file("flexible-array-member", "bin");
@@ -16179,7 +17002,7 @@ fn internal_cpp_handles_has_builtin_predicates() {
          #else\n\
          int has_abs_builtins = 0;\n\
          #endif\n\
-         #if __has_builtin(__builtin___memcpy_chk) && __has_builtin(__builtin___strncpy_chk)\n\
+         #if __has_builtin(__builtin___memcpy_chk) && __has_builtin(__builtin___strncpy_chk) && __has_builtin(__builtin___strlcpy_chk) && __has_builtin(__builtin___strlcat_chk)\n\
          int has_fortified_builtins = 1;\n\
          #else\n\
          int has_fortified_builtins = 0;\n\
@@ -16189,7 +17012,7 @@ fn internal_cpp_handles_has_builtin_predicates() {
          #else\n\
          int has_fortified_stdio_builtins = 0;\n\
          #endif\n\
-         #if __has_builtin(__builtin_memchr) && __has_builtin(__builtin_strstr) && __has_builtin(__builtin_strspn)\n\
+         #if __has_builtin(__builtin_memchr) && __has_builtin(__builtin_bzero) && __has_builtin(__builtin_strstr) && __has_builtin(__builtin_strspn)\n\
          int has_search_builtins = 1;\n\
          #else\n\
          int has_search_builtins = 0;\n\
@@ -26045,6 +26868,73 @@ fn expands_response_file_arguments() {
     let _ = std::fs::remove_file(rsp);
 }
 
+#[test]
+#[cfg(target_os = "macos")]
+fn links_dylib_with_install_name_from_response_file() {
+    let src = TempPath::new("install-name", "c");
+    let dylib = TempPath::new("install-name", "dylib");
+    let rsp = TempPath::new("install-name", "rsp");
+    std::fs::write(src.path(), "int answer(void) { return 42; }\n").unwrap();
+    std::fs::write(rsp.path(), "-dynamiclib -install_name @rpath/librnqcc-test.dylib -compatibility_version 1.0 -current_version 1.2\n").unwrap();
+    let output = Command::new(rnqcc())
+        .arg(format!("@{}", rsp.path().display()))
+        .arg("-o")
+        .arg(dylib.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let output = Command::new("otool")
+        .arg("-D")
+        .arg(dylib.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(stdout(output).contains("@rpath/librnqcc-test.dylib"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn darwin_fortified_strl_functions_check_bounds_and_preserve_results() {
+    let src = TempPath::new("fortified-strl", "c");
+    let exe = TempPath::new("fortified-strl", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        int main(int argc, char **argv) {
+            char buffer[8];
+            unsigned long bound = sizeof buffer;
+            if (argc > 1) {
+                if (argv[1][0] == 'c') return (int)__builtin___strlcpy_chk(buffer, "overflow", 9, bound);
+                buffer[0] = 0;
+                return (int)__builtin___strlcat_chk(buffer, "overflow", 9, bound);
+            }
+            unsigned long a = __builtin___strlcpy_chk(buffer, "abc", sizeof buffer, bound--);
+            unsigned long b = __builtin___strlcat_chk(buffer, "de", 7, bound);
+            return !(a == 3 && b == 5 && bound == 7 && buffer[0] == 'a' &&
+                     buffer[4] == 'e' && buffer[5] == 0 &&
+                     sizeof(__builtin___strlcpy_chk(buffer, "x", 8, 8)) == sizeof(unsigned long));
+        }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-o")
+        .arg(exe.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    for arg in ["copy", "append"] {
+        let output = Command::new(exe.path()).arg(arg).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "fortified {arg} call failed to reject an oversized bound"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn expands_nested_response_files_relative_to_parent() {
@@ -26760,6 +27650,8 @@ int main(void) {
         && local.bytes[3] == 0xaa
         ? 42 : 1;
 }
+
+
 "#,
     )
     .expect("failed to write input");
@@ -26777,6 +27669,47 @@ int main(void) {
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn gnu_integer_mode_after_declarator_controls_typedef_and_object_width() {
+    let src = TempPath::new("post-declarator-mode", "c");
+    let exe = TempPath::new("post-declarator-mode", "bin");
+    std::fs::write(src.path(), r#"
+        typedef unsigned int wide __attribute__((mode(TI)));
+        typedef signed int narrow __attribute__((mode(QI)));
+        typedef unsigned int ordinary, second_wide __attribute__((mode(TI)));
+        struct modes { unsigned int word __attribute__((mode(DI))); };
+        unsigned int global __attribute__((mode(DI))) = 0x100000001UL;
+        unsigned int plain, other_global __attribute__((mode(DI))) = 0x100000002UL;
+        int main(void) {
+            typedef unsigned int local_wide __attribute__((mode(TI)));
+            typedef unsigned int local_normal, local_wide2 __attribute__((mode(TI)));
+            unsigned int a = 1, b __attribute__((mode(DI))) = 0x100000003UL;
+            wide x = (wide)0xffffffffffffffffUL * (wide)3;
+            narrow n = -2;
+            struct modes m; m.word = 0x100000004UL;
+            return !(sizeof(wide) == 16 && sizeof(local_wide) == 16 && sizeof(n) == 1 &&
+                     sizeof(global) == 8 && global == 0x100000001UL &&
+                     sizeof(ordinary) == 4 && sizeof(second_wide) == 16 &&
+                     sizeof(local_normal) == 4 && sizeof(local_wide2) == 16 &&
+                     sizeof(plain) == 4 && sizeof(other_global) == 8 && other_global == 0x100000002UL &&
+                     a == 1 && sizeof(b) == 8 && b == 0x100000003UL &&
+                     sizeof(m.word) == 8 && m.word == 0x100000004UL &&
+                     (unsigned long)(x >> 64) == 2 && (unsigned long)x == 0xfffffffffffffffdUL && n == -2);
+        }
+    "#).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-o")
+            .arg(exe.path())
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
 }
 
 #[test]
@@ -27810,7 +28743,7 @@ unsigned __int128 loadu(unsigned __int128 *p) { return *p; }
     }
     assert!(!asm.contains("\tstr w9, [sp, #8]"), "{asm}");
     assert!(!asm.contains("\tstr x9, [sp, #8]"), "{asm}");
-    assert!(!asm.contains("\tstr d9, [sp, #8]"), "{asm}");
+    assert!(!asm.contains("\tstr d16, [sp, #8]"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -27847,7 +28780,7 @@ double field_double(struct S s) {
     assert!(asm.contains("\tldr w0, [sp"), "{asm}");
     assert!(asm.contains("\tldr d0, [sp"), "{asm}");
     assert!(!asm.contains("\tldr w9, [sp, #12]\n\tstr w9"), "{asm}");
-    assert!(!asm.contains("\tldr d9, [sp, #24]\n\tstr d9"), "{asm}");
+    assert!(!asm.contains("\tldr d16, [sp, #24]\n\tstr d16"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -27918,7 +28851,7 @@ int not128(__int128 x) { return !x; }
     assert!(!asm.contains("\tmov w0, w0"), "{asm}");
     assert!(!asm.contains("\tfmov s0, s0"), "{asm}");
     assert!(!asm.contains("\tstr w9, [sp, #4]"), "{asm}");
-    assert!(!asm.contains("\tstr s9, [sp, #4]"), "{asm}");
+    assert!(!asm.contains("\tstr s16, [sp, #4]"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -28013,7 +28946,7 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     assert!(asm.contains("\tadd w0, w0, w10"), "{asm}");
     assert!(asm.contains("\tand w0, w0, w10"), "{asm}");
     assert!(asm.contains("\tmul x0, x0, x10"), "{asm}");
-    assert!(asm.contains("\tfadd d0, d0, d10"), "{asm}");
+    assert!(asm.contains("\tfadd d0, d0, d17"), "{asm}");
     assert!(asm.contains("\tcset w0, lt"), "{asm}");
     let body = |name: &str| {
         let label = format!("\n{name}:\n");
@@ -28308,7 +29241,7 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     assert!(!asm.contains("\tfmov d0, d0"), "{asm}");
     assert!(!asm.contains("\tstr w9, [sp, #8]"), "{asm}");
     assert!(!asm.contains("\tstr x9, [sp, #16]"), "{asm}");
-    assert!(!asm.contains("\tstr d9, [sp, #16]"), "{asm}");
+    assert!(!asm.contains("\tstr d16, [sp, #16]"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -28686,8 +29619,8 @@ int copy_int(int x) { return x; }
     assert!(asm.contains("\tfcvt d0,"), "{asm}");
     assert!(asm.contains("\tfcvt s0,"), "{asm}");
     assert!(!asm.contains("\tmov w0, w0"), "{asm}");
-    assert!(!asm.contains("\tstr d10,"), "{asm}");
-    assert!(!asm.contains("\tstr s10,"), "{asm}");
+    assert!(!asm.contains("\tstr d17,"), "{asm}");
+    assert!(!asm.contains("\tstr s17,"), "{asm}");
     assert!(!asm.contains("\tstr w10,"), "{asm}");
     assert!(!asm.contains("\tstr x10,"), "{asm}");
 
@@ -36098,4 +37031,445 @@ fn macho_uninitialized_globals_are_common_symbols() {
     assert!(!text.contains(".comm _local_only"), "{text}");
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(asm);
+}
+
+#[test]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn aarch64_darwin_variadic_large_structs_interoperate_with_host() {
+    let host_src = TempPath::new("darwin-vararg-large-host", "c");
+    let host_obj = TempPath::new("darwin-vararg-large-host", "o");
+    let src = TempPath::new("darwin-vararg-large-rn", "c");
+    let exe = TempPath::new("darwin-vararg-large", "bin");
+    let common = r#"
+        #include <stdarg.h>
+        struct __attribute__((aligned(16))) big { long a, b, c; };
+        struct hfa { double a, b, c; };
+        int host_take(int, ...);
+        int rn_take(int, ...);
+    "#;
+    let take = r#"
+        int TAKE(int ignored, ...) {
+            va_list ap; va_start(ap, ignored);
+            struct big a = va_arg(ap, struct big);
+            struct hfa h = va_arg(ap, struct hfa);
+            struct big b = va_arg(ap, struct big);
+            int tail = va_arg(ap, int);
+            va_end(ap);
+            return a.a==1 && a.b==2 && a.c==3 && h.a==4 && h.b==5 && h.c==6 &&
+                   b.a==7 && b.b==8 && b.c==9 && tail==10;
+        }
+    "#;
+    let call = r#"
+        struct big a = {1,2,3}, b = {7,8,9};
+        struct hfa h = {4,5,6};
+        return TAKE(0, a, h, b, 10);
+    "#;
+    std::fs::write(
+        host_src.path(),
+        format!(
+            "{}\n{}\nint host_calls_rn(void) {{ {} }}",
+            common,
+            take.replace("TAKE", "host_take"),
+            call.replace("TAKE", "rn_take")
+        ),
+    )
+    .unwrap();
+    let output = Command::new("cc")
+        .args(["-O2", "-c"])
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(src.path(), format!("{}\n{}\nint host_calls_rn(void);\nint calls_host(void) {{ {} }}\nint main(void) {{ return !(calls_host() && host_calls_rn()); }}",
+        common, take.replace("TAKE", "rn_take"), call.replace("TAKE", "host_take"))).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg(host_obj.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn builtin_flt_rounds_reports_current_rounding_mode() {
+    let src = TempPath::new("flt-rounds", "c");
+    let exe = TempPath::new("flt-rounds", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        #include <fenv.h>
+        int main(void) {
+            if (fesetround(FE_TONEAREST) || __builtin_flt_rounds() != 1) return 1;
+            if (fesetround(FE_DOWNWARD) || __builtin_flt_rounds() != 3) return 2;
+            if (fesetround(FE_UPWARD) || __builtin_flt_rounds() != 2) return 3;
+            if (fesetround(FE_TOWARDZERO) || __builtin_flt_rounds() != 0) return 4;
+            return fesetround(FE_TONEAREST);
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg("-lm")
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn sizeof_rejects_missing_members_in_unevaluated_expressions() {
+    let src = TempPath::new("sizeof-missing-member", "c");
+    let obj = TempPath::new("sizeof-missing-member", "o");
+    for expression in ["((struct S *)0)->missing", "1 + ((struct S *)0)->missing"] {
+        std::fs::write(
+            src.path(),
+            format!(
+            "struct S {{ int valid; }}; int main(void) {{ (void)sizeof({expression}); return 0; }}"
+        ),
+        )
+        .unwrap();
+        let output = Command::new(rnqcc())
+            .arg("-c")
+            .arg(src.path())
+            .arg("-o")
+            .arg(obj.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(stderr(output).contains("No member 'missing'"));
+    }
+}
+
+#[test]
+fn typed_overflow_builtins_convert_operands_and_store_results() {
+    let src = TempPath::new("typed-overflow", "c");
+    let exe = TempPath::new("typed-overflow", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        int main(void) {
+            int s; unsigned u; long sl; unsigned long ul;
+            if (!__builtin_sadd_overflow(2147483647, 1, &s) || s != (-2147483647-1)) return 1;
+            if (!__builtin_ssub_overflow((-2147483647-1), 1, &s) || s != 2147483647) return 2;
+            if (!__builtin_uadd_overflow(-1LL, 1, &u) || u != 0) return 3;
+            if (__builtin_sadd_overflow(4294967296LL, 1, &s) || s != 1) return 4;
+            if (!__builtin_umull_overflow(~0UL, 2, &ul) || ul != ~1UL) return 5;
+            if (__builtin_smulll_overflow(7L, -3L, &sl) || sl != -21) return 6;
+            return 0;
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn inline_linkage_follows_selected_c_standard() {
+    let a = TempPath::new("inline-standard-a", "c");
+    let b = TempPath::new("inline-standard-b", "c");
+    let exe = TempPath::new("inline-standard", "bin");
+    std::fs::write(a.path(), "extern __inline int helper(int x) { return x+1; }\n__inline int exported(void) { return 7; }\nint first(void) { return helper(2); }\n").unwrap();
+    std::fs::write(b.path(), "extern __inline int helper(int x) { return x+1; }\nint first(void); int exported(void); int main(void) { return !(first()==3 && helper(4)==5 && exported()==7); }\n").unwrap();
+    for standard in ["-std=c90", "-std=gnu89"] {
+        let output = Command::new(rnqcc())
+            .arg(standard)
+            .arg(a.path())
+            .arg(b.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+    std::fs::write(a.path(), "extern inline int exported(void) { return 7; }\n").unwrap();
+    std::fs::write(
+        b.path(),
+        "int exported(void); int main(void) { return exported()!=7; }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-std=c90", "-std=c99"])
+        .arg(a.path())
+        .arg(b.path())
+        .arg("-o")
+        .arg(exe.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+
+    std::fs::write(
+        a.path(),
+        "extern __inline int f(void) { return 1; }\nint f(void) { return 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(b.path(), "int f(void); int main(void) { return f()!=2; }\n").unwrap();
+    let output = Command::new(rnqcc())
+        .arg("-std=gnu89")
+        .arg(a.path())
+        .arg(b.path())
+        .arg("-o")
+        .arg(exe.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn generic_atomic_builtins_exchange_scalar_and_pointer_values() {
+    let src = TempPath::new("generic-atomics", "c");
+    let exe = TempPath::new("generic-atomics", "bin");
+    std::fs::write(src.path(), r#"
+        int main(void) {
+            int x = 4, value = 7, old = 0, expected = 7, next = 9;
+            __atomic_store(&x, &value, 5);
+            __atomic_load(&x, &old, 5);
+            if (old != 7) return 1;
+            value = 8;
+            __atomic_exchange(&x, &value, &old, 5);
+            if (old != 7 || x != 8) return 2;
+            if (__atomic_compare_exchange(&x, &expected, &next, 0, 5, 5) || expected != 8 || x != 8) return 3;
+            if (!__atomic_compare_exchange(&x, &expected, &next, 0, 5, 5) || x != 9) return 4;
+            int a = 1, b = 2; int *p = &a, *v = &b, *prior = 0;
+            __atomic_exchange(&p, &v, &prior, 5);
+            return !(p == &b && prior == &a);
+        }
+    "#).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn generic_atomic_builtin_rejects_wrong_argument_count() {
+    let src = TempPath::new("generic-atomic-arity", "c");
+    std::fs::write(
+        src.path(),
+        "int f(void) { int x, y, z; __atomic_exchange(&x, &y, &z); return 0; }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--stage", "parse"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(output).contains("__atomic_exchange requires 4 arguments"));
+}
+
+#[test]
+fn internal_cpp_include_next_advances_through_multiple_wrappers() {
+    let root = TempPath::new("include-next-chain", "d");
+    let dirs: Vec<_> = ["first", "second", "third"]
+        .iter()
+        .map(|name| root.path().join(name))
+        .collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(
+        dirs[0].join("wrapper.h"),
+        "#define FIRST 1\n#include_next <wrapper.h>\n",
+    )
+    .unwrap();
+    std::fs::write(dirs[1].join("wrapper.h"), "#if !__has_include_next(<wrapper.h>)\n#error missing third header\n#endif\n#define SECOND 2\n#include_next <wrapper.h>\n").unwrap();
+    std::fs::write(dirs[2].join("wrapper.h"), "#if __has_include_next(<wrapper.h>)\n#error unexpected fourth header\n#endif\n#define THIRD 3\n").unwrap();
+    let src = root.path().join("main.c");
+    std::fs::write(
+        &src,
+        "#include <wrapper.h>\nint result = FIRST + SECOND + THIRD;\n",
+    )
+    .unwrap();
+    let mut command = Command::new(rnqcc());
+    command.args(["--internal-cpp", "-nostdinc", "-E", "-P"]);
+    for dir in &dirs {
+        command.arg("-I").arg(dir);
+    }
+    let output = command.arg(&src).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(stdout(output).contains("int result = 1 + 2 + 3;"));
+}
+
+#[test]
+fn infers_one_element_string_pointer_arrays() {
+    let src = TempPath::new("string-pointer-array-bound", "c");
+    let exe = TempPath::new("string-pointer-array-bound", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        unsigned long strlen(const char *);
+        static const char *global[] = {"a long string"};
+        static const char *fixed[1] = {"HOME"};
+        static const unsigned short *wide[] = {u"hello"};
+        struct item { const char *name; };
+        struct container { struct item entry; };
+        static struct item entries[] = {"hello"};
+        static struct container nested = {"nested"};
+        int main(void) {
+            const char *local[] = {"another long string"};
+            struct item local_entries[] = {"local"};
+            struct container local_nested = {"automatic"};
+            char text[] = {"hello"};
+            return !(sizeof(global) / sizeof(global[0]) == 1 &&
+                     sizeof(local) / sizeof(local[0]) == 1 && sizeof(text) == 6 &&
+                     strlen(global[0]) == 13 && strlen(fixed[0]) == 4 &&
+                     sizeof(wide) / sizeof(wide[0]) == 1 && wide[0][1] == 'e' &&
+                     sizeof(entries) / sizeof(entries[0]) == 1 && strlen(entries[0].name) == 5 &&
+                     strlen(nested.entry.name) == 6 && strlen(local_entries[0].name) == 5 &&
+                     strlen(local_nested.entry.name) == 9 &&
+                     global[0][0] == 'a' && fixed[0][0] == 'H' && local[0][0] == 'a');
+        }
+    "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
+}
+
+#[test]
+fn internal_cpp_include_next_uses_search_root_for_nested_headers() {
+    let root = TempPath::new("include-next-subdir", "d");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir_all(first.join("sub")).unwrap();
+    std::fs::create_dir_all(second.join("sub")).unwrap();
+    std::fs::write(first.join("sub/wrapper.h"), "#if !__has_include_next(<sub/wrapper.h>)\n#error missing next\n#endif\n#include_next <sub/wrapper.h>\n").unwrap();
+    std::fs::write(second.join("sub/wrapper.h"), "#define RESULT 42\n").unwrap();
+    std::fs::write(first.join("sub/outer.h"), "#include \"wrapper.h\"\n").unwrap();
+    let src = root.path().join("main.c");
+    for header in ["sub/wrapper.h", "sub/outer.h"] {
+        std::fs::write(&src, format!("#include <{header}>\nint result = RESULT;\n")).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "-nostdinc", "-E", "-P", "-I"])
+            .arg(&first)
+            .arg("-I")
+            .arg(&second)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert!(stdout(output).contains("int result = 42;"));
+    }
+    std::fs::write(&src, "int result = RESULT;\n").unwrap();
+    for flag in ["-include", "-imacros"] {
+        let output = Command::new(rnqcc())
+            .args(["--internal-cpp", "-nostdinc", "-E", "-P", "-I"])
+            .arg(&first)
+            .arg("-I")
+            .arg(&second)
+            .arg(flag)
+            .arg("sub/wrapper.h")
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert!(stdout(output).contains("int result = 42;"));
+    }
+}
+
+#[test]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn aarch64_darwin_complex_stack_arguments_interoperate_with_host() {
+    let host_src = TempPath::new("complex-stack-host", "c");
+    let host_obj = TempPath::new("complex-stack-host", "o");
+    let src = TempPath::new("complex-stack-rn", "c");
+    let exe = TempPath::new("complex-stack", "bin");
+    let common = r#"
+        int host_float(double,double,double,double,double,double,double,_Complex float,float);
+        int rn_float(double,double,double,double,double,double,double,_Complex float,float);
+        int host_double(double,double,double,double,double,double,double,_Complex double,double);
+        int rn_double(double,double,double,double,double,double,double,_Complex double,double);
+    "#;
+    let definitions = r#"
+        int PREFIX_float(double a,double b,double c,double d,double e,double f,double g,
+                         _Complex float z,float tail) {
+            return a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && g==7 &&
+                   __real__ z==8 && __imag__ z==9 && tail==10;
+        }
+        int PREFIX_double(double a,double b,double c,double d,double e,double f,double g,
+                          _Complex double z,double tail) {
+            return a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && g==7 &&
+                   __real__ z==8 && __imag__ z==9 && tail==10;
+        }
+    "#;
+    let calls = r#"
+        _Complex float f; _Complex double d;
+        int (*indirect)(double,double,double,double,double,double,double,_Complex float,float) = PREFIX_float;
+        __real__ f=8; __imag__ f=9; __real__ d=8; __imag__ d=9;
+        return PREFIX_float(1,2,3,4,5,6,7,f,10) && PREFIX_double(1,2,3,4,5,6,7,d,10) &&
+               indirect(1,2,3,4,5,6,7,f,10);
+    "#;
+    std::fs::write(
+        host_src.path(),
+        format!(
+            "{common}\n{}\nint host_calls_rn(void) {{ {} }}",
+            definitions.replace("PREFIX", "host"),
+            calls.replace("PREFIX", "rn")
+        ),
+    )
+    .unwrap();
+    let output = Command::new("cc")
+        .args(["-O2", "-c"])
+        .arg(host_src.path())
+        .arg("-o")
+        .arg(host_obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::write(src.path(), format!("{common}\n{}\nint host_calls_rn(void); int calls_host(void) {{ {} }}\nint main(void) {{ return !(calls_host() && host_calls_rn()); }}", definitions.replace("PREFIX", "rn"), calls.replace("PREFIX", "host"))).unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg(src.path())
+            .arg(host_obj.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+    }
 }

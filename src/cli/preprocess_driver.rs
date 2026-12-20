@@ -290,8 +290,13 @@ impl IncludePaths {
     }
 
     fn include_next_dirs(&self, base_dir: &Path) -> Vec<PathBuf> {
-        let dirs: Vec<PathBuf> = std::iter::once(base_dir.to_path_buf())
-            .chain(self.quote.iter().cloned())
+        // Locate the current header in the configured search chain. Prepending
+        // its directory would always match that synthetic entry first and send
+        // nested #include_next directives back to earlier directories.
+        let dirs: Vec<PathBuf> = self
+            .quote
+            .iter()
+            .cloned()
             .chain(self.user.iter().cloned())
             .chain(self.system.iter().cloned())
             .chain(self.after.iter().cloned())
@@ -857,8 +862,19 @@ pub fn resolve_include_path(
     include_paths: &IncludePaths,
     include_next: bool,
 ) -> Option<PathBuf> {
+    resolve_include_path_and_dir(spec, base_dir, base_dir, include_paths, include_next)
+        .map(|(path, _)| path)
+}
+
+fn resolve_include_path_and_dir(
+    spec: &IncludeSpec,
+    base_dir: &Path,
+    search_origin: &Path,
+    include_paths: &IncludePaths,
+    include_next: bool,
+) -> Option<(PathBuf, PathBuf)> {
     let dirs = if include_next {
-        include_paths.include_next_dirs(base_dir)
+        include_paths.include_next_dirs(search_origin)
     } else {
         match spec {
             IncludeSpec::Quoted(_) => include_paths.quoted_dirs(base_dir),
@@ -867,10 +883,24 @@ pub fn resolve_include_path(
     };
 
     match spec {
-        IncludeSpec::Quoted(name) | IncludeSpec::Angled(name) => dirs
-            .into_iter()
-            .map(|dir| dir.join(name))
-            .find(|path| path.exists()),
+        IncludeSpec::Quoted(name) | IncludeSpec::Angled(name) => dirs.into_iter().find_map(|dir| {
+            let path = dir.join(name);
+            path.exists().then(|| {
+                let origin = if Path::new(name).is_absolute() {
+                    path.parent().unwrap_or(Path::new(".")).to_path_buf()
+                } else if !include_next
+                    && matches!(spec, IncludeSpec::Quoted(_))
+                    && same_include_dir(&dir, base_dir)
+                {
+                    // A quoted include found beside the current header stays
+                    // in the search entry through which that header was found.
+                    search_origin.to_path_buf()
+                } else {
+                    dir
+                };
+                (path, origin)
+            })
+        }),
     }
 }
 
@@ -3848,6 +3878,7 @@ pub struct IfEvalContext<'a> {
     file: &'a str,
     line_number: usize,
     base_dir: &'a Path,
+    search_origin: &'a Path,
     include_paths: &'a IncludePaths,
     include_level: usize,
 }
@@ -4696,7 +4727,11 @@ pub fn replace_preprocessor_predicates(
                     )?;
                     let found = resolve_include_path(
                         &spec,
-                        context.base_dir,
+                        if include_next {
+                            context.search_origin
+                        } else {
+                            context.base_dir
+                        },
                         context.include_paths,
                         include_next,
                     )
@@ -5154,6 +5189,38 @@ pub fn apply_language_standard(
     }
 }
 
+/// Mirror the optimization macros normally supplied by the external driver.
+fn apply_optimization_flags(macros: &mut HashMap<String, MacroDef>, flags: &[OsString]) {
+    define_builtin_macro(macros, "__FINITE_MATH_ONLY__", "0");
+    for flag in flags {
+        let flag = flag.to_string_lossy();
+        match flag.as_ref() {
+            "-O0" => {
+                macros.remove("__OPTIMIZE__");
+                macros.remove("__OPTIMIZE_SIZE__");
+                macros.remove("__FAST_MATH__");
+                define_builtin_macro(macros, "__FINITE_MATH_ONLY__", "0");
+            }
+            "-O" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast" => {
+                define_builtin_macro(macros, "__OPTIMIZE__", "1");
+                if matches!(flag.as_ref(), "-Os" | "-Oz") {
+                    define_builtin_macro(macros, "__OPTIMIZE_SIZE__", "1");
+                } else {
+                    macros.remove("__OPTIMIZE_SIZE__");
+                }
+                if flag == "-Ofast" {
+                    define_builtin_macro(macros, "__FAST_MATH__", "1");
+                    define_builtin_macro(macros, "__FINITE_MATH_ONLY__", "1");
+                } else {
+                    macros.remove("__FAST_MATH__");
+                    define_builtin_macro(macros, "__FINITE_MATH_ONLY__", "0");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
     define_builtin_macro(macros, "__RNQCC__", "1");
     define_builtin_macro(macros, "__STDC__", "1");
@@ -5584,6 +5651,7 @@ pub fn default_system_include_dirs(target: &Target) -> Vec<PathBuf> {
 
 pub fn internal_preprocess_source(
     src: &Path,
+    search_origin: Option<&Path>,
     macros: &mut HashMap<String, MacroDef>,
     context: &mut InternalPreprocessContext<'_>,
     state: &mut PreprocessorState,
@@ -5625,6 +5693,7 @@ pub fn internal_preprocess_source(
     } else {
         src.parent().unwrap_or_else(|| Path::new("."))
     };
+    let search_origin = search_origin.unwrap_or(base_dir);
     let mut conditionals: Vec<ConditionalFrame> = Vec::new();
 
     let display_file = if stdin_root {
@@ -5697,6 +5766,7 @@ pub fn internal_preprocess_source(
                                     file: &logical_file,
                                     line_number: current_line_number,
                                     base_dir,
+                                    search_origin,
                                     include_paths: context.include_paths,
                                     include_level,
                                 },
@@ -5765,6 +5835,7 @@ pub fn internal_preprocess_source(
                                     file: &logical_file,
                                     line_number: current_line_number,
                                     base_dir,
+                                    search_origin,
                                     include_paths: context.include_paths,
                                     include_level,
                                 },
@@ -5846,9 +5917,10 @@ pub fn internal_preprocess_source(
                             );
                             continue;
                         }
-                        let Some(include_path) = resolve_include_path(
+                        let Some((include_path, include_origin)) = resolve_include_path_and_dir(
                             &spec,
                             base_dir,
+                            search_origin,
                             context.include_paths,
                             include_next,
                         ) else {
@@ -5879,11 +5951,14 @@ pub fn internal_preprocess_source(
                         };
                         trace_include(&include_path, context);
                         record_dependency(&include_path, context);
-                        let included =
-                            internal_preprocess_source(&include_path, macros, context, state)
-                                .map_err(|err| {
-                                    pp_include_error(&logical_file, current_line_number, err)
-                                })?;
+                        let included = internal_preprocess_source(
+                            &include_path,
+                            Some(&include_origin),
+                            macros,
+                            context,
+                            state,
+                        )
+                        .map_err(|err| pp_include_error(&logical_file, current_line_number, err))?;
                         unrecord_dependency(&include_path, context);
                         out.push_str(&included);
                         if !included.ends_with('\n') {
@@ -6177,6 +6252,7 @@ pub fn internal_preprocess(
     seed_internal_predefined_macros(&mut macros, invocation.target);
     seed_extended_predefined_macros(&mut macros, invocation.target);
     apply_language_standard(&mut macros, invocation.std_flags);
+    apply_optimization_flags(&mut macros, invocation.std_flags);
     apply_cli_macros(&mut macros, invocation.defines, invocation.undefs)?;
     let mut include_stack = Vec::new();
     let mut once_files = HashSet::new();
@@ -6219,9 +6295,13 @@ pub fn internal_preprocess(
     let mut preprocessed = String::new();
     for macro_include in invocation.macro_includes {
         let spec = IncludeSpec::Quoted(macro_include.to_string_lossy().into_owned());
-        let Some(include_path) =
-            resolve_include_path(&spec, Path::new("."), &effective_include_paths, false)
-        else {
+        let Some((include_path, include_origin)) = resolve_include_path_and_dir(
+            &spec,
+            Path::new("."),
+            Path::new("."),
+            &effective_include_paths,
+            false,
+        ) else {
             if context.missing_headers_generated {
                 context
                     .dependencies
@@ -6232,14 +6312,24 @@ pub fn internal_preprocess(
         };
         trace_include(&include_path, &context);
         record_dependency(&include_path, &mut context);
-        let _ = internal_preprocess_source(&include_path, &mut macros, &mut context, &mut state)?;
+        let _ = internal_preprocess_source(
+            &include_path,
+            Some(&include_origin),
+            &mut macros,
+            &mut context,
+            &mut state,
+        )?;
         unrecord_dependency(&include_path, &mut context);
     }
     for forced in invocation.forced_includes {
         let spec = IncludeSpec::Quoted(forced.to_string_lossy().into_owned());
-        let Some(include_path) =
-            resolve_include_path(&spec, Path::new("."), &effective_include_paths, false)
-        else {
+        let Some((include_path, include_origin)) = resolve_include_path_and_dir(
+            &spec,
+            Path::new("."),
+            Path::new("."),
+            &effective_include_paths,
+            false,
+        ) else {
             if context.missing_headers_generated {
                 context
                     .dependencies
@@ -6250,8 +6340,13 @@ pub fn internal_preprocess(
         };
         trace_include(&include_path, &context);
         record_dependency(&include_path, &mut context);
-        let included =
-            internal_preprocess_source(&include_path, &mut macros, &mut context, &mut state)?;
+        let included = internal_preprocess_source(
+            &include_path,
+            Some(&include_origin),
+            &mut macros,
+            &mut context,
+            &mut state,
+        )?;
         unrecord_dependency(&include_path, &mut context);
         preprocessed.push_str(&included);
         if !included.ends_with('\n') {
@@ -6260,6 +6355,7 @@ pub fn internal_preprocess(
     }
     preprocessed.push_str(&internal_preprocess_source(
         Path::new(invocation.src),
+        None,
         &mut macros,
         &mut context,
         &mut state,
@@ -6953,6 +7049,7 @@ mod tests {
             file: "source.c",
             line_number: 1,
             base_dir: Path::new("."),
+            search_origin: Path::new("."),
             include_paths: &include_paths,
             include_level: 0,
         };

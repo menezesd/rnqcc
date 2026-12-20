@@ -490,13 +490,19 @@ where
         base_dir: Option<&Path>,
         stack: &mut Vec<std::path::PathBuf>,
         out: &mut Vec<OsString>,
+        literal_next: &mut bool,
     ) -> Result<(), String> {
         const MAX_RESPONSE_DEPTH: usize = 16;
+        if std::mem::take(literal_next) {
+            out.push(arg);
+            return Ok(());
+        }
         let Some(text) = arg.to_str() else {
             out.push(arg);
             return Ok(());
         };
         let Some(path) = text.strip_prefix('@') else {
+            *literal_next = matches!(text, "-install_name" | "-Xlinker");
             out.push(arg);
             return Ok(());
         };
@@ -545,7 +551,14 @@ where
             for expanded in parse_response_file_args(&contents)
                 .map_err(|err| format!("{}: {}", resolved_path.display(), err))?
             {
-                expand_one(expanded, depth + 1, nested_base_dir, stack, out)?;
+                expand_one(
+                    expanded,
+                    depth + 1,
+                    nested_base_dir,
+                    stack,
+                    out,
+                    literal_next,
+                )?;
             }
             Ok(())
         })();
@@ -555,8 +568,9 @@ where
 
     let mut expanded = Vec::new();
     let mut stack = Vec::new();
+    let mut literal_next = false;
     for arg in args {
-        expand_one(arg, 0, None, &mut stack, &mut expanded)?;
+        expand_one(arg, 0, None, &mut stack, &mut expanded, &mut literal_next)?;
     }
     Ok(expanded)
 }
@@ -566,6 +580,7 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
     match text {
         "-Wall" => normalized.push(OsString::from("--Wall")),
         "-Werror" => normalized.push(OsString::from("--Werror")),
+        "-Wno-error" => normalized.push(OsString::from("--Wno-error")),
         "-Wcompare-distinct-pointer-types" => {
             normalized.push(OsString::from("--Wcompare-distinct-pointer-types"));
         }
@@ -863,6 +878,12 @@ where
                 normalized.push(OsString::from("--linker-arg"));
                 normalized.push(OsString::from(value));
             }
+            "-install_name" | "-compatibility_version" | "-current_version" => {
+                normalized.push(OsString::from("--linker-arg"));
+                normalized.push(OsString::from(flag));
+                normalized.push(OsString::from("--linker-arg"));
+                normalized.push(OsString::from(value));
+            }
             "-arch" => {
                 normalized.push(OsString::from("--Xpreprocessor"));
                 normalized.push(OsString::from("-arch"));
@@ -881,6 +902,7 @@ where
     let args: Vec<OsString> = args.into_iter().collect();
     let mut normalized = Vec::new();
     let mut index = 0;
+    let mut optimize_index = None;
     while index < args.len() {
         if let (Some(flag), Some(value)) = (
             args[index].to_str(),
@@ -899,6 +921,34 @@ where
             index += 1;
             continue;
         };
+
+        if text == "--" {
+            normalized.extend_from_slice(&args[index..]);
+            break;
+        }
+
+        // Compiler drivers permit repeated optimization levels; the last
+        // one controls the build, including -O0 disabling a previous -O2.
+        if matches!(
+            text,
+            "--optimize" | "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
+        ) {
+            if let Some(previous) = optimize_index.take() {
+                normalized.remove(previous);
+            }
+            if text != "-O0" {
+                optimize_index = Some(normalized.len());
+                normalized.push(OsString::from("--optimize"));
+            }
+            normalized.push(OsString::from("--Xpreprocessor"));
+            normalized.push(OsString::from(if text == "--optimize" {
+                "-O2"
+            } else {
+                text
+            }));
+            index += 1;
+            continue;
+        }
 
         if let Some(rest) = text.strip_prefix("-Wp,") {
             for part in rest.split(',').filter(|part| !part.is_empty()) {
@@ -983,6 +1033,7 @@ pub struct CompileInvocation<'a> {
     no_coalescing: bool,
     instrument_functions: bool,
     permissive: bool,
+    gnu_inline_mode: bool,
     keep_temps: bool,
     cleanup_preprocessed: bool,
     dumps: compile::DumpOptions,
@@ -1011,6 +1062,7 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
             instrument_functions: invocation.instrument_functions,
             compatibility: compile::CompatibilityOptions {
                 permissive: invocation.permissive,
+                gnu_inline_mode: invocation.gnu_inline_mode,
             },
             dumps: invocation.dumps,
             warnings: invocation.warnings,
@@ -1568,6 +1620,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             no_coalescing,
             instrument_functions,
             permissive,
+            gnu_inline_mode: extra_preprocessor_args
+                .iter()
+                .filter_map(|arg| arg.to_str()?.strip_prefix("-std="))
+                .next_back()
+                .is_some_and(|standard| {
+                    matches!(standard, "c89" | "c90" | "iso9899:1990" | "gnu89" | "gnu90")
+                }),
             keep_temps,
             cleanup_preprocessed: preprocessed_name.generated,
             dumps,
@@ -1732,6 +1791,7 @@ pub fn real_main() -> Result<(), String> {
         .version("0.2.0")
         .author("Dean Menezes")
         .about("A not-quite-C compiler")
+        .args_override_self(true)
         .arg(
             Arg::new("stage")
                 .long("stage")
@@ -2063,7 +2123,15 @@ pub fn real_main() -> Result<(), String> {
             Arg::new("werror")
                 .long("Werror")
                 .action(ArgAction::SetTrue)
+                .overrides_with_all(["werror", "wno_error"])
                 .help("Treat enabled warning diagnostics as errors"),
+        )
+        .arg(
+            Arg::new("wno_error")
+                .long("Wno-error")
+                .action(ArgAction::SetTrue)
+                .overrides_with_all(["wno_error", "werror"])
+                .help("Do not treat warnings as errors"),
         )
         .arg(
             Arg::new("wno_unreachable")
@@ -2397,6 +2465,50 @@ pub fn real_main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_optimization_level_wins() {
+        let normalize = |args: &[&str]| {
+            normalize_driver_args(args.iter().map(OsString::from))
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            normalize(&["-O2", "-O3", "file.c"]),
+            [
+                "--Xpreprocessor",
+                "-O2",
+                "--optimize",
+                "--Xpreprocessor",
+                "-O3",
+                "file.c"
+            ]
+        );
+        assert_eq!(
+            normalize(&["--optimize", "-O0", "file.c"]),
+            ["--Xpreprocessor", "-O2", "--Xpreprocessor", "-O0", "file.c"]
+        );
+        assert_eq!(
+            normalize(&["-O0", "file.c", "-O2"]),
+            [
+                "--Xpreprocessor",
+                "-O0",
+                "file.c",
+                "--optimize",
+                "--Xpreprocessor",
+                "-O2"
+            ]
+        );
+        assert_eq!(
+            normalize(&["-D", "-O2", "-O0"]),
+            ["-D", "-O2", "--Xpreprocessor", "-O0"]
+        );
+        assert_eq!(
+            normalize(&["-O2", "--", "-O0"]),
+            ["--optimize", "--Xpreprocessor", "-O2", "--", "-O0"]
+        );
+    }
 
     #[test]
     fn normalizes_separate_driver_option_values() {

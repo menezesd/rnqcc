@@ -16,17 +16,19 @@ struct AggregateAttributes {
     reverse_storage_order: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct MemberAttributes {
     alignment: Option<std::num::NonZeroUsize>,
     packed: bool,
+    mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct DeclarationAttributes {
     alignment: Option<std::num::NonZeroUsize>,
     noreturn: bool,
     vector_size: Option<usize>,
+    mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,6 +146,7 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     target: Target,
+    gnu_inline_mode: bool,
     last_struct_tag: Option<String>,
     /// Scoped typedef table: each scope maps typedef names to their resolved type info.
     typedef_scopes: Vec<std::collections::HashMap<String, TypedefInfo>>,
@@ -244,6 +247,7 @@ impl Parser {
     ) -> MemberAttributes {
         MemberAttributes {
             packed: prefix.packed || suffix.packed,
+            mode: suffix.mode.or(prefix.mode),
             alignment: match (prefix.alignment, suffix.alignment) {
                 (Some(prefix), Some(suffix)) => Some(prefix.max(suffix)),
                 (Some(prefix), None) => Some(prefix),
@@ -382,6 +386,7 @@ impl Parser {
             pending_init_function: None,
             pending_weak: false,
             pending_gnu_inline: false,
+            gnu_inline_mode: false,
             pending_kr_float_params: Vec::new(),
             pending_constexpr: false,
             init_function_names: std::collections::HashSet::new(),
@@ -748,10 +753,15 @@ impl Parser {
                 _ => self.infer_array_init_len(elems)?,
             },
             Exp::ArrayInit(elems) => match elems.as_slice() {
-                [Exp::WideStringLiteral(s)] => s.chars().count() + 1,
-                [Exp::Utf16StringLiteral(s)] => s.encode_utf16().count() + 1,
-                [Exp::Utf32StringLiteral(s)] => s.chars().count() + 1,
-                [Exp::StringLiteral(s)] => s.chars().count() + 1,
+                [Exp::WideStringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
+                    s.chars().count() + 1
+                }
+                [Exp::Utf16StringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
+                    s.encode_utf16().count() + 1
+                }
+                [Exp::Utf32StringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
+                    s.chars().count() + 1
+                }
                 _ if matches!(elem.as_ref(), FullType::Struct(_)) => {
                     self.infer_struct_array_init_len(elem.as_ref(), elems)?
                 }
@@ -1699,6 +1709,8 @@ impl Parser {
         } else {
             FullType::Scalar(base_type)
         };
+        let base_full_type =
+            Self::apply_declarator_mode(base_full_type, type_attrs.mode.as_deref());
         let base_full_type = self.apply_vector_size_attr(base_full_type, type_attrs.vector_size);
         let full_type = Self::process_abstract_tree(&tree, base_full_type);
         if matches!(tree, AbstractDecl::Base) {
@@ -1909,6 +1921,33 @@ impl Parser {
         }
     }
 
+    fn apply_declarator_mode(full_type: FullType, mode: Option<&str>) -> FullType {
+        match (full_type, mode) {
+            (FullType::Scalar(ctype), Some(mode))
+                if matches!(
+                    ctype,
+                    CType::Char
+                        | CType::SChar
+                        | CType::UnsignedPlainChar
+                        | CType::UChar
+                        | CType::Short
+                        | CType::UShort
+                        | CType::Int
+                        | CType::UInt
+                        | CType::Long
+                        | CType::ULong
+                        | CType::Int128
+                        | CType::UInt128
+                ) =>
+            {
+                FullType::Scalar(
+                    Self::ctype_for_gnu_mode(mode, !ctype.is_signed()).unwrap_or(ctype),
+                )
+            }
+            (other, _) => other,
+        }
+    }
+
     fn bitint_spec(width: i64, unsigned: bool) -> ParseResult<BitIntSpec> {
         if width <= 0 {
             return Err("_BitInt width must be positive".to_string());
@@ -2017,8 +2056,11 @@ impl Parser {
                     attrs.alignment = Self::merge_alignment(attrs.alignment, value);
                     attrs.packed = true;
                 }
-                Some(Token::AttributeMode(_))
-                | Some(Token::AttributeVectorSize(_))
+                Some(Token::AttributeMode(mode)) => {
+                    attrs.mode = Some(mode);
+                    self.advance()?;
+                }
+                Some(Token::AttributeVectorSize(_))
                 | Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributeScalarStorageOrderReverse) => {
                     self.advance()?;
@@ -2029,6 +2071,7 @@ impl Parser {
         Ok(attrs)
     }
 
+    #[cfg(test)]
     fn consume_alignment_specifiers(&mut self) -> ParseResult<Option<std::num::NonZeroUsize>> {
         Ok(self.consume_member_attributes()?.alignment)
     }
@@ -2098,8 +2141,11 @@ impl Parser {
                     attrs.alignment = Self::merge_alignment(attrs.alignment, value);
                     attrs.noreturn = true;
                 }
-                Some(Token::AttributeMode(_))
-                | Some(Token::AttributeDeprecated(_))
+                Some(Token::AttributeMode(mode)) => {
+                    attrs.mode = Some(mode);
+                    self.advance()?;
+                }
+                Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributeScalarStorageOrderReverse) => {
                     self.advance()?;
                 }
@@ -2346,10 +2392,19 @@ impl Parser {
             Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _)
                 if matches!(
                     name.as_str(),
+                    "__builtin___strlcpy_chk" | "__builtin___strlcat_chk"
+                ) =>
+            {
+                Ok(FullType::Scalar(CType::ULong))
+            }
+            Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _)
+                if matches!(
+                    name.as_str(),
                     "__builtin_va_start"
                         | "__builtin_c23_va_start"
                         | "__builtin_va_copy"
                         | "__va_copy"
+                        | "__builtin_bzero"
                 ) =>
             {
                 Ok(FullType::Scalar(CType::Void))
@@ -2710,6 +2765,45 @@ impl Parser {
             declarations.push(decl);
             // Emit extra declarations from multi-declarator parsing
             declarations.append(&mut self.pending_declarations);
+        }
+        if self.gnu_inline_mode {
+            let external_definitions: std::collections::HashSet<String> = declarations
+                .iter()
+                .filter_map(|decl| match decl {
+                    Declaration::FunDecl(fd)
+                        if fd.body.is_some()
+                            && !(fd.is_inline
+                                && fd
+                                    .storage_class
+                                    .as_ref()
+                                    .is_some_and(StorageClass::is_extern)) =>
+                    {
+                        Some(fd.name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for decl in &mut declarations {
+                if let Declaration::FunDecl(fd) = decl {
+                    if fd.is_inline && fd.storage_class.is_none() {
+                        // GNU89 plain inline definitions provide external linkage.
+                        fd.is_inline = false;
+                    } else if fd.is_inline
+                        && fd
+                            .storage_class
+                            .as_ref()
+                            .is_some_and(StorageClass::is_extern)
+                        && fd.body.is_some()
+                    {
+                        if external_definitions.contains(&fd.name) {
+                            fd.body = None;
+                        } else if !fd.variadic {
+                            fd.storage_class = Some(StorageClass::Static);
+                            gnu_inline_internal.insert(fd.name.clone());
+                        }
+                    }
+                }
+            }
         }
         // Earlier prototypes of a converted function must agree on linkage.
         if !gnu_inline_internal.is_empty() {
@@ -3566,6 +3660,49 @@ impl Parser {
     }
 
     /// Process a declarator tree to extract name, derived type, and params
+    fn finish_declarator(
+        name: &str,
+        full_type: FullType,
+    ) -> (String, FullType, Option<FunctionDeclaratorInfo>) {
+        let FullType::Function {
+            return_type,
+            params,
+            variadic,
+        } = full_type
+        else {
+            return (name.to_string(), full_type, None);
+        };
+        let param_decls = params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let ptr_info = match param {
+                    FullType::Pointer(inner) => Some(ptr_info_from_full(inner)),
+                    _ => None,
+                };
+                (
+                    format!("__unnamed_typedef_{index}"),
+                    param.to_ctype(),
+                    ptr_info,
+                )
+            })
+            .collect();
+        let zero_fixed_variadic = variadic && params.is_empty();
+        (
+            name.to_string(),
+            *return_type,
+            Some(FunctionDeclaratorInfo {
+                params: param_decls,
+                param_full_types: params,
+                deprecated_params: Vec::new(),
+                variadic,
+                zero_fixed_variadic,
+                old_style: false,
+                param_vla_bounds: Vec::new(),
+            }),
+        )
+    }
+
     fn process_declarator(
         decl: &Declarator,
         base_type: CType,
@@ -3575,7 +3712,7 @@ impl Parser {
             .cloned()
             .unwrap_or(FullType::Scalar(base_type));
         match decl {
-            Declarator::Ident(name) => (name.clone(), base_ft, None),
+            Declarator::Ident(name) => Self::finish_declarator(name, base_ft),
             Declarator::Pointer(inner) => {
                 let derived = FullType::Pointer(Box::new(base_ft));
                 Self::process_declarator_with_type(inner, derived)
@@ -3628,7 +3765,7 @@ impl Parser {
         current_type: FullType,
     ) -> (String, FullType, Option<FunctionDeclaratorInfo>) {
         match decl {
-            Declarator::Ident(name) => (name.clone(), current_type, None),
+            Declarator::Ident(name) => Self::finish_declarator(name, current_type),
             Declarator::Pointer(inner) => {
                 let derived = FullType::Pointer(Box::new(current_type));
                 Self::process_declarator_with_type(inner, derived)
@@ -3947,8 +4084,18 @@ pub fn parse_from_spanned_with_target(
     tokens: Vec<lex::SpannedToken>,
     target: Target,
 ) -> Result<Program, String> {
+    parse_from_spanned_with_inline_mode(tokens, target, false)
+}
+
+pub fn parse_from_spanned_with_inline_mode(
+    tokens: Vec<lex::SpannedToken>,
+    target: Target,
+    gnu_inline_mode: bool,
+) -> Result<Program, String> {
     let plain_tokens: Vec<Token> = tokens.iter().map(|spanned| spanned.token.clone()).collect();
-    parse_with_target(plain_tokens, target).map_err(|message| {
+    let mut parser = Parser::new_with_target(plain_tokens, target);
+    parser.gnu_inline_mode = gnu_inline_mode;
+    parser.parse_program().map_err(|message| {
         let message = message.trim_start_matches("parse failed: ").to_string();
         let span = parse_token_index(&message)
             .and_then(|index| tokens.get(index).map(|spanned| spanned.span.clone()))
@@ -5320,6 +5467,20 @@ mod tests {
             "parse should fail",
         )?;
         assert!(err.contains("flexible array member must be last"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn array_parameters_do_not_mark_function_pointer_members_as_flexible() -> Result<(), String> {
+        parse_source("struct callbacks { int (*f)(int items[]); int tail; };\n")?;
+        parse_source("struct callbacks { int (*f)(int items[]); char data[]; };\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn parses_attributes_after_standalone_enum() -> Result<(), String> {
+        parse_source("enum { VALUE = 3 } __attribute__((deprecated)) __attribute__((deprecated)); int x = VALUE;\n")?;
+        parse_source("void f(void) { enum { LOCAL = 1 } __attribute__((deprecated)); }\n")?;
         Ok(())
     }
 

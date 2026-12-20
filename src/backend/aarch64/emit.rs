@@ -17,6 +17,8 @@ fn reg_name(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
     match (reg, ty) {
         (Reg::AX, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w0"),
         (Reg::AX, AsmType::Quadword) => Ok("x0"),
+        (Reg::BX, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w8"),
+        (Reg::BX, AsmType::Quadword) => Ok("x8"),
         (Reg::DI, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w1"),
         (Reg::DI, AsmType::Quadword) => Ok("x1"),
         (Reg::SI, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w2"),
@@ -149,11 +151,12 @@ fn fp_name_typed(reg: XmmReg, ty: AsmType) -> io::Result<&'static str> {
 }
 
 fn fp_scratch_name_typed(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
+    // v8-v15 are callee-saved; use caller-saved v16-v18 for emitter temporaries.
     if ty == AsmType::Float {
         return match reg {
-            Reg::R10 => Ok("s9"),
-            Reg::R11 => Ok("s10"),
-            Reg::R13 => Ok("s11"),
+            Reg::R10 => Ok("s16"),
+            Reg::R11 => Ok("s17"),
+            Reg::R13 => Ok("s18"),
             _ => invalid_input(format!(
                 "AArch64 backend does not map {:?} as FP scratch",
                 reg
@@ -162,9 +165,9 @@ fn fp_scratch_name_typed(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
     }
     if ty == AsmType::LongDouble {
         return match reg {
-            Reg::R10 => Ok("q9"),
-            Reg::R11 => Ok("q10"),
-            Reg::R13 => Ok("q11"),
+            Reg::R10 => Ok("q16"),
+            Reg::R11 => Ok("q17"),
+            Reg::R13 => Ok("q18"),
             _ => invalid_input(format!(
                 "AArch64 backend does not map {:?} as FP scratch",
                 reg
@@ -172,9 +175,9 @@ fn fp_scratch_name_typed(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
         };
     }
     match reg {
-        Reg::R10 => Ok("d9"),
-        Reg::R11 => Ok("d10"),
-        Reg::R13 => Ok("d11"),
+        Reg::R10 => Ok("d16"),
+        Reg::R11 => Ok("d17"),
+        Reg::R13 => Ok("d18"),
         _ => invalid_input(format!(
             "AArch64 backend does not map {:?} as FP scratch",
             reg
@@ -2674,6 +2677,12 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             writeln!(w, "\tmov sp, x11")?;
             writeln!(w, "\tbr x12")
         }
+        AsmInstr::Call(name, _, _, false, _) if name == "__builtin_flt_rounds" => {
+            writeln!(w, "\tmrs x0, fpcr")?;
+            writeln!(w, "\tlsr w0, w0, #22")?;
+            writeln!(w, "\tadd w0, w0, #1")?;
+            writeln!(w, "\tand w0, w0, #3")
+        }
         AsmInstr::Call(name, _, _, false, _) => writeln!(w, "\tbl {}", target.show_symbol(name)),
         AsmInstr::Call(_, _, _, true, _) => writeln!(w, "\tblr x9"),
         AsmInstr::AArch64AddPtr(ptr, index, scale, dst) => {
@@ -3925,7 +3934,7 @@ mod tests {
         )
         .map_err(|err| err.to_string())?;
         let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
-        assert!(asm.contains("fcmp d9, d0"), "{asm}");
+        assert!(asm.contains("fcmp d16, d0"), "{asm}");
         Ok(())
     }
 

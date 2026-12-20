@@ -43,6 +43,7 @@ TackyProgram {
                 struct_param_groups: [],
                 hfa_param_groups: [],
                 return_hfa: None,
+                hidden_return: false,
             },
         ),
     ],

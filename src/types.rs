@@ -749,6 +749,20 @@ impl StructDef {
         self.classify_with(&IndexMap::new())
     }
 
+    /// Classify a non-HFA AArch64 composite for the existing aggregate
+    /// lowering. Small composites use general-purpose registers regardless of
+    /// their members' scalar classes or alignment.
+    pub fn classify_aarch64_with(
+        &self,
+        struct_defs: &IndexMap<String, StructDef>,
+    ) -> Vec<ParamClass> {
+        if self.size <= 16 {
+            vec![ParamClass::Integer; self.size.div_ceil(8)]
+        } else {
+            self.classify_with(struct_defs)
+        }
+    }
+
     /// Return the flattened member fields of an AAPCS64 homogeneous
     /// floating-point aggregate, if this struct is one.  HFAs contain one to
     /// four members of the same floating-point type, including members reached
@@ -757,19 +771,78 @@ impl StructDef {
         &self,
         struct_defs: &IndexMap<String, StructDef>,
     ) -> Option<Vec<(usize, CType)>> {
-        if self.is_union
-            || self.members.is_empty()
-            || self.members.iter().any(|mem| mem.bit_width.is_some())
+        fn type_fields(
+            ty: &FullType,
+            defs: &IndexMap<String, StructDef>,
+        ) -> Option<Vec<(usize, CType)>> {
+            match ty {
+                FullType::Scalar(elem @ (CType::Float | CType::Double)) => Some(vec![(0, *elem)]),
+                FullType::Struct(tag) => defs.get(tag)?.hfa_fields_with(defs),
+                FullType::Array { elem, size } if (1..=4).contains(size) => {
+                    let fields = type_fields(elem, defs)?;
+                    if fields.len().checked_mul(*size)? > 4 {
+                        return None;
+                    }
+                    let stride = elem.byte_size_with(defs);
+                    let mut result = Vec::new();
+                    for index in 0..*size {
+                        let base = index.checked_mul(stride)?;
+                        for &(offset, ctype) in &fields {
+                            result.push((base.checked_add(offset)?, ctype));
+                        }
+                    }
+                    Some(result)
+                }
+                FullType::Vector {
+                    elem,
+                    lanes,
+                    complex: true,
+                } if *lanes == 2 => {
+                    let FullType::Scalar(ctype @ (CType::Float | CType::Double)) = elem.as_ref()
+                    else {
+                        return None;
+                    };
+                    Some(vec![(0, *ctype), (ctype.size() as usize, *ctype)])
+                }
+                _ => None,
+            }
+        }
+
+        if self.members.is_empty()
+            || self
+                .members
+                .iter()
+                .any(|mem| mem.bit_width.is_some() || mem.flexible_array)
         {
             return None;
         }
-        let fields = self.flatten_fields(0, struct_defs);
+        let mut fields = Vec::new();
+        for member in &self.members {
+            let mut member_fields = type_fields(&member.member_full_type, struct_defs)?;
+            for (offset, _) in &mut member_fields {
+                *offset = offset.checked_add(member.offset)?;
+            }
+            if self.is_union {
+                if let (Some((_, previous)), Some((_, current))) =
+                    (fields.first(), member_fields.first())
+                {
+                    if previous != current {
+                        return None;
+                    }
+                }
+                if member_fields.len() > fields.len() {
+                    fields = member_fields;
+                }
+            } else {
+                fields.extend(member_fields);
+            }
+        }
         let (_, elem) = *fields.first()?;
         if !matches!(elem, CType::Float | CType::Double) {
             return None;
         }
         let elem_size = elem.size() as usize;
-        if fields.len() > 4 {
+        if fields.len() > 4 || fields.len().checked_mul(elem_size)? != self.size {
             return None;
         }
         for (index, &(offset, ctype)) in fields.iter().enumerate() {
@@ -1980,6 +2053,8 @@ pub struct TackyFunction {
     pub hfa_param_groups: Vec<(usize, usize, CType, usize)>,
     /// HFA layout of the function return value, when it returns one.
     pub return_hfa: Option<HfaLayout>,
+    /// The first TACKY parameter is an implicit result buffer pointer.
+    pub hidden_return: bool,
 }
 
 #[derive(Debug, Clone)]

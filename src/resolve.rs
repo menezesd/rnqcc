@@ -975,8 +975,14 @@ impl Resolver {
                     if let Some(after) = unreachable_after {
                         if is_label_entry {
                             unreachable_after = None;
-                        } else {
-                            self.warn_unreachable_statement(after);
+                        } else if !matches!(&stmt, Statement::Null) {
+                            // Defensive breaks and fallback returns are common
+                            // after a return; Clang suppresses these too.
+                            if !(matches!(after, BlockTerminator::Return)
+                                && matches!(&stmt, Statement::Break(_) | Statement::Return(_)))
+                            {
+                                self.warn_unreachable_statement(after);
+                            }
                             unreachable_after = None;
                         }
                     }
@@ -1251,17 +1257,77 @@ fn statement_guarantees_return(
             body, label, cases, ..
         } => {
             cases.iter().any(|case| case.value.is_none())
-                && !statement_breaks_to(body, label)
                 && match body.as_ref() {
-                    Statement::Block(block) => block.last().is_some_and(|item| match item {
-                        BlockItem::Statement(stmt) => statement_guarantees_return(stmt, functions),
-                        _ => false,
-                    }),
-                    other => statement_guarantees_return(other, functions),
+                    Statement::Block(block) => {
+                        switch_block_guarantees_return(block, label, functions)
+                    }
+                    other => {
+                        !statement_breaks_to(other, label)
+                            && statement_guarantees_return(other, functions)
+                    }
                 }
         }
         _ => false,
     }
+}
+
+/// Track reachable top-level case bodies, ignoring statements after a return
+/// until another label provides an entry point. Nested labels make this simple
+/// analysis inconclusive, so retain the warning in that case.
+fn switch_block_guarantees_return(
+    block: &[BlockItem],
+    label: &str,
+    functions: &HashMap<String, FunctionSignature>,
+) -> bool {
+    fn has_nested_label(stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Label(_, _) | Statement::Case { .. } | Statement::Default { .. } => true,
+            Statement::Block(items) => items.iter().any(|item| match item {
+                BlockItem::Statement(stmt) => has_nested_label(stmt),
+                _ => false,
+            }),
+            Statement::If(_, then_stmt, else_stmt) => {
+                has_nested_label(then_stmt)
+                    || else_stmt
+                        .as_ref()
+                        .is_some_and(|stmt| has_nested_label(stmt))
+            }
+            Statement::While { body, .. }
+            | Statement::DoWhile { body, .. }
+            | Statement::For { body, .. } => has_nested_label(body),
+            // Cases in a nested switch belong to that switch.
+            Statement::Switch { .. } => false,
+            _ => false,
+        }
+    }
+    let mut terminated = false;
+    for item in block {
+        let BlockItem::Statement(stmt) = item else {
+            continue;
+        };
+        let inner = match stmt {
+            Statement::Case { body, .. }
+            | Statement::Default { body, .. }
+            | Statement::Label(_, body) => body.as_ref(),
+            other => other,
+        };
+        if has_nested_label(inner) {
+            return false;
+        }
+        if matches!(
+            stmt,
+            Statement::Case { .. } | Statement::Default { .. } | Statement::Label(_, _)
+        ) {
+            terminated = false;
+        }
+        if !terminated {
+            if statement_breaks_to(stmt, label) {
+                return false;
+            }
+            terminated = statement_guarantees_return(stmt, functions);
+        }
+    }
+    terminated
 }
 
 /// True when `stmt` contains a `break` that targets the statement named `label`.
@@ -2144,6 +2210,46 @@ mod tests {
              int c(int x) { switch (x) { case 1: break; default: return 2; } }\n",
         )?;
         assert_eq!(warnings.len(), 3, "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn unreachable_case_break_does_not_make_switch_fall_through() -> Result<(), String> {
+        let warnings = warnings_for(
+            "int f(int x) { switch(x) { case 1: return 1; break; default: return 2; break; } }",
+        )?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let warnings = warnings_for(
+            "int f(int x) { switch(x) { default: return 1; case 1: x++; } }\n\
+             int g(int x) { switch(x) { case 1: if (x) return 1; break; default: return 2; } }",
+        )?;
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| matches!(w.kind, WarningKind::MissingReturn { .. }))
+                .count(),
+            2,
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn defensive_fallback_return_does_not_warn() -> Result<(), String> {
+        let warnings = warnings_for("int f(void) { return 0; return -1; }")?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn null_statements_after_return_do_not_hide_later_unreachable_code() -> Result<(), String> {
+        let warnings = warnings_for("int f(void) { return 1;; } int g(void) { return 1;;; 2; }")?;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(matches!(
+            warnings[0].kind,
+            WarningKind::UnreachableStatement { .. }
+        ));
         Ok(())
     }
 

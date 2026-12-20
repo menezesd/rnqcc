@@ -31,6 +31,7 @@ pub struct WarningOptions {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompatibilityOptions {
     pub permissive: bool,
+    pub gnu_inline_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -447,7 +448,11 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     }
 
     // Parse
-    let ast = parse::parse_from_spanned_with_target(spanned_tokens.clone(), *target)?;
+    let ast = parse::parse_from_spanned_with_inline_mode(
+        spanned_tokens.clone(),
+        *target,
+        compatibility.gnu_inline_mode,
+    )?;
     if *stage == Stage::Parse {
         println!("{:#?}", ast);
         return Ok(());
@@ -1021,6 +1026,7 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
@@ -1057,6 +1063,7 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
@@ -1090,6 +1097,7 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                hidden_return: false,
             })
         };
         let program = TackyProgram {
@@ -1135,6 +1143,7 @@ mod tests {
                     struct_param_groups: Vec::new(),
                     hfa_param_groups: Vec::new(),
                     return_hfa: None,
+                    hidden_return: false,
                 })],
                 global_vars: HashSet::new(),
                 extern_vars: HashSet::new(),
@@ -1180,6 +1189,7 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
@@ -1250,6 +1260,7 @@ mod tests {
                     struct_param_groups: Vec::new(),
                     hfa_param_groups: Vec::new(),
                     return_hfa: None,
+                    hidden_return: false,
                 })],
                 global_vars: HashSet::new(),
                 extern_vars: HashSet::new(),

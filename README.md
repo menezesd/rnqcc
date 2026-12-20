@@ -33,7 +33,7 @@ sources with existing `.o`, `.a`, `.so`, and `.dylib` artifacts.
 | stack arguments | yes | yes |
 | struct copies and member access | yes | yes |
 | small aggregate args/returns | yes | yes |
-| large aggregate stack args/hidden returns | yes | yes |
+| large aggregate arguments/hidden returns | stack args | indirect args |
 | cross-target assembly with `-S` | yes | yes |
 | object/executable output | host target only | host target only |
 
@@ -119,6 +119,22 @@ python3 scripts/fuzz_smoke.py --seed 31337 --cases 12 --target x86_64-linux
 python3 scripts/fuzz_smoke.py --seed 4242 --cases 6 --target x86_64-linux --compare-runtime
 python3 scripts/layout_oracle.py
 python3 scripts/gcc_torture_smoke.py --mode compile --limit 100
+```
+
+With a local SQLite 3.38 or newer amalgamation (including `shell.c`), the
+following builds it with both rnqcc and the host compiler, compares query
+results, and checks that they can share an on-disk database:
+
+```sh
+python3 scripts/sqlite_oracle.py /path/to/sqlite-amalgamation
+```
+
+The Linux AArch64 ABI oracle runs freestanding programs under QEMU and checks
+interoperability with Clang in both directions. It requires `clang`, `ld.lld`,
+and `qemu-system-aarch64`; their paths can be supplied with command-line flags:
+
+```sh
+python3 scripts/aarch64_linux_abi_oracle.py
 ```
 
 The GCC torture runner supports expected-failure and expected-skip fixtures

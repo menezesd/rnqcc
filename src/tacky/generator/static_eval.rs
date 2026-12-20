@@ -173,7 +173,7 @@ pub(super) fn eval_static_expr_full_type(
         Exp::Cast(_, Some(ft), _) => Some(ft.clone()),
         Exp::Cast(ctype, None, _) => Some(FullType::Scalar(*ctype)),
         Exp::Unary(UnaryOp::Deref, inner) => match eval_static_expr_full_type(inner, full_types)? {
-            FullType::Pointer(pointee) => Some(*pointee),
+            FullType::Pointer(pointee) | FullType::Array { elem: pointee, .. } => Some(*pointee),
             _ => None,
         },
         Exp::Unary(UnaryOp::AddrOf, inner) => Some(FullType::Pointer(Box::new(

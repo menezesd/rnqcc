@@ -21,6 +21,25 @@ const CORE_BUILTIN_PROBES: &[&str] = &[
 ];
 
 const NUMERIC_BUILTIN_PROBES: &[&str] = &[
+    "__builtin_flt_rounds",
+    "__builtin_sadd_overflow",
+    "__builtin_saddl_overflow",
+    "__builtin_saddll_overflow",
+    "__builtin_uadd_overflow",
+    "__builtin_uaddl_overflow",
+    "__builtin_uaddll_overflow",
+    "__builtin_ssub_overflow",
+    "__builtin_ssubl_overflow",
+    "__builtin_ssubll_overflow",
+    "__builtin_usub_overflow",
+    "__builtin_usubl_overflow",
+    "__builtin_usubll_overflow",
+    "__builtin_smul_overflow",
+    "__builtin_smull_overflow",
+    "__builtin_smulll_overflow",
+    "__builtin_umul_overflow",
+    "__builtin_umull_overflow",
+    "__builtin_umulll_overflow",
     "__builtin_inf",
     "__builtin_nan",
     "__builtin_nanf",
@@ -91,6 +110,7 @@ const MEMORY_STRING_BUILTIN_PROBES: &[&str] = &[
     "__builtin_memcpy",
     "__builtin_memmove",
     "__builtin_memset",
+    "__builtin_bzero",
     "__builtin_memcmp",
     "__builtin_memchr",
     "__builtin_mempcpy",
@@ -116,6 +136,8 @@ const MEMORY_STRING_BUILTIN_PROBES: &[&str] = &[
     "__builtin___strncpy_chk",
     "__builtin___strcat_chk",
     "__builtin___strncat_chk",
+    "__builtin___strlcpy_chk",
+    "__builtin___strlcat_chk",
 ];
 
 const CONTROL_AND_CALL_BUILTIN_PROBES: &[&str] = &[
@@ -150,6 +172,10 @@ const VARARG_BUILTIN_PROBES: &[&str] = &[
 ];
 
 const ATOMIC_BUILTIN_PROBES: &[&str] = &[
+    "__atomic_load",
+    "__atomic_store",
+    "__atomic_exchange",
+    "__atomic_compare_exchange",
     "__atomic_load_n",
     "__atomic_store_n",
     "__atomic_exchange_n",

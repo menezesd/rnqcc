@@ -73,7 +73,11 @@ assembly/linking.
   struct/union, pointer, function, and fixed/unsized array type names,
   `__builtin_offsetof` for struct/union member designators,
   `__builtin_unreachable`, `__builtin_trap`, `__attribute__`, `__declspec`,
-  simple `asm(...)` annotations, and C++-style `[[...]]` attributes.
+  simple `asm(...)` symbol annotations, and C++-style `[[...]]` attributes.
+  Nonempty extended, volatile, or `asm goto` assembly is rejected
+  unless a recognized compatibility lowering exists; a small set of x87
+  idioms is supported. Empty asm annotations are accepted with limited operand
+  handling, but their memory clobbers do not act as optimizer barriers.
 - GNU statement expressions of the form `({ ... expr; })` are supported for
   scalar and aggregate-side-effect macros; the value is the final expression
   statement, or `void` when the block does not end in an expression statement.
@@ -104,9 +108,11 @@ assembly/linking.
   and `__builtin_parity` with `l`/`ll` suffix variants, common checked
   arithmetic helpers including `__builtin_add_overflow`,
   `__builtin_sub_overflow`, `__builtin_mul_overflow`, and
-  `__builtin_mul_overflow_p`, floating classification and infinity helpers
+  `__builtin_mul_overflow_p`, their typed signed and unsigned add, subtract,
+  and multiply forms, floating classification and infinity helpers
   including `__builtin_classify_type`, `__builtin_signbit`, `__builtin_inf`,
-  `__builtin_huge_val`, and `__builtin_isinf` families, address helpers such
+  `__builtin_huge_val`, and `__builtin_isinf` families, the current rounding
+  mode helper `__builtin_flt_rounds`, address helpers such
   as `__builtin_return_address`, `__builtin_frame_address`, and
   `__builtin_extract_return_addr`, and direct stdarg helpers including
   `__builtin_va_start`, `__builtin_va_end`, `__builtin_va_copy`, `__va_copy`,
@@ -126,7 +132,9 @@ assembly/linking.
   `__builtin_memchr`, `__builtin_strchr`, and `__builtin_strstr`.
   Common fortified libc builtins such as
   `__builtin___memcpy_chk`, `__builtin___memset_chk`, and string `_chk`
-  variants lower to the corresponding libc operation.
+  variants lower to the corresponding libc operation. The Darwin
+  `__builtin___strlcpy_chk` and `__builtin___strlcat_chk` forms call their
+  checked runtime functions, retaining the destination-size check.
 - GNU `typeof` / `__typeof__` and C23-style `typeof_unqual` /
   `__typeof_unqual__` are accepted for type-name and expression operands; rnqcc
   does not model C qualifiers, so the unqualified form shares the same internal
@@ -155,15 +163,18 @@ assembly/linking.
   Integer and pointer exchange lowers to x86-64 `xchg` or an AArch64
   acquire/release exclusive loop; compare-exchange updates `*expected` on
   failure, and legacy sync compare-and-swap supports both bool and old-value
-  return forms.
+  return forms. The pointer-based generic `__atomic_load`, `__atomic_store`,
+  `__atomic_exchange`, and `__atomic_compare_exchange` forms support scalar
+  objects up to eight bytes; exchange and compare-exchange require integer or
+  pointer objects.
   `__atomic_thread_fence`, `__atomic_signal_fence`, and `__sync_synchronize`
   emit full backend memory fences.
 - `_Complex float` and `_Complex double` results are returned like a two-member
   struct (`xmm0:xmm1` on x86-64, `d0:d1` on AArch64) so they interoperate with
   libm's `cexp`, `casin`, ...; `_Complex long double` still returns through a
-  hidden pointer. Known gap: AArch64 passes/returns `float` homogeneous
-  aggregates (`struct { float x, y; }`, `_Complex float`) packed in one register
-  rather than one `s` register per member, which mismatches external AAPCS64 code.
+  hidden pointer. AArch64 passes and returns supported homogeneous floating
+  aggregates in one floating-point register per member, including nested
+  structs, arrays, and homogeneous unions.
 - GCC-style builtin floating names are parsed as compatibility aliases, not as
   separate IEEE formats.
 - C99 `_Complex` / GNU `__complex__` type specifiers are parsed as compatibility

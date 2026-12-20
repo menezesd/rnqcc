@@ -1393,6 +1393,8 @@ impl Lexer {
             "__extension__" | "_Nullable" | "_Nonnull" | "_Null_unspecified" => Token::Skip, // gcc/clang extensions — skip
             "__asm__" | "__asm" | "asm" => {
                 self.skip_whitespace_and_comments()?;
+                let mut asm_volatile = false;
+                let mut asm_goto = false;
                 loop {
                     let save = self.pos;
                     while self.peek().is_some_and(is_ident_continue) {
@@ -1412,6 +1414,9 @@ impl Lexer {
                         self.pos = save;
                         break;
                     }
+                    asm_volatile |=
+                        matches!(word.as_str(), "volatile" | "__volatile" | "__volatile__");
+                    asm_goto |= word == "goto";
                     self.skip_whitespace_and_comments()?;
                 }
                 if self.peek() == Some('(') {
@@ -1432,6 +1437,10 @@ impl Lexer {
                     }
                     let asm_end = self.pos.saturating_sub(1);
                     let text: String = self.chars[asm_start..asm_end].iter().collect();
+                    let (nonempty_template, extended) = Self::asm_template_properties(&text);
+                    if asm_goto && nonempty_template {
+                        return Err("unsupported executable inline assembly".to_string());
+                    }
                     if let Some(tokens) = Self::asm_x87_math_tokens(&text) {
                         let mut tokens = VecDeque::from(tokens);
                         let first = tokens.pop_front().unwrap_or(Token::Skip);
@@ -1449,6 +1458,9 @@ impl Lexer {
                         let first = tokens.pop_front().unwrap_or(Token::Skip);
                         self.pending_tokens.extend(tokens);
                         return Ok(first);
+                    }
+                    if nonempty_template && (extended || asm_volatile) {
+                        return Err("unsupported executable inline assembly".to_string());
                     }
                 }
                 Token::Skip
@@ -1593,6 +1605,33 @@ impl Lexer {
         }
         tokens.push(Token::CloseParen);
         Some(tokens)
+    }
+
+    /// Distinguish executable templates from empty barriers and symbol-name
+    /// annotations, without mistaking a colon inside a string for an operand.
+    fn asm_template_properties(text: &str) -> (bool, bool) {
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut nonempty = false;
+        for ch in text.chars() {
+            if in_string {
+                if escaped {
+                    nonempty = true;
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                } else {
+                    nonempty = true;
+                }
+            } else if ch == '"' {
+                in_string = true;
+            } else if ch == ':' {
+                return (nonempty, true);
+            }
+        }
+        (nonempty, false)
     }
 
     fn asm_tied_zero_assignment_tokens(text: &str) -> Option<Vec<Token>> {
@@ -2253,6 +2292,20 @@ mod tests {
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_executable_asm_but_accepts_symbol_annotations() -> Result<(), String> {
+        for source in [
+            "void f(void) { asm volatile(\"nop\"); }",
+            "void f(int x) { asm(\"add %0, %0, #1\" : \"+r\"(x)); }",
+            "void f(void) { asm goto(\"b %l0\" : : : : label); label:; }",
+        ] {
+            let error = lex(source).expect_err("unsupported executable asm was accepted");
+            assert!(error.contains("unsupported"), "{error}");
+        }
+        lex("extern int renamed(void) asm(\"_renamed\"); void f(void) { asm(\"\" ::: \"memory\"); }")?;
         Ok(())
     }
 

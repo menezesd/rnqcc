@@ -131,14 +131,35 @@ fn align_i64_to(value: i64, alignment: i64) -> Result<i64, String> {
         .ok_or_else(|| "AArch64 backend large stack alignment overflow".to_string())
 }
 
-fn stack_arg_offset(base: i32, index: usize) -> Result<i32, String> {
-    let index = i32::try_from(index)
-        .map_err(|_| "AArch64 stack argument slot index overflow".to_string())?;
-    let byte_offset = index
-        .checked_mul(STACK_SLOT_SIZE)
-        .ok_or_else(|| "AArch64 stack argument offset overflow".to_string())?;
-    base.checked_add(byte_offset)
+fn stack_byte_offset(base: i32, offset: usize) -> Result<i32, String> {
+    let offset =
+        i32::try_from(offset).map_err(|_| "AArch64 stack argument offset overflow".to_string())?;
+    base.checked_add(offset)
         .ok_or_else(|| "AArch64 stack argument offset overflow".to_string())
+}
+
+fn reserve_stack_bytes(cursor: &mut usize, size: usize, alignment: usize) -> Result<usize, String> {
+    let start = align_stack_slots(*cursor, alignment)?;
+    *cursor = start
+        .checked_add(size)
+        .ok_or_else(|| "AArch64 stack argument size overflow".to_string())?;
+    Ok(start)
+}
+
+fn scalar_stack_layout(ty: AsmType, os: TargetOs, variadic_tail: bool) -> (usize, usize) {
+    let natural = match ty {
+        AsmType::Byte => 1,
+        AsmType::Word => 2,
+        AsmType::Longword | AsmType::Float => 4,
+        AsmType::Quadword | AsmType::Double => 8,
+        AsmType::Octword | AsmType::LongDouble => 16,
+    };
+    let size = if os == TargetOs::MacOs && !variadic_tail {
+        natural
+    } else {
+        natural.max(8)
+    };
+    (size, size.min(16))
 }
 
 fn align_stack_slots(index: usize, alignment: usize) -> Result<usize, String> {
@@ -152,10 +173,7 @@ fn align_stack_slots(index: usize, alignment: usize) -> Result<usize, String> {
     }
 }
 
-fn outgoing_stack_size(stack_arg_count: usize) -> Result<i32, String> {
-    let bytes = stack_arg_count
-        .checked_mul(STACK_SLOT_SIZE as usize)
-        .ok_or_else(|| "AArch64 outgoing stack argument size overflow".to_string())?;
+fn outgoing_stack_size_bytes(bytes: usize) -> Result<i32, String> {
     let bytes = i32::try_from(bytes)
         .map_err(|_| "AArch64 outgoing stack argument size overflow".to_string())?;
     bytes
@@ -2309,7 +2327,7 @@ fn struct_classes_for_val(
     var_struct_tags
         .get(name)
         .and_then(|tag| struct_defs.get(tag))
-        .map(|def| def.classify_with(struct_defs))
+        .map(|def| def.classify_aarch64_with(struct_defs))
 }
 
 fn struct_size_for_val(
@@ -3431,7 +3449,7 @@ fn compute_ret_regs(
                     .collect(),
             );
         }
-        let classes = def.classify_with(struct_defs);
+        let classes = def.classify_aarch64_with(struct_defs);
         if !struct_classes_return_in_registers(&classes) {
             return Some(vec![RegId::Gp(Reg::AX)]);
         }
@@ -3783,20 +3801,35 @@ fn convert_function(
     }
     let mut gp_param_count = 0usize;
     let mut fp_param_count = 0usize;
-    let mut stack_param_count = 0usize;
+    let mut stack_param_bytes = 0usize;
     let mut param_index = 0usize;
+    if function.hidden_return {
+        let param = function
+            .params
+            .first()
+            .ok_or_else(|| "missing hidden return parameter".to_string())?;
+        instructions.push(AsmInstr::Mov(
+            AsmType::Quadword,
+            AsmOperand::Reg(Reg::BX),
+            val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?,
+        ));
+        param_index = 1;
+    }
     while param_index < function.params.len() {
         if let Some((dst_name, size)) = memory_param_blocks.get(&param_index).copied() {
-            let src_start = stack_arg_offset(frame_size, stack_param_count)?;
+            let rounded = size
+                .div_ceil(8)
+                .checked_mul(8)
+                .ok_or_else(|| "AArch64 incoming argument size overflow".to_string())?;
+            let offset = reserve_stack_bytes(&mut stack_param_bytes, rounded, 8)?;
             emit_copy_incoming_arg_to_aggregate(
                 &mut instructions,
-                src_start,
+                stack_byte_offset(frame_size, offset)?,
                 dst_name,
                 size,
                 &stack_slots,
                 global_vars,
             )?;
-            stack_param_count += size.div_ceil(STACK_SLOT_SIZE as usize);
             param_index += 1;
             continue;
         }
@@ -3804,35 +3837,36 @@ fn convert_function(
             let elem_ty = hfa_elem_asm_type(elem).ok_or_else(|| {
                 "AArch64 backend HFA parameter has a non-floating member".to_string()
             })?;
+            let elem_size = elem.size() as usize;
             let size = count
-                .checked_mul(elem.size() as usize)
+                .checked_mul(elem_size)
                 .ok_or_else(|| "AArch64 HFA parameter size overflow".to_string())?;
             let fits_registers = fp_param_count + count <= FP_ARG_REGS.len();
+            let stack_start = if fits_registers {
+                None
+            } else {
+                fp_param_count = FP_ARG_REGS.len();
+                let (size, align) = if target.os == TargetOs::MacOs {
+                    (size, elem_size)
+                } else {
+                    (size.div_ceil(8) * 8, 8)
+                };
+                Some(reserve_stack_bytes(&mut stack_param_bytes, size, align)?)
+            };
             for member_index in 0..count {
                 let param = &function.params[param_index + member_index];
                 let dst = val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?;
-                let src = if fits_registers {
+                let src = if let Some(start) = stack_start {
+                    let offset = start
+                        .checked_add(member_index * elem_size)
+                        .ok_or_else(|| "AArch64 incoming argument offset overflow".to_string())?;
+                    AsmOperand::Stack(i64::from(stack_byte_offset(frame_size, offset)?))
+                } else {
                     let src = AsmOperand::Xmm(FP_ARG_REGS[fp_param_count]);
                     fp_param_count += 1;
                     src
-                } else {
-                    let byte_offset = i32::try_from(
-                        member_index
-                            .checked_mul(elem.size() as usize)
-                            .ok_or_else(|| "AArch64 HFA parameter size overflow".to_string())?,
-                    )
-                    .map_err(|_| "AArch64 HFA parameter offset is too large".to_string())?;
-                    let offset = stack_arg_offset(frame_size, stack_param_count)?
-                        .checked_add(byte_offset)
-                        .ok_or_else(|| "AArch64 incoming argument offset overflow".to_string())?;
-                    AsmOperand::Stack(i64::from(offset))
                 };
                 instructions.push(AsmInstr::Mov(elem_ty, src, dst));
-            }
-            if !fits_registers {
-                stack_param_count = stack_param_count
-                    .checked_add(size.div_ceil(STACK_SLOT_SIZE as usize))
-                    .ok_or_else(|| "AArch64 incoming stack slot count overflow".to_string())?;
             }
             param_index += count;
             continue;
@@ -3855,12 +3889,8 @@ fn convert_function(
                         src
                     }
                 } else {
-                    let src = AsmOperand::Stack(i64::from(stack_arg_offset(
-                        frame_size,
-                        stack_param_count,
-                    )?));
-                    stack_param_count += 1;
-                    src
+                    let offset = reserve_stack_bytes(&mut stack_param_bytes, 8, 8)?;
+                    AsmOperand::Stack(i64::from(stack_byte_offset(frame_size, offset)?))
                 };
                 instructions.push(AsmInstr::Mov(
                     ty,
@@ -3868,17 +3898,22 @@ fn convert_function(
                     val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?,
                 ));
             }
+            if !fits_registers && needs.gp > 0 {
+                gp_param_count = ARG_REGS.len();
+            }
             param_index += *count;
             continue;
         }
 
         let param = &function.params[param_index];
-        let ty = asm_type_for_val(&TackyVal::Var(param.clone()), types)?;
-        if ty == AsmType::Octword
-            && !function.stack_params.contains(param)
-            && gp_param_count + 1 < ARG_REGS.len()
-        {
-            let dst = val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?;
+        let value = TackyVal::Var(param.clone());
+        let ty = asm_type_for_val(&value, types)?;
+        let forced_stack = function.stack_params.contains(param);
+        if ty == AsmType::Octword && !forced_stack && target.os == TargetOs::Linux {
+            gp_param_count = gp_param_count.div_ceil(2) * 2;
+        }
+        if ty == AsmType::Octword && !forced_stack && gp_param_count + 1 < ARG_REGS.len() {
+            let dst = val_operand(&value, &stack_slots, global_vars)?;
             instructions.push(AsmInstr::Mov(
                 AsmType::Quadword,
                 AsmOperand::Reg(ARG_REGS[gp_param_count]),
@@ -3893,92 +3928,63 @@ fn convert_function(
             param_index += 1;
             continue;
         }
-        let src = if function.stack_params.contains(param) {
-            if ty == AsmType::Octword {
-                let dst = val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?;
-                instructions.push(AsmInstr::Mov(
-                    AsmType::Quadword,
-                    AsmOperand::Stack(i64::from(stack_arg_offset(frame_size, stack_param_count)?)),
-                    low64_operand(&dst)?,
-                ));
-                instructions.push(AsmInstr::Mov(
-                    AsmType::Quadword,
-                    AsmOperand::Stack(i64::from(stack_arg_offset(
-                        frame_size,
-                        stack_param_count + 1,
-                    )?)),
-                    high64_operand(&dst)?,
-                ));
-                stack_param_count += 2;
-                param_index += 1;
-                continue;
-            }
-            let src =
-                AsmOperand::Stack(i64::from(stack_arg_offset(frame_size, stack_param_count)?));
-            stack_param_count += 1;
-            src
-        } else if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
-            if fp_param_count < FP_ARG_REGS.len() {
+        let floating = matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble);
+        let register_available = if ty == AsmType::Octword {
+            false
+        } else if floating {
+            fp_param_count < FP_ARG_REGS.len()
+        } else {
+            gp_param_count < ARG_REGS.len()
+        };
+        if !forced_stack && register_available {
+            let src = if floating {
                 let src = AsmOperand::Xmm(FP_ARG_REGS[fp_param_count]);
                 fp_param_count += 1;
                 src
             } else {
-                let src =
-                    AsmOperand::Stack(i64::from(stack_arg_offset(frame_size, stack_param_count)?));
-                stack_param_count += if ty == AsmType::LongDouble { 2 } else { 1 };
+                let src = AsmOperand::Reg(ARG_REGS[gp_param_count]);
+                gp_param_count += 1;
                 src
-            }
-        } else if gp_param_count < ARG_REGS.len() {
-            let src = AsmOperand::Reg(ARG_REGS[gp_param_count]);
-            gp_param_count += 1;
-            src
+            };
+            instructions.push(AsmInstr::Mov(
+                ty,
+                src,
+                val_operand(&value, &stack_slots, global_vars)?,
+            ));
         } else {
-            if matches!(ty, AsmType::Octword | AsmType::LongDouble) {
-                let dst = val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?;
-                if ty == AsmType::LongDouble {
-                    instructions.push(AsmInstr::Mov(
-                        AsmType::LongDouble,
-                        AsmOperand::Stack(i64::from(stack_arg_offset(
-                            frame_size,
-                            stack_param_count,
-                        )?)),
-                        dst,
-                    ));
-                } else {
-                    instructions.push(AsmInstr::Mov(
-                        AsmType::Quadword,
-                        AsmOperand::Stack(i64::from(stack_arg_offset(
-                            frame_size,
-                            stack_param_count,
-                        )?)),
-                        low64_operand(&dst)?,
-                    ));
-                    instructions.push(AsmInstr::Mov(
-                        AsmType::Quadword,
-                        AsmOperand::Stack(i64::from(stack_arg_offset(
-                            frame_size,
-                            stack_param_count + 1,
-                        )?)),
-                        high64_operand(&dst)?,
-                    ));
-                }
-                stack_param_count += 2;
-                param_index += 1;
-                continue;
+            if ty == AsmType::Octword && !forced_stack {
+                gp_param_count = ARG_REGS.len();
             }
-            let src =
-                AsmOperand::Stack(i64::from(stack_arg_offset(frame_size, stack_param_count)?));
-            stack_param_count += 1;
-            src
-        };
-        instructions.push(AsmInstr::Mov(
-            ty,
-            src,
-            val_operand(&TackyVal::Var(param.clone()), &stack_slots, global_vars)?,
-        ));
+            let (size, alignment) = scalar_stack_layout(ty, target.os, false);
+            let offset = reserve_stack_bytes(&mut stack_param_bytes, size, alignment)?;
+            let src_offset = stack_byte_offset(frame_size, offset)?;
+            let dst = val_operand(&value, &stack_slots, global_vars)?;
+            if ty == AsmType::Octword {
+                instructions.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    AsmOperand::Stack(i64::from(src_offset)),
+                    low64_operand(&dst)?,
+                ));
+                let high_offset = src_offset
+                    .checked_add(8)
+                    .ok_or_else(|| "AArch64 incoming argument offset overflow".to_string())?;
+                instructions.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    AsmOperand::Stack(i64::from(high_offset)),
+                    high64_operand(&dst)?,
+                ));
+            } else {
+                instructions.push(AsmInstr::Mov(
+                    ty,
+                    AsmOperand::Stack(i64::from(src_offset)),
+                    dst,
+                ));
+            }
+        }
         param_index += 1;
     }
-    let va_start_stack_offset = stack_arg_offset(frame_size, stack_param_count)?;
+    let va_start_stack_offset =
+        stack_byte_offset(frame_size, align_stack_slots(stack_param_bytes, 8)?)?;
     let i128_ctx = Aarch64I128Context {
         function_name: &function.name,
         types,
@@ -5626,11 +5632,12 @@ fn convert_function(
                     memory_blocks.insert(*index, (*size, *align));
                 }
                 enum StackArg<'a> {
-                    Scalar(AsmType, &'a TackyVal),
+                    Scalar(AsmType, &'a TackyVal, bool),
                     Hfa {
                         vals: &'a [TackyVal],
                         elem: CType,
                         size: usize,
+                        variadic: bool,
                     },
                     MemoryBlock {
                         src_ptr: &'a TackyVal,
@@ -5640,31 +5647,44 @@ fn convert_function(
                 }
 
                 impl StackArg<'_> {
-                    fn slot_count(&self) -> usize {
-                        match self {
-                            StackArg::Scalar(AsmType::Octword | AsmType::LongDouble, _) => 2,
-                            StackArg::Scalar(_, _) => 1,
-                            StackArg::Hfa { size, .. } => size.div_ceil(STACK_SLOT_SIZE as usize),
-                            StackArg::MemoryBlock { size, .. } => {
-                                size.div_ceil(STACK_SLOT_SIZE as usize)
+                    fn size_alignment(&self, os: TargetOs) -> Result<(usize, usize), String> {
+                        let layout = match self {
+                            StackArg::Scalar(ty, _, variadic) => {
+                                scalar_stack_layout(*ty, os, *variadic)
                             }
-                        }
-                    }
-
-                    fn slot_alignment(&self) -> usize {
-                        match self {
-                            StackArg::Scalar(AsmType::Octword | AsmType::LongDouble, _) => 2,
-                            StackArg::Hfa { .. } => 1,
-                            StackArg::MemoryBlock { align, .. } if *align >= 16 => 2,
-                            _ => 1,
-                        }
+                            StackArg::Hfa {
+                                elem,
+                                size,
+                                variadic,
+                                ..
+                            } => {
+                                if os == TargetOs::MacOs && !variadic {
+                                    (*size, elem.size() as usize)
+                                } else {
+                                    (
+                                        size.div_ceil(8).checked_mul(8).ok_or_else(|| {
+                                            "AArch64 outgoing stack argument size overflow"
+                                                .to_string()
+                                        })?,
+                                        8,
+                                    )
+                                }
+                            }
+                            StackArg::MemoryBlock { size, align, .. } => (
+                                size.div_ceil(8).checked_mul(8).ok_or_else(|| {
+                                    "AArch64 outgoing stack argument size overflow".to_string()
+                                })?,
+                                (*align).clamp(8, 16),
+                            ),
+                        };
+                        Ok(layout)
                     }
                 }
 
                 let mut gp_arg_count = 0usize;
                 let mut fp_arg_count = 0usize;
                 let mut stack_args = Vec::with_capacity(args.len());
-                let mut arg_index = 0usize;
+                let mut arg_index = usize::from(*hidden_return);
                 while arg_index < args.len() {
                     if let Some((size, align)) = memory_blocks.get(&arg_index).copied() {
                         stack_args.push(StackArg::MemoryBlock {
@@ -5687,7 +5707,12 @@ fn convert_function(
                         let size = count
                             .checked_mul(elem.size() as usize)
                             .ok_or_else(|| "AArch64 HFA argument size overflow".to_string())?;
-                        if fp_arg_count + count <= FP_ARG_REGS.len() {
+                        let force_stack_for_darwin_vararg = *variadic
+                            && target.os == TargetOs::MacOs
+                            && arg_index >= *fixed_flat_arg_count;
+                        if fp_arg_count + count <= FP_ARG_REGS.len()
+                            && !force_stack_for_darwin_vararg
+                        {
                             for member in members {
                                 instructions.push(AsmInstr::Mov(
                                     elem_ty,
@@ -5697,10 +5722,14 @@ fn convert_function(
                                 fp_arg_count += 1;
                             }
                         } else {
+                            if !force_stack_for_darwin_vararg {
+                                fp_arg_count = FP_ARG_REGS.len();
+                            }
                             stack_args.push(StackArg::Hfa {
                                 vals: members,
                                 elem,
                                 size,
+                                variadic: force_stack_for_darwin_vararg,
                             });
                         }
                         arg_index += count;
@@ -5734,8 +5763,15 @@ fn convert_function(
                                     gp_arg_count += 1;
                                 }
                             } else {
-                                stack_args.push(StackArg::Scalar(ty, arg));
+                                stack_args.push(StackArg::Scalar(
+                                    ty,
+                                    arg,
+                                    force_stack_for_darwin_vararg,
+                                ));
                             }
+                        }
+                        if !fits_registers && needs.gp > 0 && !force_stack_for_darwin_vararg {
+                            gp_arg_count = ARG_REGS.len();
                         }
                         arg_index += *count;
                         continue;
@@ -5746,8 +5782,15 @@ fn convert_function(
                     let force_stack_for_darwin_vararg = *variadic
                         && target.os == TargetOs::MacOs
                         && arg_index >= *fixed_flat_arg_count;
+                    if ty == AsmType::Octword
+                        && !force_stack_for_darwin_vararg
+                        && !stack_arg_indices.contains(&arg_index)
+                        && target.os == TargetOs::Linux
+                    {
+                        gp_arg_count = gp_arg_count.div_ceil(2) * 2;
+                    }
                     if stack_arg_indices.contains(&arg_index) || force_stack_for_darwin_vararg {
-                        stack_args.push(StackArg::Scalar(ty, arg));
+                        stack_args.push(StackArg::Scalar(ty, arg, force_stack_for_darwin_vararg));
                     } else if ty == AsmType::Octword && gp_arg_count + 1 < ARG_REGS.len() {
                         let (src_low, src_high) =
                             i128_part_operands(arg, &stack_slots, global_vars)?;
@@ -5766,7 +5809,8 @@ fn convert_function(
                         // A wide integer needs two consecutive argument
                         // registers. If only one remains, pass both limbs on
                         // the stack instead of treating it as a scalar.
-                        stack_args.push(StackArg::Scalar(ty, arg));
+                        stack_args.push(StackArg::Scalar(ty, arg, force_stack_for_darwin_vararg));
+                        gp_arg_count = ARG_REGS.len();
                     } else if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
                         if fp_arg_count < FP_ARG_REGS.len() {
                             instructions.push(AsmInstr::Mov(
@@ -5776,7 +5820,11 @@ fn convert_function(
                             ));
                             fp_arg_count += 1;
                         } else {
-                            stack_args.push(StackArg::Scalar(ty, arg));
+                            stack_args.push(StackArg::Scalar(
+                                ty,
+                                arg,
+                                force_stack_for_darwin_vararg,
+                            ));
                         }
                     } else if gp_arg_count < ARG_REGS.len() {
                         instructions.push(AsmInstr::Mov(
@@ -5786,25 +5834,25 @@ fn convert_function(
                         ));
                         gp_arg_count += 1;
                     } else {
-                        stack_args.push(StackArg::Scalar(ty, arg));
+                        stack_args.push(StackArg::Scalar(ty, arg, force_stack_for_darwin_vararg));
                     }
                     arg_index += 1;
                 }
 
-                let mut stack_arg_count = 0usize;
+                let mut stack_arg_bytes = 0usize;
                 for arg in &stack_args {
-                    stack_arg_count = align_stack_slots(stack_arg_count, arg.slot_alignment())?
-                        .checked_add(arg.slot_count())
-                        .ok_or_else(|| "AArch64 outgoing stack slot count overflow".to_string())?;
+                    let (size, alignment) = arg.size_alignment(target.os)?;
+                    reserve_stack_bytes(&mut stack_arg_bytes, size, alignment)?;
                 }
-                let outgoing_bytes = outgoing_stack_size(stack_arg_count)?;
+                let outgoing_bytes = outgoing_stack_size_bytes(stack_arg_bytes)?;
                 if outgoing_bytes > 0 {
                     instructions.push(AsmInstr::AllocateStack(i64::from(outgoing_bytes)));
                     let mut stack_index = 0usize;
                     for arg in &stack_args {
-                        stack_index = align_stack_slots(stack_index, arg.slot_alignment())?;
+                        let (size, alignment) = arg.size_alignment(target.os)?;
+                        let arg_offset = reserve_stack_bytes(&mut stack_index, size, alignment)?;
                         match arg {
-                            StackArg::Scalar(AsmType::Octword, val) => {
+                            StackArg::Scalar(AsmType::Octword, val, _) => {
                                 let (src_low, src_high) =
                                     i128_part_operands(val, &stack_slots, global_vars)?;
                                 // The outgoing argument area moves SP, so load
@@ -5828,41 +5876,38 @@ fn convert_function(
                                 instructions.push(AsmInstr::AArch64StoreOutgoingArg(
                                     AsmType::Quadword,
                                     AsmOperand::Reg(Reg::R10),
-                                    stack_arg_offset(0, stack_index)?,
+                                    stack_byte_offset(0, arg_offset)?,
                                     outgoing_bytes,
                                 ));
                                 instructions.push(AsmInstr::AArch64StoreOutgoingArg(
                                     AsmType::Quadword,
                                     AsmOperand::Reg(Reg::R13),
-                                    stack_arg_offset(0, stack_index + 1)?,
+                                    stack_byte_offset(0, arg_offset + 8)?,
                                     outgoing_bytes,
                                 ));
-                                stack_index += arg.slot_count();
                             }
-                            StackArg::Scalar(AsmType::LongDouble, val) => {
+                            StackArg::Scalar(AsmType::LongDouble, val, _) => {
                                 instructions.push(AsmInstr::AArch64StoreOutgoingArg(
                                     AsmType::LongDouble,
                                     val_operand(val, &stack_slots, global_vars)?,
-                                    stack_arg_offset(0, stack_index)?,
+                                    stack_byte_offset(0, arg_offset)?,
                                     outgoing_bytes,
                                 ));
-                                stack_index += arg.slot_count();
                             }
-                            StackArg::Scalar(ty, val) => {
+                            StackArg::Scalar(ty, val, _) => {
                                 instructions.push(AsmInstr::AArch64StoreOutgoingArg(
                                     *ty,
                                     val_operand(val, &stack_slots, global_vars)?,
-                                    stack_arg_offset(0, stack_index)?,
+                                    stack_byte_offset(0, arg_offset)?,
                                     outgoing_bytes,
                                 ));
-                                stack_index += arg.slot_count();
                             }
                             StackArg::Hfa { vals, elem, .. } => {
                                 let elem_ty = hfa_elem_asm_type(*elem).ok_or_else(|| {
                                     "AArch64 backend HFA argument has a non-floating member"
                                         .to_string()
                                 })?;
-                                let base = stack_arg_offset(0, stack_index)?;
+                                let base = stack_byte_offset(0, arg_offset)?;
                                 for (member_index, val) in vals.iter().enumerate() {
                                     let byte_offset = i32::try_from(
                                         member_index.checked_mul(elem.size() as usize).ok_or_else(
@@ -5883,19 +5928,37 @@ fn convert_function(
                                         outgoing_bytes,
                                     ));
                                 }
-                                stack_index += arg.slot_count();
                             }
                             StackArg::MemoryBlock { src_ptr, size, .. } => {
                                 emit_copy_pointer_to_outgoing_arg(
                                     &mut instructions,
                                     val_operand(src_ptr, &stack_slots, global_vars)?,
                                     *size,
-                                    stack_arg_offset(0, stack_index)?,
+                                    stack_byte_offset(0, arg_offset)?,
                                     outgoing_bytes,
                                 );
-                                stack_index += arg.slot_count();
                             }
                         }
+                    }
+                }
+                if *hidden_return {
+                    let result_ptr = args
+                        .first()
+                        .ok_or_else(|| "missing hidden return argument".to_string())?;
+                    let src = val_operand(result_ptr, &stack_slots, global_vars)?;
+                    if outgoing_bytes > 0 {
+                        instructions.push(AsmInstr::AArch64LoadAdjusted(
+                            AsmType::Quadword,
+                            src,
+                            Reg::BX,
+                            outgoing_bytes,
+                        ));
+                    } else {
+                        instructions.push(AsmInstr::Mov(
+                            AsmType::Quadword,
+                            src,
+                            AsmOperand::Reg(Reg::BX),
+                        ));
                     }
                 }
                 if *indirect {
@@ -6372,7 +6435,7 @@ mod tests {
 
     #[test]
     fn outgoing_stack_layout_rejects_overflow() {
-        let error = outgoing_stack_size(usize::MAX)
+        let error = outgoing_stack_size_bytes(usize::MAX)
             .expect_err("overflowing outgoing stack size should be rejected");
         assert!(
             error.contains("outgoing stack argument size overflow"),
@@ -6386,7 +6449,7 @@ mod tests {
             "{error}"
         );
 
-        let error = stack_arg_offset(i32::MAX, 1)
+        let error = stack_byte_offset(i32::MAX, 8)
             .expect_err("overflowing incoming stack offset should be rejected");
         assert!(error.contains("stack argument offset overflow"), "{error}");
 
@@ -6481,6 +6544,7 @@ mod tests {
             struct_param_groups: Vec::new(),
             hfa_param_groups: Vec::new(),
             return_hfa: None,
+            hidden_return: false,
         }
     }
 
@@ -6596,7 +6660,7 @@ mod tests {
     }
 
     #[test]
-    fn aarch64_ret_regs_include_mixed_registers_for_small_struct_returns() {
+    fn aarch64_ret_regs_use_gp_registers_for_mixed_struct_returns() {
         let regs = struct_ret_regs(StructDef {
             tag: "mixed".to_string(),
             members: vec![
@@ -6608,7 +6672,7 @@ mod tests {
             is_union: false,
         });
 
-        assert_eq!(regs, vec![RegId::Gp(Reg::AX), RegId::Xmm(XmmReg::XMM0)]);
+        assert_eq!(regs, vec![RegId::Gp(Reg::AX), RegId::Gp(Reg::DI)]);
     }
 
     #[test]

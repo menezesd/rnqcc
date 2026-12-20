@@ -1340,6 +1340,23 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
             if *indirect {
                 // Indirect call through R10 (function pointer already loaded there)
                 writeln!(w, "\tcall *%r10")
+            } else if name == "__builtin_flt_rounds" {
+                // The x87 rounding bits encode nearest, down, up, zero;
+                // FLT_ROUNDS uses 1, 3, 2, 0 respectively.
+                writeln!(w, "\tsubq $16, %rsp")?;
+                writeln!(w, "\tfnstcw (%rsp)")?;
+                writeln!(w, "\tmovzwl (%rsp), %eax")?;
+                writeln!(w, "\taddq $16, %rsp")?;
+                writeln!(w, "\tshrl $10, %eax")?;
+                writeln!(w, "\tandl $3, %eax")?;
+                writeln!(w, "\tmovl %eax, %r10d")?;
+                writeln!(w, "\tandl $1, %eax")?;
+                writeln!(w, "\tshll $1, %eax")?;
+                writeln!(w, "\tshrl $1, %r10d")?;
+                writeln!(w, "\tandl $1, %r10d")?;
+                writeln!(w, "\torl %r10d, %eax")?;
+                writeln!(w, "\taddl $1, %eax")?;
+                writeln!(w, "\tandl $3, %eax")
             } else {
                 let label = platform.show_symbol(name);
                 match platform.os {

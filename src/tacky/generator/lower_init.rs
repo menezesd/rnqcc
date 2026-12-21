@@ -620,6 +620,34 @@ impl TackyGen {
                                 this_elem_size as usize,
                             )?;
                         }
+                        // A whole vector value for a vector element.
+                        _ if inner_sizes.is_empty() && {
+                            let ft = self.typeof_exp(elem);
+                            ft.is_vector()
+                                && i64::try_from(ft.byte_size_with(&self.struct_defs))
+                                    .is_ok_and(|size| size == this_elem_size && size > 1)
+                        } =>
+                        {
+                            let (val, _) = self.emit_exp(elem.clone())?;
+                            let src_addr = self.get_struct_addr(val);
+                            let base = self.fresh_tmp(CType::Pointer);
+                            self.emit(TackyInstr::GetAddress {
+                                src: TackyVal::Var(arr_name.to_string()),
+                                dst: base.clone(),
+                            });
+                            let dst_addr = self.fresh_tmp(CType::Pointer);
+                            self.emit(TackyInstr::AddPtr {
+                                ptr: base,
+                                index: TackyVal::Constant(elem_offset),
+                                scale: 1,
+                                dst: dst_addr.clone(),
+                            });
+                            self.emit_struct_copy_ptr_to_ptr(
+                                src_addr,
+                                dst_addr,
+                                this_elem_size as usize,
+                            );
+                        }
                         _ => {
                             let (val, val_type) = self.emit_exp(elem.clone())?;
                             let val_conv = self.convert_to(val, val_type, scalar_type);
@@ -2681,10 +2709,16 @@ impl TackyGen {
                         // list; otherwise the braces were elided.
                         let member_init = match elems.as_slice() {
                             [inner @ Exp::ArrayInit(items)]
-                                if scalar_t == CType::Struct
+                                if (scalar_t == CType::Struct
+                                    || matches!(
+                                        &member.member_full_type,
+                                        FullType::Array { elem, .. } if elem.is_vector()
+                                    ))
                                     && items.iter().all(|item| {
-                                        matches!(item, Exp::ArrayInit(_))
-                                            || self.typeof_exp(item).is_struct()
+                                        matches!(item, Exp::ArrayInit(_)) || {
+                                            let ft = self.typeof_exp(item);
+                                            ft.is_struct() || ft.is_vector()
+                                        }
                                     }) =>
                             {
                                 inner

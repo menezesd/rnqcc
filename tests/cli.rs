@@ -26934,6 +26934,28 @@ fn constant_size_alloca_in_loops_returns_fresh_memory() {
 }
 
 #[test]
+fn vector_values_initialize_vector_array_members_whole() {
+    // libwebp: `const uint8x16x3_t tmp = {{p.val[2], p.val[1], p.val[0]}};`
+    // stored each vector as a single lane.
+    let source = "typedef unsigned char v16 __attribute__((vector_size(16)));\n\
+        typedef struct { v16 val[3]; } v16x3;\n\
+        typedef struct { v16 val[4]; } v16x4;\n\
+        int main(void) {\n\
+            v16x4 p; for (int j = 0; j < 4; j++) for (int i = 0; i < 16; i++) p.val[j][i] = (unsigned char)(j * 16 + i);\n\
+            const v16x3 t = {{p.val[2], p.val[1], p.val[0]}};\n\
+            v16 a = p.val[3];\n\
+            v16x3 u = {{a, p.val[0], a}};\n\
+            v16 arr[2] = {a, p.val[1]};\n\
+            return t.val[0][1] == 33 && t.val[1][2] == 18 && t.val[2][15] == 15 && u.val[0][0] == 48\n\
+                && u.val[1][5] == 5 && u.val[2][9] == 57 && arr[1][4] == 20 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(
+        compile_and_run("vector-array-member-init", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

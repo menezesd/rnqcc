@@ -26359,10 +26359,7 @@ fn header_precompile_requests_leave_no_pch_and_accept_more_languages() {
 
     let asm = dir.path().join("five.asm");
     let object = dir.path().join("five.o");
-    let asm_text = "	.globl five_symbol
-five_symbol:
-	ret
-";
+    let asm_text = "\t.globl five_symbol\nfive_symbol:\n\tret\n";
     std::fs::write(&asm, asm_text).unwrap();
     let output = Command::new(rnqcc())
         .args(["-c", "-x", "assembler"])

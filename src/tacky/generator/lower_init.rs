@@ -352,6 +352,14 @@ impl TackyGen {
                             });
                         }
                     }
+                    _ if mem.member_full_type.is_struct() && !self.typeof_exp(elem).is_struct() => {
+                        // Brace elision: a scalar initializes the aggregate
+                        // member's first scalar (`struct { union u; int t; } k = {0}`).
+                        if let FullType::Struct(ref inner_tag) = mem.member_full_type {
+                            let braced = Exp::ArrayInit(vec![elem.clone()]);
+                            self.emit_struct_init_at(arr_name, &braced, inner_tag, mem_offset)?;
+                        }
+                    }
                     _ if mem.member_full_type.is_struct() => {
                         // Struct member initialized from a struct-valued expression
                         let struct_size = mem.member_full_type.byte_size_with(&self.struct_defs);
@@ -1158,10 +1166,18 @@ impl TackyGen {
                 self.emit_struct_init_at(arr_name, value, tag, offset)?;
             }
             (FullType::Struct(tag), _) => {
+                let value_ft = self.typeof_exp(value);
+                if !value_ft.is_struct() && !value_ft.is_pointer() {
+                    // Brace elision: a scalar initializes the aggregate's first
+                    // member (`struct { union u; int t; } k = {0}`).
+                    let braced = Exp::ArrayInit(vec![value.clone()]);
+                    return self.emit_struct_init_at(arr_name, &braced, tag, offset);
+                }
                 if let Some(first_member) = self
                     .struct_defs
                     .get(tag)
                     .filter(|def| def.is_union)
+                    .filter(|_| value_ft != *target_ft)
                     .and_then(|def| def.members.first())
                     .cloned()
                 {
@@ -2388,6 +2404,15 @@ impl TackyGen {
                                     | Exp::Utf16StringLiteral(_)
                                     | Exp::Utf32StringLiteral(_)
                             )
+                        }))
+                    || (!def.is_union
+                        && elems.iter().zip(&def.members).any(|(elem, member)| {
+                            // Brace elision into an aggregate member needs the
+                            // general initializer-list walk.
+                            (member.member_full_type.is_struct()
+                                || member.member_full_type.is_array())
+                                && !matches!(elem, Exp::ArrayInit(_) | Exp::StringLiteral(_))
+                                && !self.typeof_exp(elem).is_struct()
                         }))
                 {
                     self.emit_struct_init_at(&vd.name, init_ref, &tag, 0)?;

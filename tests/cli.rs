@@ -26422,6 +26422,28 @@ fn default_outputs_go_to_the_current_directory_and_arch_selects_target() {
 }
 
 #[test]
+fn scalar_initializers_brace_elide_into_aggregate_members() {
+    // `{0}` for a struct whose first member is a union used to copy the
+    // union from address 0 (Berry's `bvalue k = {0}` crashed every script).
+    let source = "typedef unsigned char bbool;\n\
+        union data { bbool b; double r; long i; void *p; };\n\
+        typedef struct value { union data v; int type; } value;\n\
+        struct in { int a, b; };\n\
+        struct out { struct in i; int c; int arr[3]; int d; };\n\
+        int main(void) {\n\
+            value k = {0};\n\
+            value k2 = {{0}, 3};\n\
+            struct out o = {1, 2, 3, 4, 5, 6, 7};\n\
+            struct out p = {{1}, 9};\n\
+            if (k.v.i != 0 || k.type != 0 || k2.type != 3) return 1;\n\
+            if (o.i.a != 1 || o.i.b != 2 || o.c != 3 || o.arr[2] != 6 || o.d != 7) return 2;\n\
+            if (p.i.a != 1 || p.i.b != 0 || p.c != 9) return 3;\n\
+            return 0;\n\
+        }\n";
+    assert_eq!(compile_and_run("brace-elision", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

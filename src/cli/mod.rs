@@ -2016,13 +2016,9 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             }
         }
     } else if stage == Stage::Executable {
-        // Output name is based on the first source file
-        let output_file = output.map(str::to_string).unwrap_or_else(|| {
-            Path::new(sources[0])
-                .with_extension("")
-                .to_string_lossy()
-                .into_owned()
-        });
+        // Like cc, an unnamed executable is `a.out` in the working directory
+        // (makefiles such as onetrue-awk's expect it).
+        let output_file = output.map_or_else(|| "a.out".to_string(), str::to_string);
         assemble_and_link(LinkInvocation {
             cc,
             inputs: &compiled,

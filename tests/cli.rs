@@ -26851,6 +26851,25 @@ fn neon_shim_structured_and_widening_intrinsics() {
 }
 
 #[test]
+fn unnamed_executable_is_a_out_in_working_directory() {
+    let dir = temp_file("a-out-default", "d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("prog.c");
+    std::fs::write(&src, "int main(void) { return 7; }\n").unwrap();
+    let output = Command::new(rnqcc())
+        .current_dir(&dir)
+        .arg("prog.c")
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(dir.join("a.out").exists());
+    assert!(!dir.join("prog").exists());
+    let status = Command::new(dir.join("a.out")).status().unwrap();
+    assert_eq!(status.code(), Some(7));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

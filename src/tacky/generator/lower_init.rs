@@ -4565,6 +4565,9 @@ impl TackyGen {
         self.instructions.clear();
         let mut local_labels = HashSet::new();
         Self::collect_block_labels(&body, &mut local_labels);
+        let saved_function_has_labels =
+            std::mem::replace(&mut self.function_has_labels, !local_labels.is_empty());
+        let saved_loop_nesting = std::mem::take(&mut self.loop_nesting);
         let nonlocal_label_targets =
             Self::collect_nested_parent_label_gotos_block(&body, &local_labels);
         let nonlocal_label_envs = self.prepare_nonlocal_label_envs(&nonlocal_label_targets);
@@ -4880,6 +4883,8 @@ impl TackyGen {
             }
         }
         self.dynamic_alloca_head = saved_dynamic_alloca_head;
+        self.function_has_labels = saved_function_has_labels;
+        self.loop_nesting = saved_loop_nesting;
         self.apply_function_instrumentation(func.no_instrument_function);
 
         Ok(Some(TackyFunction {

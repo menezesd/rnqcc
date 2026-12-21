@@ -377,6 +377,12 @@ pub struct TackyGen {
     cleanup_scopes: Vec<Vec<(String, String)>>,
     /// Number of cleanup scopes open when each breakable statement started.
     cleanup_loop_depth: HashMap<String, usize>,
+    /// Number of enclosing loops while lowering (constant-size `alloca` may
+    /// only use a fixed stack slot outside loops).
+    loop_nesting: usize,
+    /// The function being lowered has labels (a backward `goto` can repeat
+    /// an `alloca` call too).
+    function_has_labels: bool,
     /// Number of cleanup scopes open at each label in the current function.
     label_cleanup_depth: HashMap<String, usize>,
     inline_va_arg_pack_functions: IndexMap<String, FunctionDeclaration>,
@@ -440,6 +446,8 @@ impl TackyGen {
             no_instrument_functions: std::collections::HashSet::new(),
             cleanup_scopes: Vec::new(),
             cleanup_loop_depth: HashMap::new(),
+            loop_nesting: 0,
+            function_has_labels: false,
             label_cleanup_depth: HashMap::new(),
             inline_va_arg_pack_functions: IndexMap::new(),
             nested_capture_slots: HashMap::new(),

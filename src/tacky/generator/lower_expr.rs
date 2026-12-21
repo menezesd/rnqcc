@@ -1108,6 +1108,10 @@ impl TackyGen {
                 &self.full_types,
             )
             .and_then(|constant| usize::try_from(constant.value).ok());
+            // A fixed stack slot is only right when the call runs once per
+            // invocation: in a loop every call needs fresh memory (GNU make
+            // links alloca'd list nodes built in a loop).
+            let size = size.filter(|_| self.loop_nesting == 0 && !self.function_has_labels);
             let Some(size) = size else {
                 return self.emit_dynamic_alloca(args[0].clone());
             };
@@ -5482,7 +5486,7 @@ impl TackyGen {
                 self.emit(TackyInstr::Label(continue_label.clone()));
                 let cond_val = self.emit_condition_value(condition)?;
                 self.emit(TackyInstr::JumpIfZero(cond_val, break_label.clone()));
-                self.emit_statement(*body)?;
+                self.emit_loop_body(*body)?;
                 self.emit(TackyInstr::Jump(continue_label));
                 self.emit(TackyInstr::Label(break_label));
             }
@@ -5497,7 +5501,7 @@ impl TackyGen {
                 let continue_label = format!("continue_{}", label);
                 let break_label = format!("break_{}", label);
                 self.emit(TackyInstr::Label(start_label.clone()));
-                self.emit_statement(*body)?;
+                self.emit_loop_body(*body)?;
                 self.emit(TackyInstr::Label(continue_label));
                 let cond_val = self.emit_condition_value(condition)?;
                 self.emit(TackyInstr::JumpIfNotZero(cond_val, start_label));
@@ -5530,7 +5534,7 @@ impl TackyGen {
                     let cond_val = self.emit_condition_value(cond)?;
                     self.emit(TackyInstr::JumpIfZero(cond_val, break_label.clone()));
                 }
-                self.emit_statement(*body)?;
+                self.emit_loop_body(*body)?;
                 self.emit(TackyInstr::Label(continue_label));
                 if let Some(post_exp) = post {
                     self.emit_exp(post_exp)?;
@@ -5665,6 +5669,14 @@ impl TackyGen {
             Statement::Null => {}
         }
         Ok(())
+    }
+
+    /// Lower a loop body, tracking loop nesting.
+    fn emit_loop_body(&mut self, body: Statement) -> TackyResult<()> {
+        self.loop_nesting += 1;
+        let result = self.emit_statement(body);
+        self.loop_nesting -= 1;
+        result
     }
 
     /// `alloca(n)` with a run-time size. The backends address locals relative

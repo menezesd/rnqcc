@@ -26906,6 +26906,34 @@ fn struct_valued_element_in_braced_single_array_member() {
 }
 
 #[test]
+fn constant_size_alloca_in_loops_returns_fresh_memory() {
+    // GNU make builds a linked list from alloca(sizeof node) in a loop; a
+    // single fixed slot per call site made every node the same object.
+    let source = "#include <alloca.h>\n\
+        struct node { struct node *next; int v; };\n\
+        static int build(int n) {\n\
+            struct node *head = 0, *last = 0;\n\
+            for (int i = 0; i < n; i++) {\n\
+                do { struct node *nw = alloca(sizeof *nw); nw->v = i; nw->next = 0;\n\
+                     if (!head) head = nw; else last->next = nw; last = nw; } while (0);\n\
+            }\n\
+            int sum = 0, count = 0;\n\
+            for (struct node *p = head; p && count < 100; p = p->next, count++) sum += p->v;\n\
+            return count == n ? sum : -1;\n\
+        }\n\
+        static int with_goto(int n) {\n\
+            char *ptrs[4]; int i = 0;\n\
+        again:\n\
+            ptrs[i] = alloca(8);\n\
+            if (++i < n) goto again;\n\
+            return ptrs[0] != ptrs[1] && ptrs[1] != ptrs[2];\n\
+        }\n\
+        int main(void) { char *once = alloca(16); once[0] = 1;\n\
+            return build(5) == 10 && with_goto(3) && once[0] == 1 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("alloca-in-loop", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

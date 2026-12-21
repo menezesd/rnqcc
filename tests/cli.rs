@@ -26955,6 +26955,64 @@ fn vector_values_initialize_vector_array_members_whole() {
     );
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn file_scope_asm_is_emitted() {
+    // micropython defines nlr_push with a file-scope asm block.
+    let source =
+        "__asm(\n\".global _myfn\\n\"\n\"_myfn:\\n\"\n\"  mov x0, #42\\n\"\n\"  ret\\n\"\n);\n\
+        int myfn(void);\n\
+        int main(void) { return myfn() == 42 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("file-scope-asm", source, &[]), Some(0));
+}
+
+#[test]
+fn static_assert_message_may_concatenate_literals() {
+    // FFmpeg: static_assert(cond, #STR " does not fit into IdStrMap.str\n");
+    let source = "#include <assert.h>\n\
+        struct M { char str[8]; };\n\
+        #define CHECK(S) static_assert(sizeof(#S) <= sizeof(((struct M *)0)->str), #S \" does not fit\\n\");\n\
+        CHECK(jpeg)\n\
+        struct T { int a; _Static_assert(1, \"a\" \"b\"); };\n\
+        int main(void) { CHECK(png) _Static_assert(1, \"x\" \"y\" \"z\"); return 0; }\n";
+    assert_eq!(
+        compile_and_run("static-assert-concat", source, &[]),
+        Some(0)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_sectcreate_takes_three_values() {
+    let dir = temp_file("sectcreate", "d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("info.plist"), "<plist/>\n").unwrap();
+    std::fs::write(dir.join("lib.c"), "int lib(void) { return 3; }\n").unwrap();
+    let output = Command::new(rnqcc())
+        .current_dir(&dir)
+        .args([
+            "-dynamiclib",
+            "-o",
+            "libx.dylib",
+            "lib.c",
+            "-compatibility_version",
+            "1.0",
+            "-current_version",
+            "1.2",
+            "-install_name",
+            "/tmp/libx.dylib",
+            "-sectcreate",
+            "__TEXT",
+            "__info_plist",
+            "info.plist",
+        ])
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(dir.join("libx.dylib").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();

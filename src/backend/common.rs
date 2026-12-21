@@ -371,6 +371,21 @@ pub fn defined_symbols(program: &crate::types::AsmProgram) -> std::collections::
     defined
 }
 
+/// The assembly text of a file-scope `asm(...)` marker static, if `sv` is one.
+pub fn toplevel_asm_text(sv: &crate::types::AsmStaticVar) -> Option<String> {
+    if !sv.name.starts_with("__rnqcc_toplevel_asm_") {
+        return None;
+    }
+    let mut text = String::new();
+    for init in &sv.init_values {
+        if let crate::types::StaticInit::StringInit(s, _) = init {
+            text.push_str(s);
+        }
+    }
+    // Leave the assembler in the text section, as GCC assumes.
+    Some(format!("\t.text\n{text}\n"))
+}
+
 /// Directive for a weak-symbol marker object (`__rnqcc_weak_<symbol>`), if
 /// `name` is one.
 pub fn weak_symbol_directive(

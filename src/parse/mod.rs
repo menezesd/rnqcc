@@ -1557,6 +1557,26 @@ impl Parser {
     }
 
     /// Marker object telling the backends to mark `symbol` as weak.
+    fn toplevel_asm_marker(index: usize, template: String) -> Declaration {
+        let size = template.len() + 1;
+        Declaration::VarDecl(VarDeclaration {
+            name: format!("__rnqcc_toplevel_asm_{index}"),
+            var_type: CType::Char,
+            ptr_info: None,
+            array_dims: Some(vec![size]),
+            decl_full_type: Some(FullType::Array {
+                elem: Box::new(FullType::Scalar(CType::Char)),
+                size,
+            }),
+            dynamic_size: None,
+            init: Some(Exp::StringLiteral(template)),
+            storage_class: Some(StorageClass::Static),
+            alignment: None,
+            alias: None,
+            cleanup: None,
+        })
+    }
+
     fn weak_symbol_marker(symbol: &str) -> Declaration {
         Declaration::VarDecl(VarDeclaration {
             name: format!("__rnqcc_weak_{symbol}"),
@@ -2801,9 +2821,16 @@ impl Parser {
             std::collections::HashSet::new();
         while self.peek().is_some() {
             if matches!(self.peek(), Some(Token::AsmStatement { .. })) {
-                // File-scope asm (`asm(".symver ...")`) has no effect on
-                // the generated code here; parse and drop it.
-                self.parse_asm_statement()?;
+                // File-scope asm goes into the output verbatim (micropython
+                // defines nlr_push this way). The template travels as a
+                // marker static the emitters print instead of defining.
+                let asm = self.parse_asm_statement()?;
+                if let Statement::InlineAsm(asm) = asm {
+                    if !asm.template.trim().is_empty() {
+                        let index = declarations.len();
+                        declarations.push(Self::toplevel_asm_marker(index, asm.template));
+                    }
+                }
                 continue;
             }
             let mut decl = self.parse_declaration()?;

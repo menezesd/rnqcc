@@ -1008,8 +1008,7 @@ where
             | "-headerpad"
             | "-multiply_defined"
             | "-exported_symbols_list"
-            | "-unexported_symbols_list"
-            | "-sectcreate" => {
+            | "-unexported_symbols_list" => {
                 normalized.push(OsString::from("--linker-arg"));
                 normalized.push(OsString::from(flag));
                 normalized.push(OsString::from("--linker-arg"));
@@ -1037,6 +1036,20 @@ where
     let mut index = 0;
     let mut optimize_index = None;
     while index < args.len() {
+        // Darwin `-sectcreate <segment> <section> <file>` takes three values
+        // (Tcl embeds its Info.plist this way).
+        if args[index].to_str() == Some("-sectcreate") {
+            if let Some(values) = args.get(index + 1..index + 4) {
+                normalized.push(OsString::from("--linker-arg"));
+                normalized.push(OsString::from("-sectcreate"));
+                for value in values {
+                    normalized.push(OsString::from("--linker-arg"));
+                    normalized.push(value.clone());
+                }
+                index += 4;
+                continue;
+            }
+        }
         if let (Some(flag), Some(value)) = (
             args[index].to_str(),
             args.get(index + 1).and_then(|arg| arg.to_str()),

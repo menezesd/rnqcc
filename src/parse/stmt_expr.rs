@@ -406,7 +406,13 @@ impl Parser {
         if self.eat(&Token::Comma) {
             match self.peek() {
                 Some(Token::StringLiteral(_) | Token::StringLiteralWithWideForm(_, _)) => {
-                    self.advance()?;
+                    // Adjacent literals concatenate: `#X " is too long"`.
+                    while matches!(
+                        self.peek(),
+                        Some(Token::StringLiteral(_) | Token::StringLiteralWithWideForm(_, _))
+                    ) {
+                        self.advance()?;
+                    }
                 }
                 _ => return Err(self.format_error("expected string literal in static assertion")),
             }

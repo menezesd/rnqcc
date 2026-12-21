@@ -2131,7 +2131,9 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std
             AsmTopLevel::Function(func) => emit_function(&mut w, func, platform)?,
             AsmTopLevel::StaticVar(sv) => {
                 // Weak markers were emitted ahead of the definitions.
-                if !sv.name.starts_with("__rnqcc_weak_") {
+                if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
+                    w.write_all(text.as_bytes())?;
+                } else if !sv.name.starts_with("__rnqcc_weak_") {
                     emit_static_var(&mut w, sv, platform)?;
                 }
             }

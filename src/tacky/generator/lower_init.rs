@@ -2677,9 +2677,23 @@ impl TackyGen {
                                 return Ok(());
                             }
                         }
+                        // `{ {a, b} }`: the inner braces are the member's own
+                        // list; otherwise the braces were elided.
+                        let member_init = match elems.as_slice() {
+                            [inner @ Exp::ArrayInit(items)]
+                                if scalar_t == CType::Struct
+                                    && items.iter().all(|item| {
+                                        matches!(item, Exp::ArrayInit(_))
+                                            || self.typeof_exp(item).is_struct()
+                                    }) =>
+                            {
+                                inner
+                            }
+                            _ => init_ref,
+                        };
                         self.emit_array_init_flat(
                             &vd.name,
-                            init_ref,
+                            member_init,
                             scalar_t,
                             member_offset,
                             &elem_sizes,

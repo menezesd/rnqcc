@@ -26888,6 +26888,24 @@ fn member_returning_pointer_to_function_typedef_keeps_its_type() {
 }
 
 #[test]
+fn struct_valued_element_in_braced_single_array_member() {
+    // libcrux (openssh ML-KEM): `A lv = { { s } };` with A { S data[1]; }.
+    let source = "#include <stddef.h>\n\
+        typedef struct S { const char *ptr; size_t meta; } S;\n\
+        typedef struct A { S data[1]; } A;\n\
+        struct P { int x, y; };\n\
+        struct Q { struct P d[2]; };\n\
+        static size_t f(S s) { A lv = { { s } }; return lv.data[0].meta; }\n\
+        int main(void) { S s = { 0, 10 };\n\
+            struct Q a = { { {1, 2}, {3, 4} } }; struct Q b = { {5, 6} };\n\
+            return f(s) == 10 && a.d[1].y == 4 && b.d[0].y == 6 && b.d[1].x == 0 ? 0 : 1; }\n";
+    assert_eq!(
+        compile_and_run("braced-struct-array-member", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

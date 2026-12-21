@@ -303,6 +303,13 @@ impl TackyGen {
                         value,
                         base_offset,
                     )?;
+                    // C11 6.7.9p17: a following positional initializer continues
+                    // with the member after the designated one.
+                    if let Some(Designator::Field(field)) = designators.first() {
+                        if let Some(index) = self.member_index_for_field(&def, field) {
+                            positional_index = index + 1;
+                        }
+                    }
                     continue;
                 }
                 if positional_index >= max_members {
@@ -4827,4 +4834,25 @@ pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
         rendered.push_str("...");
     }
     format!("Static variable initializer must be a constant (found {rendered})")
+}
+
+impl TackyGen {
+    /// Index of the direct member of `def` named `field`, or of the anonymous
+    /// struct/union member that (transitively) contains it.
+    fn member_index_for_field(&self, def: &StructDef, field: &str) -> Option<usize> {
+        def.members.iter().position(|member| {
+            if member.name == field {
+                return true;
+            }
+            if !member.name.is_empty() {
+                return false;
+            }
+            let FullType::Struct(tag) = &member.member_full_type else {
+                return false;
+            };
+            self.struct_defs
+                .get(tag)
+                .is_some_and(|inner| self.member_index_for_field(inner, field).is_some())
+        })
+    }
 }

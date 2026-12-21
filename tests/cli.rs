@@ -26444,6 +26444,22 @@ fn scalar_initializers_brace_elide_into_aggregate_members() {
 }
 
 #[test]
+fn storage_class_after_tag_body_and_positional_after_designator() {
+    let source = "enum e { A, B } typedef et;\n\
+        struct s { int x; } typedef st;\n\
+        struct three { int a, b, c; };\n\
+        int main(void) {\n\
+            struct q { int y; } typedef qt;\n\
+            qt z = {4};\n\
+            et v = B;\n\
+            st w = {3};\n\
+            struct three t = { .b = 5, 6 };\n\
+            return z.y == 4 && v == B && w.x == 3 && t.a == 0 && t.b == 5 && t.c == 6 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(compile_and_run("specifier-order", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

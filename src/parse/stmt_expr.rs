@@ -419,10 +419,52 @@ impl Parser {
         Ok(())
     }
 
+    /// Declaration specifiers may come in any order. For
+    /// `struct S { ... } typedef T;` (or `enum E {...} static x;`) move the
+    /// storage-class keyword in front of the tag so the ordinary paths apply.
+    pub(super) fn hoist_storage_class_after_tag_body(&mut self) {
+        if !matches!(
+            self.tokens.get(self.pos),
+            Some(Token::KWStruct | Token::KWUnion | Token::KWEnum)
+        ) {
+            return;
+        }
+        let Some(open) = (self.pos + 1..self.tokens.len().min(self.pos + 8))
+            .find(|&index| self.tokens[index] == Token::OpenBrace)
+        else {
+            return;
+        };
+        let mut depth = 0usize;
+        let mut close = None;
+        for index in open..self.tokens.len() {
+            match self.tokens[index] {
+                Token::OpenBrace => depth += 1,
+                Token::CloseBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            return;
+        };
+        if matches!(
+            self.tokens.get(close + 1),
+            Some(Token::KWTypedef | Token::KWStatic | Token::KWExtern)
+        ) {
+            self.tokens[self.pos..=close + 1].rotate_right(1);
+        }
+    }
+
     pub(super) fn parse_declaration(&mut self) -> ParseResult<Declaration> {
         if self.eat(&Token::Semicolon) {
             return Ok(Declaration::TypedefDecl);
         }
+        self.hoist_storage_class_after_tag_body();
         if self.at(&Token::KWStaticAssert) {
             self.parse_static_assert_declaration()?;
             return Ok(Declaration::TypedefDecl);
@@ -1676,6 +1718,7 @@ impl Parser {
     }
 
     pub(super) fn parse_block_item(&mut self) -> ParseResult<BlockItem> {
+        self.hoist_storage_class_after_tag_body();
         if self.is_declaration_start() {
             if self.at(&Token::KWStaticAssert) {
                 self.parse_static_assert_declaration()?;

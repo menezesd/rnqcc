@@ -43,7 +43,8 @@ def gen():
         for lanes in (dl, dl * 2):
             t = vtype(suffix, lanes)
             w(f"typedef {ctype} {t} __attribute__((vector_size({lanes * int(suffix[1:]) // 8})));")
-            w(f"typedef struct {{ {t} val[2]; }} {t[:-2]}x2_t;")
+            for count in (2, 3, 4):
+                w(f"typedef struct {{ {t} val[{count}]; }} {t[:-2]}x{count}_t;")
     w("#define __RNQCC_NEON static inline __attribute__((__always_inline__, __unused__))")
 
     for suffix, ctype, dl, kind in ELEMS:
@@ -119,6 +120,7 @@ def gen():
                     continue
                 ot = vtype(other, olanes)
                 w(f"__RNQCC_NEON {ot} vreinterpret{q}_{other}_{suffix}({t} v) {{ {ot} r; memcpy(&r, &v, sizeof r); return r; }}")
+    gen_extended(w)
     # Table lookups.
     w("__RNQCC_NEON uint8x16_t vqtbl1q_u8(uint8x16_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }")
     w("__RNQCC_NEON int8x16_t vqtbl1q_s8(int8x16_t t, uint8x16_t idx) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }")
@@ -126,6 +128,167 @@ def gen():
     w("__RNQCC_NEON uint8x16_t vrev64q_u8(uint8x16_t v) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = v[(i & ~7) + 7 - (i & 7)]; return r; }")
     w("#endif")
     OUT.write_text("\n".join(out) + "\n")
+
+
+LIMITS = {
+    "s8": ("-128", "127"), "u8": ("0", "255"),
+    "s16": ("-32768", "32767"), "u16": ("0", "65535"),
+    "s32": ("(-2147483647LL - 1)", "2147483647LL"), "u32": ("0", "4294967295LL"),
+}
+NARROW = {v: k for k, v in WIDER.items()}
+SIGNED_OF = {"s8": "s8", "u8": "s8", "s16": "s16", "u16": "s16", "s32": "s32",
+             "u32": "s32", "s64": "s64", "u64": "s64"}
+
+
+def sat(expr, suffix):
+    lo, hi = LIMITS[suffix]
+    return f"({expr} < {lo} ? {lo} : {expr} > {hi} ? {hi} : {expr})"
+
+
+def gen_extended(w):
+    """Widening, narrowing, halving/saturating, lane, permute and structured
+    load/store intrinsics (libjpeg-turbo, libwebp)."""
+    def emit(ret, name, params, body):
+        w(f"__RNQCC_NEON {ret} {name}({params}) {{ {body} }}")
+
+    small = ["s8", "u8", "s16", "u16", "s32", "u32"]
+    for suffix, ctype, dl, kind in ELEMS:
+        if kind == "f":
+            continue
+        bits = int(suffix[1:])
+        d, qt = vtype(suffix, dl), vtype(suffix, dl * 2)
+        sd, sq = vtype(SIGNED_OF[suffix], dl), vtype(SIGNED_OF[suffix], dl * 2)
+        utype = INFO[UNSIGNED_OF[suffix]][1]
+        for q, t, n, st in (("", d, dl, sd), ("q", qt, dl * 2, sq)):
+            loop = f"{t} r; for (int i = 0; i < {n}; i++)"
+            def nm(stem, rest=""):
+                return f"{stem}{q}_{rest + '_' if rest else ''}{suffix}"
+            # Lane access, element loads/stores, shifts by vector.
+            emit(t, nm("vdup", "lane"), f"{d} v, const int lane", f"{loop} r[i] = v[lane]; return r;")
+            emit(t, nm("vdup", "laneq"), f"{qt} v, const int lane", f"{loop} r[i] = v[lane]; return r;")
+            emit(t, nm("vld1", "lane"), f"const {ctype} *p, {t} v, const int lane", "v[lane] = *p; return v;")
+            emit("void", nm("vst1", "lane"), f"{ctype} *p, {t} v, const int lane", "*p = v[lane];")
+            emit(t, nm("vshl"), f"{t} a, {st} b",
+                 f"{loop} {{ int s = (signed char)b[i]; r[i] = s >= 0 ? ({ctype})(s >= {bits} ? 0 : ({utype})a[i] << s) : ({ctype})(-s >= {bits} ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); }} return r;")
+            emit(t, nm("vrshr", "n"), f"{t} a, const int n",
+                 f"{loop} r[i] = ({ctype})((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r;")
+            emit(t, nm("vrsra", "n"), f"{t} a, {t} b, const int n",
+                 f"{loop} r[i] = ({ctype})(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r;")
+            emit(t, nm("vsri", "n"), f"{t} a, {t} b, const int n",
+                 f"{loop} {{ {utype} m = ({utype})(({utype})~({utype})0 >> n); r[i] = ({ctype})((({utype})a[i] & ~m) | (({utype})b[i] >> n)); }} return r;")
+            emit(t, nm("vsli", "n"), f"{t} a, {t} b, const int n",
+                 f"{loop} {{ {utype} m = ({utype})(({utype})~({utype})0 << n); r[i] = ({ctype})((({utype})a[i] & ~m) | (({utype})b[i] << n)); }} return r;")
+            # Permutes.
+            x2 = f"{t[:-2]}x2_t"
+            emit(x2, nm("vtrn"), f"{t} a, {t} b",
+                 f"{x2} r; for (int i = 0; i < {n}; i += 2) {{ r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; }} return r;")
+            emit(x2, nm("vzip"), f"{t} a, {t} b",
+                 f"{x2} r; for (int i = 0; i < {n}; i++) {{ {ctype} lo = (i & 1) ? b[i / 2] : a[i / 2]; {ctype} hi = (i & 1) ? b[{n // 2} + i / 2] : a[{n // 2} + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; }} return r;")
+            emit(x2, nm("vuzp"), f"{t} a, {t} b",
+                 f"{x2} r; for (int i = 0; i < {n}; i++) {{ int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < {n} ? a[e] : b[e - {n}]; r.val[1][i] = o < {n} ? a[o] : b[o - {n}]; }} return r;")
+            emit(t, nm("vpadd"), f"{t} a, {t} b",
+                 f"{loop} {{ int j = 2 * (i % {n // 2 if n > 1 else 1}); r[i] = ({ctype})(i < {max(n // 2, 1)} ? a[j] + a[j + 1] : b[j] + b[j + 1]); }} return r;" if n > 1 else "return a;")
+            # Structured loads and stores.
+            for k in (2, 3, 4):
+                xk = f"{t[:-2]}x{k}_t"
+                emit(xk, nm(f"vld{k}"), f"const {ctype} *p",
+                     f"{xk} r; for (int i = 0; i < {n}; i++) for (int j = 0; j < {k}; j++) r.val[j][i] = p[i * {k} + j]; return r;")
+                emit(xk, nm(f"vld{k}", "dup"), f"const {ctype} *p",
+                     f"{xk} r; for (int i = 0; i < {n}; i++) for (int j = 0; j < {k}; j++) r.val[j][i] = p[j]; return r;")
+                emit(xk, nm(f"vld{k}", "lane"), f"const {ctype} *p, {xk} v, const int lane",
+                     f"for (int j = 0; j < {k}; j++) v.val[j][lane] = p[j]; return v;")
+                emit("void", nm(f"vst{k}"), f"{ctype} *p, {xk} v",
+                     f"for (int i = 0; i < {n}; i++) for (int j = 0; j < {k}; j++) p[i * {k} + j] = v.val[j][i];")
+                emit("void", nm(f"vst{k}", "lane"), f"{ctype} *p, {xk} v, const int lane",
+                     f"for (int j = 0; j < {k}; j++) p[j] = v.val[j][lane];")
+                emit(xk, f"vld1{q}_{suffix}_x{k}", f"const {ctype} *p",
+                     f"{xk} r; memcpy(&r, p, sizeof r); return r;")
+                emit("void", f"vst1{q}_{suffix}_x{k}", f"{ctype} *p, {xk} v", "memcpy(p, &v, sizeof v);")
+            if suffix not in small:
+                continue
+            lo, hi = LIMITS[suffix]
+            emit(t, nm("vabd"), f"{t} a, {t} b",
+                 f"{loop} {{ long long x = (long long)a[i] - b[i]; r[i] = ({ctype})(x < 0 ? -x : x); }} return r;")
+            emit(t, nm("vhadd"), f"{t} a, {t} b", f"{loop} r[i] = ({ctype})(((long long)a[i] + b[i]) >> 1); return r;")
+            emit(t, nm("vrhadd"), f"{t} a, {t} b", f"{loop} r[i] = ({ctype})(((long long)a[i] + b[i] + 1) >> 1); return r;")
+            emit(t, nm("vhsub"), f"{t} a, {t} b", f"{loop} r[i] = ({ctype})(((long long)a[i] - b[i]) >> 1); return r;")
+            emit(t, nm("vqadd"), f"{t} a, {t} b",
+                 f"{loop} {{ long long x = (long long)a[i] + b[i]; r[i] = ({ctype}){sat('x', suffix)}; }} return r;")
+            emit(t, nm("vqsub"), f"{t} a, {t} b",
+                 f"{loop} {{ long long x = (long long)a[i] - b[i]; r[i] = ({ctype}){sat('x', suffix)}; }} return r;")
+            if suffix in ("s16", "s32"):
+                for name, rnd in (("vqdmulh", "0"), ("vqrdmulh", f"(1LL << {bits - 1})")):
+                    body = lambda b_expr: (f"{loop} {{ long long x = (2LL * a[i] * {b_expr} + {rnd}) >> {bits}; "
+                                           f"r[i] = ({ctype}){sat('x', suffix)}; }} return r;")
+                    emit(t, nm(name), f"{t} a, {t} b", body("b[i]"))
+                    emit(t, nm(name, "n"), f"{t} a, {ctype} b", body("b"))
+                    emit(t, nm(name, "lane"), f"{t} a, {d} v, const int lane", body("v[lane]"))
+                    emit(t, nm(name, "laneq"), f"{t} a, {qt} v, const int lane", body("v[lane]"))
+        emit(d, f"vcreate_{suffix}", "uint64_t a", f"{d} r; memcpy(&r, &a, sizeof r); return r;")
+        if suffix not in small:
+            continue
+        # Widening (d -> q of the wider type).
+        if suffix in WIDER:
+            ws = WIDER[suffix]
+            wt, wctype = vtype(ws, dl), INFO[ws][1]
+            loop = f"{wt} r; for (int i = 0; i < {dl}; i++)"
+            emit(wt, f"vmovl_{suffix}", f"{d} a", f"{loop} r[i] = a[i]; return r;")
+            emit(wt, f"vshll_n_{suffix}", f"{d} a, const int n", f"{loop} r[i] = ({wctype})(({wctype})a[i] << n); return r;")
+            for name, op in (("vaddl", "+"), ("vsubl", "-"), ("vmull", "*")):
+                emit(wt, f"{name}_{suffix}", f"{d} a, {d} b", f"{loop} r[i] = ({wctype})(({wctype})a[i] {op} ({wctype})b[i]); return r;")
+            emit(wt, f"vmull_n_{suffix}", f"{d} a, {ctype} b", f"{loop} r[i] = ({wctype})(({wctype})a[i] * ({wctype})b); return r;")
+            emit(wt, f"vabdl_{suffix}", f"{d} a, {d} b",
+                 f"{loop} {{ long long x = (long long)a[i] - b[i]; r[i] = ({wctype})(x < 0 ? -x : x); }} return r;")
+            for name, op in (("vaddw", "+"), ("vsubw", "-")):
+                emit(wt, f"{name}_{suffix}", f"{wt} a, {d} b", f"{loop} r[i] = ({wctype})(a[i] {op} ({wctype})b[i]); return r;")
+            for name, op in (("vmlal", "+"), ("vmlsl", "-")):
+                emit(wt, f"{name}_{suffix}", f"{wt} acc, {d} a, {d} b",
+                     f"{loop} r[i] = ({wctype})(acc[i] {op} ({wctype})a[i] * ({wctype})b[i]); return r;")
+                emit(wt, f"{name}_n_{suffix}", f"{wt} acc, {d} a, {ctype} b",
+                     f"{loop} r[i] = ({wctype})(acc[i] {op} ({wctype})a[i] * ({wctype})b); return r;")
+                emit(wt, f"{name}_lane_{suffix}", f"{wt} acc, {d} a, {d} v, const int lane",
+                     f"{loop} r[i] = ({wctype})(acc[i] {op} ({wctype})a[i] * ({wctype})v[lane]); return r;")
+            emit(wt, f"vmull_lane_{suffix}", f"{d} a, {d} v, const int lane",
+                 f"{loop} r[i] = ({wctype})(({wctype})a[i] * ({wctype})v[lane]); return r;")
+            # Narrowing (q of the wider type -> d), named by the source type.
+            loop = f"{d} r; for (int i = 0; i < {dl}; i++)"
+            wbits = int(ws[1:])
+            emit(d, f"vmovn_{ws}", f"{wt} a", f"{loop} r[i] = ({ctype})a[i]; return r;")
+            emit(d, f"vqmovn_{ws}", f"{wt} a", f"{loop} r[i] = ({ctype}){sat('a[i]', suffix)}; return r;")
+            emit(d, f"vshrn_n_{ws}", f"{wt} a, const int n", f"{loop} r[i] = ({ctype})(a[i] >> n); return r;")
+            rnd = "((a[i] >> n) + ((a[i] >> (n - 1)) & 1))"
+            emit(d, f"vrshrn_n_{ws}", f"{wt} a, const int n", f"{loop} r[i] = ({ctype}){rnd}; return r;")
+            emit(d, f"vqshrn_n_{ws}", f"{wt} a, const int n",
+                 f"{loop} {{ long long x = a[i] >> n; r[i] = ({ctype}){sat('x', suffix)}; }} return r;")
+            emit(d, f"vqrshrn_n_{ws}", f"{wt} a, const int n",
+                 f"{loop} {{ long long x = {rnd}; r[i] = ({ctype}){sat('x', suffix)}; }} return r;")
+            emit(d, f"vaddhn_{ws}", f"{wt} a, {wt} b", f"{loop} r[i] = ({ctype})((a[i] + b[i]) >> {wbits // 2}); return r;")
+            emit(d, f"vraddhn_{ws}", f"{wt} a, {wt} b",
+                 f"{loop} r[i] = ({ctype})((a[i] + b[i] + (1LL << {wbits // 2 - 1})) >> {wbits // 2}); return r;")
+            emit(d, f"vsubhn_{ws}", f"{wt} a, {wt} b", f"{loop} r[i] = ({ctype})((a[i] - b[i]) >> {wbits // 2}); return r;")
+            if kind == "s":
+                us = UNSIGNED_OF[suffix]
+                ud = vtype(us, dl)
+                uct = INFO[us][1]
+                uloop = f"{ud} r; for (int i = 0; i < {dl}; i++)"
+                emit(ud, f"vqmovun_{ws}", f"{wt} a", f"{uloop} r[i] = ({uct}){sat('a[i]', us)}; return r;")
+                emit(ud, f"vqshrun_n_{ws}", f"{wt} a, const int n",
+                     f"{uloop} {{ long long x = a[i] >> n; r[i] = ({uct}){sat('x', us)}; }} return r;")
+                emit(ud, f"vqrshrun_n_{ws}", f"{wt} a, const int n",
+                     f"{uloop} {{ long long x = {rnd}; r[i] = ({uct}){sat('x', us)}; }} return r;")
+    # Scalar saturating rounding narrow.
+    emit("uint8_t", "vqrshrnh_n_u16", "uint16_t a, const int n",
+         "unsigned x = (a >> n) + ((a >> (n - 1)) & 1); return (uint8_t)(x > 255 ? 255 : x);")
+    # Table lookups on 64-bit tables.
+    emit("uint8x8_t", "vtbl1_u8", "uint8x8_t t, uint8x8_t idx",
+         "uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 8 ? t[idx[i]] : 0; return r;")
+    for k in (2, 3, 4):
+        emit("uint8x8_t", f"vtbl{k}_u8", f"uint8x8x{k}_t t, uint8x8_t idx",
+             f"uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < {8 * k} ? t.val[idx[i] / 8][idx[i] % 8] : 0; return r;")
+        emit("uint8x16_t", f"vqtbl{k}q_u8", f"uint8x16x{k}_t t, uint8x16_t idx",
+             f"uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < {16 * k} ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r;")
+        emit("uint8x8_t", f"vqtbl{k}_u8", f"uint8x16x{k}_t t, uint8x8_t idx",
+             f"uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < {16 * k} ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r;")
 
 
 if __name__ == "__main__":

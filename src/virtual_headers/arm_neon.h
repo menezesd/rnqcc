@@ -6,44 +6,84 @@
 typedef uint8_t poly8_t; typedef uint16_t poly16_t;
 typedef int8_t int8x8_t __attribute__((vector_size(8)));
 typedef struct { int8x8_t val[2]; } int8x8x2_t;
+typedef struct { int8x8_t val[3]; } int8x8x3_t;
+typedef struct { int8x8_t val[4]; } int8x8x4_t;
 typedef int8_t int8x16_t __attribute__((vector_size(16)));
 typedef struct { int8x16_t val[2]; } int8x16x2_t;
+typedef struct { int8x16_t val[3]; } int8x16x3_t;
+typedef struct { int8x16_t val[4]; } int8x16x4_t;
 typedef uint8_t uint8x8_t __attribute__((vector_size(8)));
 typedef struct { uint8x8_t val[2]; } uint8x8x2_t;
+typedef struct { uint8x8_t val[3]; } uint8x8x3_t;
+typedef struct { uint8x8_t val[4]; } uint8x8x4_t;
 typedef uint8_t uint8x16_t __attribute__((vector_size(16)));
 typedef struct { uint8x16_t val[2]; } uint8x16x2_t;
+typedef struct { uint8x16_t val[3]; } uint8x16x3_t;
+typedef struct { uint8x16_t val[4]; } uint8x16x4_t;
 typedef int16_t int16x4_t __attribute__((vector_size(8)));
 typedef struct { int16x4_t val[2]; } int16x4x2_t;
+typedef struct { int16x4_t val[3]; } int16x4x3_t;
+typedef struct { int16x4_t val[4]; } int16x4x4_t;
 typedef int16_t int16x8_t __attribute__((vector_size(16)));
 typedef struct { int16x8_t val[2]; } int16x8x2_t;
+typedef struct { int16x8_t val[3]; } int16x8x3_t;
+typedef struct { int16x8_t val[4]; } int16x8x4_t;
 typedef uint16_t uint16x4_t __attribute__((vector_size(8)));
 typedef struct { uint16x4_t val[2]; } uint16x4x2_t;
+typedef struct { uint16x4_t val[3]; } uint16x4x3_t;
+typedef struct { uint16x4_t val[4]; } uint16x4x4_t;
 typedef uint16_t uint16x8_t __attribute__((vector_size(16)));
 typedef struct { uint16x8_t val[2]; } uint16x8x2_t;
+typedef struct { uint16x8_t val[3]; } uint16x8x3_t;
+typedef struct { uint16x8_t val[4]; } uint16x8x4_t;
 typedef int32_t int32x2_t __attribute__((vector_size(8)));
 typedef struct { int32x2_t val[2]; } int32x2x2_t;
+typedef struct { int32x2_t val[3]; } int32x2x3_t;
+typedef struct { int32x2_t val[4]; } int32x2x4_t;
 typedef int32_t int32x4_t __attribute__((vector_size(16)));
 typedef struct { int32x4_t val[2]; } int32x4x2_t;
+typedef struct { int32x4_t val[3]; } int32x4x3_t;
+typedef struct { int32x4_t val[4]; } int32x4x4_t;
 typedef uint32_t uint32x2_t __attribute__((vector_size(8)));
 typedef struct { uint32x2_t val[2]; } uint32x2x2_t;
+typedef struct { uint32x2_t val[3]; } uint32x2x3_t;
+typedef struct { uint32x2_t val[4]; } uint32x2x4_t;
 typedef uint32_t uint32x4_t __attribute__((vector_size(16)));
 typedef struct { uint32x4_t val[2]; } uint32x4x2_t;
+typedef struct { uint32x4_t val[3]; } uint32x4x3_t;
+typedef struct { uint32x4_t val[4]; } uint32x4x4_t;
 typedef int64_t int64x1_t __attribute__((vector_size(8)));
 typedef struct { int64x1_t val[2]; } int64x1x2_t;
+typedef struct { int64x1_t val[3]; } int64x1x3_t;
+typedef struct { int64x1_t val[4]; } int64x1x4_t;
 typedef int64_t int64x2_t __attribute__((vector_size(16)));
 typedef struct { int64x2_t val[2]; } int64x2x2_t;
+typedef struct { int64x2_t val[3]; } int64x2x3_t;
+typedef struct { int64x2_t val[4]; } int64x2x4_t;
 typedef uint64_t uint64x1_t __attribute__((vector_size(8)));
 typedef struct { uint64x1_t val[2]; } uint64x1x2_t;
+typedef struct { uint64x1_t val[3]; } uint64x1x3_t;
+typedef struct { uint64x1_t val[4]; } uint64x1x4_t;
 typedef uint64_t uint64x2_t __attribute__((vector_size(16)));
 typedef struct { uint64x2_t val[2]; } uint64x2x2_t;
+typedef struct { uint64x2_t val[3]; } uint64x2x3_t;
+typedef struct { uint64x2_t val[4]; } uint64x2x4_t;
 typedef float float32x2_t __attribute__((vector_size(8)));
 typedef struct { float32x2_t val[2]; } float32x2x2_t;
+typedef struct { float32x2_t val[3]; } float32x2x3_t;
+typedef struct { float32x2_t val[4]; } float32x2x4_t;
 typedef float float32x4_t __attribute__((vector_size(16)));
 typedef struct { float32x4_t val[2]; } float32x4x2_t;
+typedef struct { float32x4_t val[3]; } float32x4x3_t;
+typedef struct { float32x4_t val[4]; } float32x4x4_t;
 typedef double float64x1_t __attribute__((vector_size(8)));
 typedef struct { float64x1_t val[2]; } float64x1x2_t;
+typedef struct { float64x1_t val[3]; } float64x1x3_t;
+typedef struct { float64x1_t val[4]; } float64x1x4_t;
 typedef double float64x2_t __attribute__((vector_size(16)));
 typedef struct { float64x2_t val[2]; } float64x2x2_t;
+typedef struct { float64x2_t val[3]; } float64x2x3_t;
+typedef struct { float64x2_t val[4]; } float64x2x4_t;
 #define __RNQCC_NEON static inline __attribute__((__always_inline__, __unused__))
 __RNQCC_NEON int8x8_t vld1_s8(const int8_t *p) { int8x8_t r; memcpy(&r, p, sizeof r); return r; }
 __RNQCC_NEON void vst1_s8(int8_t *p, int8x8_t v) { memcpy(p, &v, sizeof v); }
@@ -941,6 +981,832 @@ __RNQCC_NEON uint32x4_t vreinterpretq_u32_f64(float64x2_t v) { uint32x4_t r; mem
 __RNQCC_NEON int64x2_t vreinterpretq_s64_f64(float64x2_t v) { int64x2_t r; memcpy(&r, &v, sizeof r); return r; }
 __RNQCC_NEON uint64x2_t vreinterpretq_u64_f64(float64x2_t v) { uint64x2_t r; memcpy(&r, &v, sizeof r); return r; }
 __RNQCC_NEON float32x4_t vreinterpretq_f32_f64(float64x2_t v) { float32x4_t r; memcpy(&r, &v, sizeof r); return r; }
+__RNQCC_NEON int8x8_t vdup_lane_s8(int8x8_t v, const int lane) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int8x8_t vdup_laneq_s8(int8x16_t v, const int lane) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int8x8_t vld1_lane_s8(const int8_t *p, int8x8_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_s8(int8_t *p, int8x8_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int8x8_t vshl_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int8_t)(s >= 8 ? 0 : (uint8_t)a[i] << s) : (int8_t)(-s >= 8 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int8x8_t vrshr_n_s8(int8x8_t a, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int8x8_t vrsra_n_s8(int8x8_t a, int8x8_t b, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int8x8_t vsri_n_s8(int8x8_t a, int8x8_t b, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 >> n); r[i] = (int8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int8x8_t vsli_n_s8(int8x8_t a, int8x8_t b, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 << n); r[i] = (int8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] << n)); } return r; }
+__RNQCC_NEON int8x8x2_t vtrn_s8(int8x8_t a, int8x8_t b) { int8x8x2_t r; for (int i = 0; i < 8; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int8x8x2_t vzip_s8(int8x8_t a, int8x8_t b) { int8x8x2_t r; for (int i = 0; i < 8; i++) { int8_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int8_t hi = (i & 1) ? b[4 + i / 2] : a[4 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int8x8x2_t vuzp_s8(int8x8_t a, int8x8_t b) { int8x8x2_t r; for (int i = 0; i < 8; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 8 ? a[e] : b[e - 8]; r.val[1][i] = o < 8 ? a[o] : b[o - 8]; } return r; }
+__RNQCC_NEON int8x8_t vpadd_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) { int j = 2 * (i % 4); r[i] = (int8_t)(i < 4 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int8x8x2_t vld2_s8(const int8_t *p) { int8x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int8x8x2_t vld2_dup_s8(const int8_t *p) { int8x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x8x2_t vld2_lane_s8(const int8_t *p, int8x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_s8(int8_t *p, int8x8x2_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_s8(int8_t *p, int8x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x8x2_t vld1_s8_x2(const int8_t *p) { int8x8x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s8_x2(int8_t *p, int8x8x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x8x3_t vld3_s8(const int8_t *p) { int8x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int8x8x3_t vld3_dup_s8(const int8_t *p) { int8x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x8x3_t vld3_lane_s8(const int8_t *p, int8x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_s8(int8_t *p, int8x8x3_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_s8(int8_t *p, int8x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x8x3_t vld1_s8_x3(const int8_t *p) { int8x8x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s8_x3(int8_t *p, int8x8x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x8x4_t vld4_s8(const int8_t *p) { int8x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int8x8x4_t vld4_dup_s8(const int8_t *p) { int8x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x8x4_t vld4_lane_s8(const int8_t *p, int8x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_s8(int8_t *p, int8x8x4_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_s8(int8_t *p, int8x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x8x4_t vld1_s8_x4(const int8_t *p) { int8x8x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s8_x4(int8_t *p, int8x8x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x8_t vabd_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int8_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int8x8_t vhadd_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int8x8_t vrhadd_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int8x8_t vhsub_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int8x8_t vqadd_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x8_t vqsub_s8(int8x8_t a, int8x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x16_t vdupq_lane_s8(int8x8_t v, const int lane) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int8x16_t vdupq_laneq_s8(int8x16_t v, const int lane) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int8x16_t vld1q_lane_s8(const int8_t *p, int8x16_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_s8(int8_t *p, int8x16_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int8x16_t vshlq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int8_t)(s >= 8 ? 0 : (uint8_t)a[i] << s) : (int8_t)(-s >= 8 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int8x16_t vrshrq_n_s8(int8x16_t a, const int n) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = (int8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int8x16_t vrsraq_n_s8(int8x16_t a, int8x16_t b, const int n) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = (int8_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int8x16_t vsriq_n_s8(int8x16_t a, int8x16_t b, const int n) { int8x16_t r; for (int i = 0; i < 16; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 >> n); r[i] = (int8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int8x16_t vsliq_n_s8(int8x16_t a, int8x16_t b, const int n) { int8x16_t r; for (int i = 0; i < 16; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 << n); r[i] = (int8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] << n)); } return r; }
+__RNQCC_NEON int8x16x2_t vtrnq_s8(int8x16_t a, int8x16_t b) { int8x16x2_t r; for (int i = 0; i < 16; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int8x16x2_t vzipq_s8(int8x16_t a, int8x16_t b) { int8x16x2_t r; for (int i = 0; i < 16; i++) { int8_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int8_t hi = (i & 1) ? b[8 + i / 2] : a[8 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int8x16x2_t vuzpq_s8(int8x16_t a, int8x16_t b) { int8x16x2_t r; for (int i = 0; i < 16; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 16 ? a[e] : b[e - 16]; r.val[1][i] = o < 16 ? a[o] : b[o - 16]; } return r; }
+__RNQCC_NEON int8x16_t vpaddq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) { int j = 2 * (i % 8); r[i] = (int8_t)(i < 8 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int8x16x2_t vld2q_s8(const int8_t *p) { int8x16x2_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int8x16x2_t vld2q_dup_s8(const int8_t *p) { int8x16x2_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x16x2_t vld2q_lane_s8(const int8_t *p, int8x16x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_s8(int8_t *p, int8x16x2_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_s8(int8_t *p, int8x16x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x16x2_t vld1q_s8_x2(const int8_t *p) { int8x16x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s8_x2(int8_t *p, int8x16x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x16x3_t vld3q_s8(const int8_t *p) { int8x16x3_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int8x16x3_t vld3q_dup_s8(const int8_t *p) { int8x16x3_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x16x3_t vld3q_lane_s8(const int8_t *p, int8x16x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_s8(int8_t *p, int8x16x3_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_s8(int8_t *p, int8x16x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x16x3_t vld1q_s8_x3(const int8_t *p) { int8x16x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s8_x3(int8_t *p, int8x16x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x16x4_t vld4q_s8(const int8_t *p) { int8x16x4_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int8x16x4_t vld4q_dup_s8(const int8_t *p) { int8x16x4_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int8x16x4_t vld4q_lane_s8(const int8_t *p, int8x16x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_s8(int8_t *p, int8x16x4_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_s8(int8_t *p, int8x16x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int8x16x4_t vld1q_s8_x4(const int8_t *p) { int8x16x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s8_x4(int8_t *p, int8x16x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int8x16_t vabdq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int8_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int8x16_t vhaddq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = (int8_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int8x16_t vrhaddq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = (int8_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int8x16_t vhsubq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = (int8_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int8x16_t vqaddq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x16_t vqsubq_s8(int8x16_t a, int8x16_t b) { int8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x8_t vcreate_s8(uint64_t a) { int8x8_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON int16x8_t vmovl_s8(int8x8_t a) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON int16x8_t vshll_n_s8(int8x8_t a, const int n) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] << n); return r; }
+__RNQCC_NEON int16x8_t vaddl_s8(int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] + (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vsubl_s8(int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] - (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vmull_s8(int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] * (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vmull_n_s8(int8x8_t a, int8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] * (int16_t)b); return r; }
+__RNQCC_NEON int16x8_t vabdl_s8(int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int16x8_t vaddw_s8(int16x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(a[i] + (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vsubw_s8(int16x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(a[i] - (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vmlal_s8(int16x8_t acc, int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] + (int16_t)a[i] * (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vmlal_n_s8(int16x8_t acc, int8x8_t a, int8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] + (int16_t)a[i] * (int16_t)b); return r; }
+__RNQCC_NEON int16x8_t vmlal_lane_s8(int16x8_t acc, int8x8_t a, int8x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] + (int16_t)a[i] * (int16_t)v[lane]); return r; }
+__RNQCC_NEON int16x8_t vmlsl_s8(int16x8_t acc, int8x8_t a, int8x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] - (int16_t)a[i] * (int16_t)b[i]); return r; }
+__RNQCC_NEON int16x8_t vmlsl_n_s8(int16x8_t acc, int8x8_t a, int8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] - (int16_t)a[i] * (int16_t)b); return r; }
+__RNQCC_NEON int16x8_t vmlsl_lane_s8(int16x8_t acc, int8x8_t a, int8x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(acc[i] - (int16_t)a[i] * (int16_t)v[lane]); return r; }
+__RNQCC_NEON int16x8_t vmull_lane_s8(int8x8_t a, int8x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((int16_t)a[i] * (int16_t)v[lane]); return r; }
+__RNQCC_NEON int8x8_t vmovn_s16(int16x8_t a) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)a[i]; return r; }
+__RNQCC_NEON int8x8_t vqmovn_s16(int16x8_t a) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(a[i] < -128 ? -128 : a[i] > 127 ? 127 : a[i]); return r; }
+__RNQCC_NEON int8x8_t vshrn_n_s16(int16x8_t a, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)(a[i] >> n); return r; }
+__RNQCC_NEON int8x8_t vrshrn_n_s16(int16x8_t a, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int8x8_t vqshrn_n_s16(int16x8_t a, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) { long long x = a[i] >> n; r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x8_t vqrshrn_n_s16(int16x8_t a, const int n) { int8x8_t r; for (int i = 0; i < 8; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (int8_t)(x < -128 ? -128 : x > 127 ? 127 : x); } return r; }
+__RNQCC_NEON int8x8_t vaddhn_s16(int16x8_t a, int16x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)((a[i] + b[i]) >> 8); return r; }
+__RNQCC_NEON int8x8_t vraddhn_s16(int16x8_t a, int16x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)((a[i] + b[i] + (1LL << 7)) >> 8); return r; }
+__RNQCC_NEON int8x8_t vsubhn_s16(int16x8_t a, int16x8_t b) { int8x8_t r; for (int i = 0; i < 8; i++) r[i] = (int8_t)((a[i] - b[i]) >> 8); return r; }
+__RNQCC_NEON uint8x8_t vqmovun_s16(int16x8_t a) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(a[i] < 0 ? 0 : a[i] > 255 ? 255 : a[i]); return r; }
+__RNQCC_NEON uint8x8_t vqshrun_n_s16(int16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = a[i] >> n; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vqrshrun_n_s16(int16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vdup_lane_u8(uint8x8_t v, const int lane) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint8x8_t vdup_laneq_u8(uint8x16_t v, const int lane) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint8x8_t vld1_lane_u8(const uint8_t *p, uint8x8_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_u8(uint8_t *p, uint8x8_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint8x8_t vshl_u8(uint8x8_t a, int8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint8_t)(s >= 8 ? 0 : (uint8_t)a[i] << s) : (uint8_t)(-s >= 8 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint8x8_t vrshr_n_u8(uint8x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint8x8_t vrsra_n_u8(uint8x8_t a, uint8x8_t b, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint8x8_t vsri_n_u8(uint8x8_t a, uint8x8_t b, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 >> n); r[i] = (uint8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint8x8_t vsli_n_u8(uint8x8_t a, uint8x8_t b, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 << n); r[i] = (uint8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint8x8x2_t vtrn_u8(uint8x8_t a, uint8x8_t b) { uint8x8x2_t r; for (int i = 0; i < 8; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint8x8x2_t vzip_u8(uint8x8_t a, uint8x8_t b) { uint8x8x2_t r; for (int i = 0; i < 8; i++) { uint8_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint8_t hi = (i & 1) ? b[4 + i / 2] : a[4 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint8x8x2_t vuzp_u8(uint8x8_t a, uint8x8_t b) { uint8x8x2_t r; for (int i = 0; i < 8; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 8 ? a[e] : b[e - 8]; r.val[1][i] = o < 8 ? a[o] : b[o - 8]; } return r; }
+__RNQCC_NEON uint8x8_t vpadd_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) { int j = 2 * (i % 4); r[i] = (uint8_t)(i < 4 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint8x8x2_t vld2_u8(const uint8_t *p) { uint8x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint8x8x2_t vld2_dup_u8(const uint8_t *p) { uint8x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x8x2_t vld2_lane_u8(const uint8_t *p, uint8x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_u8(uint8_t *p, uint8x8x2_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_u8(uint8_t *p, uint8x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x8x2_t vld1_u8_x2(const uint8_t *p) { uint8x8x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u8_x2(uint8_t *p, uint8x8x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x8x3_t vld3_u8(const uint8_t *p) { uint8x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint8x8x3_t vld3_dup_u8(const uint8_t *p) { uint8x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x8x3_t vld3_lane_u8(const uint8_t *p, uint8x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_u8(uint8_t *p, uint8x8x3_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_u8(uint8_t *p, uint8x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x8x3_t vld1_u8_x3(const uint8_t *p) { uint8x8x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u8_x3(uint8_t *p, uint8x8x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x8x4_t vld4_u8(const uint8_t *p) { uint8x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint8x8x4_t vld4_dup_u8(const uint8_t *p) { uint8x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x8x4_t vld4_lane_u8(const uint8_t *p, uint8x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_u8(uint8_t *p, uint8x8x4_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_u8(uint8_t *p, uint8x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x8x4_t vld1_u8_x4(const uint8_t *p) { uint8x8x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u8_x4(uint8_t *p, uint8x8x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x8_t vabd_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint8_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint8x8_t vhadd_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint8x8_t vrhadd_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint8x8_t vhsub_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint8x8_t vqadd_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vqsub_u8(uint8x8_t a, uint8x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x16_t vdupq_lane_u8(uint8x8_t v, const int lane) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint8x16_t vdupq_laneq_u8(uint8x16_t v, const int lane) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint8x16_t vld1q_lane_u8(const uint8_t *p, uint8x16_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_u8(uint8_t *p, uint8x16_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint8x16_t vshlq_u8(uint8x16_t a, int8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint8_t)(s >= 8 ? 0 : (uint8_t)a[i] << s) : (uint8_t)(-s >= 8 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint8x16_t vrshrq_n_u8(uint8x16_t a, const int n) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint8x16_t vrsraq_n_u8(uint8x16_t a, uint8x16_t b, const int n) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint8x16_t vsriq_n_u8(uint8x16_t a, uint8x16_t b, const int n) { uint8x16_t r; for (int i = 0; i < 16; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 >> n); r[i] = (uint8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint8x16_t vsliq_n_u8(uint8x16_t a, uint8x16_t b, const int n) { uint8x16_t r; for (int i = 0; i < 16; i++) { uint8_t m = (uint8_t)((uint8_t)~(uint8_t)0 << n); r[i] = (uint8_t)(((uint8_t)a[i] & ~m) | ((uint8_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint8x16x2_t vtrnq_u8(uint8x16_t a, uint8x16_t b) { uint8x16x2_t r; for (int i = 0; i < 16; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint8x16x2_t vzipq_u8(uint8x16_t a, uint8x16_t b) { uint8x16x2_t r; for (int i = 0; i < 16; i++) { uint8_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint8_t hi = (i & 1) ? b[8 + i / 2] : a[8 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint8x16x2_t vuzpq_u8(uint8x16_t a, uint8x16_t b) { uint8x16x2_t r; for (int i = 0; i < 16; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 16 ? a[e] : b[e - 16]; r.val[1][i] = o < 16 ? a[o] : b[o - 16]; } return r; }
+__RNQCC_NEON uint8x16_t vpaddq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) { int j = 2 * (i % 8); r[i] = (uint8_t)(i < 8 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint8x16x2_t vld2q_u8(const uint8_t *p) { uint8x16x2_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint8x16x2_t vld2q_dup_u8(const uint8_t *p) { uint8x16x2_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x16x2_t vld2q_lane_u8(const uint8_t *p, uint8x16x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_u8(uint8_t *p, uint8x16x2_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_u8(uint8_t *p, uint8x16x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x16x2_t vld1q_u8_x2(const uint8_t *p) { uint8x16x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u8_x2(uint8_t *p, uint8x16x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x16x3_t vld3q_u8(const uint8_t *p) { uint8x16x3_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint8x16x3_t vld3q_dup_u8(const uint8_t *p) { uint8x16x3_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x16x3_t vld3q_lane_u8(const uint8_t *p, uint8x16x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_u8(uint8_t *p, uint8x16x3_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_u8(uint8_t *p, uint8x16x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x16x3_t vld1q_u8_x3(const uint8_t *p) { uint8x16x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u8_x3(uint8_t *p, uint8x16x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x16x4_t vld4q_u8(const uint8_t *p) { uint8x16x4_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint8x16x4_t vld4q_dup_u8(const uint8_t *p) { uint8x16x4_t r; for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint8x16x4_t vld4q_lane_u8(const uint8_t *p, uint8x16x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_u8(uint8_t *p, uint8x16x4_t v) { for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_u8(uint8_t *p, uint8x16x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint8x16x4_t vld1q_u8_x4(const uint8_t *p) { uint8x16x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u8_x4(uint8_t *p, uint8x16x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint8x16_t vabdq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint8_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint8x16_t vhaddq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint8x16_t vrhaddq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint8x16_t vhsubq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint8x16_t vqaddq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x16_t vqsubq_u8(uint8x16_t a, uint8x16_t b) { uint8x16_t r; for (int i = 0; i < 16; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vcreate_u8(uint64_t a) { uint8x8_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON uint16x8_t vmovl_u8(uint8x8_t a) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON uint16x8_t vshll_n_u8(uint8x8_t a, const int n) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] << n); return r; }
+__RNQCC_NEON uint16x8_t vaddl_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] + (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vsubl_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] - (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vmull_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] * (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vmull_n_u8(uint8x8_t a, uint8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] * (uint16_t)b); return r; }
+__RNQCC_NEON uint16x8_t vabdl_u8(uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint16x8_t vaddw_u8(uint16x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(a[i] + (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vsubw_u8(uint16x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(a[i] - (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vmlal_u8(uint16x8_t acc, uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] + (uint16_t)a[i] * (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vmlal_n_u8(uint16x8_t acc, uint8x8_t a, uint8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] + (uint16_t)a[i] * (uint16_t)b); return r; }
+__RNQCC_NEON uint16x8_t vmlal_lane_u8(uint16x8_t acc, uint8x8_t a, uint8x8_t v, const int lane) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] + (uint16_t)a[i] * (uint16_t)v[lane]); return r; }
+__RNQCC_NEON uint16x8_t vmlsl_u8(uint16x8_t acc, uint8x8_t a, uint8x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] - (uint16_t)a[i] * (uint16_t)b[i]); return r; }
+__RNQCC_NEON uint16x8_t vmlsl_n_u8(uint16x8_t acc, uint8x8_t a, uint8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] - (uint16_t)a[i] * (uint16_t)b); return r; }
+__RNQCC_NEON uint16x8_t vmlsl_lane_u8(uint16x8_t acc, uint8x8_t a, uint8x8_t v, const int lane) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(acc[i] - (uint16_t)a[i] * (uint16_t)v[lane]); return r; }
+__RNQCC_NEON uint16x8_t vmull_lane_u8(uint8x8_t a, uint8x8_t v, const int lane) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((uint16_t)a[i] * (uint16_t)v[lane]); return r; }
+__RNQCC_NEON uint8x8_t vmovn_u16(uint16x8_t a) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)a[i]; return r; }
+__RNQCC_NEON uint8x8_t vqmovn_u16(uint16x8_t a) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(a[i] < 0 ? 0 : a[i] > 255 ? 255 : a[i]); return r; }
+__RNQCC_NEON uint8x8_t vshrn_n_u16(uint16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)(a[i] >> n); return r; }
+__RNQCC_NEON uint8x8_t vrshrn_n_u16(uint16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint8x8_t vqshrn_n_u16(uint16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = a[i] >> n; r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vqrshrn_n_u16(uint16x8_t a, const int n) { uint8x8_t r; for (int i = 0; i < 8; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); } return r; }
+__RNQCC_NEON uint8x8_t vaddhn_u16(uint16x8_t a, uint16x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)((a[i] + b[i]) >> 8); return r; }
+__RNQCC_NEON uint8x8_t vraddhn_u16(uint16x8_t a, uint16x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)((a[i] + b[i] + (1LL << 7)) >> 8); return r; }
+__RNQCC_NEON uint8x8_t vsubhn_u16(uint16x8_t a, uint16x8_t b) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint8_t)((a[i] - b[i]) >> 8); return r; }
+__RNQCC_NEON int16x4_t vdup_lane_s16(int16x4_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int16x4_t vdup_laneq_s16(int16x8_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int16x4_t vld1_lane_s16(const int16_t *p, int16x4_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_s16(int16_t *p, int16x4_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int16x4_t vshl_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int16_t)(s >= 16 ? 0 : (uint16_t)a[i] << s) : (int16_t)(-s >= 16 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int16x4_t vrshr_n_s16(int16x4_t a, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int16x4_t vrsra_n_s16(int16x4_t a, int16x4_t b, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int16x4_t vsri_n_s16(int16x4_t a, int16x4_t b, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 >> n); r[i] = (int16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int16x4_t vsli_n_s16(int16x4_t a, int16x4_t b, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 << n); r[i] = (int16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] << n)); } return r; }
+__RNQCC_NEON int16x4x2_t vtrn_s16(int16x4_t a, int16x4_t b) { int16x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int16x4x2_t vzip_s16(int16x4_t a, int16x4_t b) { int16x4x2_t r; for (int i = 0; i < 4; i++) { int16_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int16_t hi = (i & 1) ? b[2 + i / 2] : a[2 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int16x4x2_t vuzp_s16(int16x4_t a, int16x4_t b) { int16x4x2_t r; for (int i = 0; i < 4; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 4 ? a[e] : b[e - 4]; r.val[1][i] = o < 4 ? a[o] : b[o - 4]; } return r; }
+__RNQCC_NEON int16x4_t vpadd_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { int j = 2 * (i % 2); r[i] = (int16_t)(i < 2 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int16x4x2_t vld2_s16(const int16_t *p) { int16x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int16x4x2_t vld2_dup_s16(const int16_t *p) { int16x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x4x2_t vld2_lane_s16(const int16_t *p, int16x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_s16(int16_t *p, int16x4x2_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_s16(int16_t *p, int16x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x4x2_t vld1_s16_x2(const int16_t *p) { int16x4x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s16_x2(int16_t *p, int16x4x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x4x3_t vld3_s16(const int16_t *p) { int16x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int16x4x3_t vld3_dup_s16(const int16_t *p) { int16x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x4x3_t vld3_lane_s16(const int16_t *p, int16x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_s16(int16_t *p, int16x4x3_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_s16(int16_t *p, int16x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x4x3_t vld1_s16_x3(const int16_t *p) { int16x4x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s16_x3(int16_t *p, int16x4x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x4x4_t vld4_s16(const int16_t *p) { int16x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int16x4x4_t vld4_dup_s16(const int16_t *p) { int16x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x4x4_t vld4_lane_s16(const int16_t *p, int16x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_s16(int16_t *p, int16x4x4_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_s16(int16_t *p, int16x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x4x4_t vld1_s16_x4(const int16_t *p) { int16x4x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s16_x4(int16_t *p, int16x4x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x4_t vabd_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int16x4_t vhadd_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int16x4_t vrhadd_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int16x4_t vhsub_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int16x4_t vqadd_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqsub_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqdmulh_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b[i] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqdmulh_n_s16(int16x4_t a, int16_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqdmulh_lane_s16(int16x4_t a, int16x4_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqdmulh_laneq_s16(int16x4_t a, int16x8_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqrdmulh_s16(int16x4_t a, int16x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b[i] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqrdmulh_n_s16(int16x4_t a, int16_t b) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqrdmulh_lane_s16(int16x4_t a, int16x4_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqrdmulh_laneq_s16(int16x4_t a, int16x8_t v, const int lane) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vdupq_lane_s16(int16x4_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int16x8_t vdupq_laneq_s16(int16x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int16x8_t vld1q_lane_s16(const int16_t *p, int16x8_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_s16(int16_t *p, int16x8_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int16x8_t vshlq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int16_t)(s >= 16 ? 0 : (uint16_t)a[i] << s) : (int16_t)(-s >= 16 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int16x8_t vrshrq_n_s16(int16x8_t a, const int n) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int16x8_t vrsraq_n_s16(int16x8_t a, int16x8_t b, const int n) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int16x8_t vsriq_n_s16(int16x8_t a, int16x8_t b, const int n) { int16x8_t r; for (int i = 0; i < 8; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 >> n); r[i] = (int16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int16x8_t vsliq_n_s16(int16x8_t a, int16x8_t b, const int n) { int16x8_t r; for (int i = 0; i < 8; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 << n); r[i] = (int16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] << n)); } return r; }
+__RNQCC_NEON int16x8x2_t vtrnq_s16(int16x8_t a, int16x8_t b) { int16x8x2_t r; for (int i = 0; i < 8; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int16x8x2_t vzipq_s16(int16x8_t a, int16x8_t b) { int16x8x2_t r; for (int i = 0; i < 8; i++) { int16_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int16_t hi = (i & 1) ? b[4 + i / 2] : a[4 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int16x8x2_t vuzpq_s16(int16x8_t a, int16x8_t b) { int16x8x2_t r; for (int i = 0; i < 8; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 8 ? a[e] : b[e - 8]; r.val[1][i] = o < 8 ? a[o] : b[o - 8]; } return r; }
+__RNQCC_NEON int16x8_t vpaddq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { int j = 2 * (i % 4); r[i] = (int16_t)(i < 4 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int16x8x2_t vld2q_s16(const int16_t *p) { int16x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int16x8x2_t vld2q_dup_s16(const int16_t *p) { int16x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x8x2_t vld2q_lane_s16(const int16_t *p, int16x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_s16(int16_t *p, int16x8x2_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_s16(int16_t *p, int16x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x8x2_t vld1q_s16_x2(const int16_t *p) { int16x8x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s16_x2(int16_t *p, int16x8x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x8x3_t vld3q_s16(const int16_t *p) { int16x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int16x8x3_t vld3q_dup_s16(const int16_t *p) { int16x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x8x3_t vld3q_lane_s16(const int16_t *p, int16x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_s16(int16_t *p, int16x8x3_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_s16(int16_t *p, int16x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x8x3_t vld1q_s16_x3(const int16_t *p) { int16x8x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s16_x3(int16_t *p, int16x8x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x8x4_t vld4q_s16(const int16_t *p) { int16x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int16x8x4_t vld4q_dup_s16(const int16_t *p) { int16x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int16x8x4_t vld4q_lane_s16(const int16_t *p, int16x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_s16(int16_t *p, int16x8x4_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_s16(int16_t *p, int16x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int16x8x4_t vld1q_s16_x4(const int16_t *p) { int16x8x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s16_x4(int16_t *p, int16x8x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int16x8_t vabdq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int16x8_t vhaddq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int16x8_t vrhaddq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int16x8_t vhsubq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = (int16_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int16x8_t vqaddq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqsubq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqdmulhq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * b[i] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqdmulhq_n_s16(int16x8_t a, int16_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * b + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqdmulhq_lane_s16(int16x8_t a, int16x4_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqdmulhq_laneq_s16(int16x8_t a, int16x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqrdmulhq_s16(int16x8_t a, int16x8_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * b[i] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqrdmulhq_n_s16(int16x8_t a, int16_t b) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * b + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqrdmulhq_lane_s16(int16x8_t a, int16x4_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x8_t vqrdmulhq_laneq_s16(int16x8_t a, int16x8_t v, const int lane) { int16x8_t r; for (int i = 0; i < 8; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 15)) >> 16; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vcreate_s16(uint64_t a) { int16x4_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON int32x4_t vmovl_s16(int16x4_t a) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON int32x4_t vshll_n_s16(int16x4_t a, const int n) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] << n); return r; }
+__RNQCC_NEON int32x4_t vaddl_s16(int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] + (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vsubl_s16(int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] - (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vmull_s16(int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] * (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vmull_n_s16(int16x4_t a, int16_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] * (int32_t)b); return r; }
+__RNQCC_NEON int32x4_t vabdl_s16(int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int32x4_t vaddw_s16(int32x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(a[i] + (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vsubw_s16(int32x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(a[i] - (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vmlal_s16(int32x4_t acc, int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] + (int32_t)a[i] * (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vmlal_n_s16(int32x4_t acc, int16x4_t a, int16_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] + (int32_t)a[i] * (int32_t)b); return r; }
+__RNQCC_NEON int32x4_t vmlal_lane_s16(int32x4_t acc, int16x4_t a, int16x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] + (int32_t)a[i] * (int32_t)v[lane]); return r; }
+__RNQCC_NEON int32x4_t vmlsl_s16(int32x4_t acc, int16x4_t a, int16x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] - (int32_t)a[i] * (int32_t)b[i]); return r; }
+__RNQCC_NEON int32x4_t vmlsl_n_s16(int32x4_t acc, int16x4_t a, int16_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] - (int32_t)a[i] * (int32_t)b); return r; }
+__RNQCC_NEON int32x4_t vmlsl_lane_s16(int32x4_t acc, int16x4_t a, int16x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(acc[i] - (int32_t)a[i] * (int32_t)v[lane]); return r; }
+__RNQCC_NEON int32x4_t vmull_lane_s16(int16x4_t a, int16x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((int32_t)a[i] * (int32_t)v[lane]); return r; }
+__RNQCC_NEON int16x4_t vmovn_s32(int32x4_t a) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)a[i]; return r; }
+__RNQCC_NEON int16x4_t vqmovn_s32(int32x4_t a) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(a[i] < -32768 ? -32768 : a[i] > 32767 ? 32767 : a[i]); return r; }
+__RNQCC_NEON int16x4_t vshrn_n_s32(int32x4_t a, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)(a[i] >> n); return r; }
+__RNQCC_NEON int16x4_t vrshrn_n_s32(int32x4_t a, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int16x4_t vqshrn_n_s32(int32x4_t a, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = a[i] >> n; r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vqrshrn_n_s32(int32x4_t a, const int n) { int16x4_t r; for (int i = 0; i < 4; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (int16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); } return r; }
+__RNQCC_NEON int16x4_t vaddhn_s32(int32x4_t a, int32x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)((a[i] + b[i]) >> 16); return r; }
+__RNQCC_NEON int16x4_t vraddhn_s32(int32x4_t a, int32x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)((a[i] + b[i] + (1LL << 15)) >> 16); return r; }
+__RNQCC_NEON int16x4_t vsubhn_s32(int32x4_t a, int32x4_t b) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = (int16_t)((a[i] - b[i]) >> 16); return r; }
+__RNQCC_NEON uint16x4_t vqmovun_s32(int32x4_t a) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(a[i] < 0 ? 0 : a[i] > 65535 ? 65535 : a[i]); return r; }
+__RNQCC_NEON uint16x4_t vqshrun_n_s32(int32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = a[i] >> n; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vqrshrun_n_s32(int32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vdup_lane_u16(uint16x4_t v, const int lane) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint16x4_t vdup_laneq_u16(uint16x8_t v, const int lane) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint16x4_t vld1_lane_u16(const uint16_t *p, uint16x4_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_u16(uint16_t *p, uint16x4_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint16x4_t vshl_u16(uint16x4_t a, int16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint16_t)(s >= 16 ? 0 : (uint16_t)a[i] << s) : (uint16_t)(-s >= 16 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint16x4_t vrshr_n_u16(uint16x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint16x4_t vrsra_n_u16(uint16x4_t a, uint16x4_t b, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint16x4_t vsri_n_u16(uint16x4_t a, uint16x4_t b, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 >> n); r[i] = (uint16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint16x4_t vsli_n_u16(uint16x4_t a, uint16x4_t b, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 << n); r[i] = (uint16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint16x4x2_t vtrn_u16(uint16x4_t a, uint16x4_t b) { uint16x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint16x4x2_t vzip_u16(uint16x4_t a, uint16x4_t b) { uint16x4x2_t r; for (int i = 0; i < 4; i++) { uint16_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint16_t hi = (i & 1) ? b[2 + i / 2] : a[2 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint16x4x2_t vuzp_u16(uint16x4_t a, uint16x4_t b) { uint16x4x2_t r; for (int i = 0; i < 4; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 4 ? a[e] : b[e - 4]; r.val[1][i] = o < 4 ? a[o] : b[o - 4]; } return r; }
+__RNQCC_NEON uint16x4_t vpadd_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) { int j = 2 * (i % 2); r[i] = (uint16_t)(i < 2 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint16x4x2_t vld2_u16(const uint16_t *p) { uint16x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint16x4x2_t vld2_dup_u16(const uint16_t *p) { uint16x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x4x2_t vld2_lane_u16(const uint16_t *p, uint16x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_u16(uint16_t *p, uint16x4x2_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_u16(uint16_t *p, uint16x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x4x2_t vld1_u16_x2(const uint16_t *p) { uint16x4x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u16_x2(uint16_t *p, uint16x4x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x4x3_t vld3_u16(const uint16_t *p) { uint16x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint16x4x3_t vld3_dup_u16(const uint16_t *p) { uint16x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x4x3_t vld3_lane_u16(const uint16_t *p, uint16x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_u16(uint16_t *p, uint16x4x3_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_u16(uint16_t *p, uint16x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x4x3_t vld1_u16_x3(const uint16_t *p) { uint16x4x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u16_x3(uint16_t *p, uint16x4x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x4x4_t vld4_u16(const uint16_t *p) { uint16x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint16x4x4_t vld4_dup_u16(const uint16_t *p) { uint16x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x4x4_t vld4_lane_u16(const uint16_t *p, uint16x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_u16(uint16_t *p, uint16x4x4_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_u16(uint16_t *p, uint16x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x4x4_t vld1_u16_x4(const uint16_t *p) { uint16x4x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u16_x4(uint16_t *p, uint16x4x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x4_t vabd_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint16x4_t vhadd_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint16x4_t vrhadd_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint16x4_t vhsub_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint16x4_t vqadd_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vqsub_u16(uint16x4_t a, uint16x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x8_t vdupq_lane_u16(uint16x4_t v, const int lane) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint16x8_t vdupq_laneq_u16(uint16x8_t v, const int lane) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint16x8_t vld1q_lane_u16(const uint16_t *p, uint16x8_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_u16(uint16_t *p, uint16x8_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint16x8_t vshlq_u16(uint16x8_t a, int16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint16_t)(s >= 16 ? 0 : (uint16_t)a[i] << s) : (uint16_t)(-s >= 16 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint16x8_t vrshrq_n_u16(uint16x8_t a, const int n) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint16x8_t vrsraq_n_u16(uint16x8_t a, uint16x8_t b, const int n) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint16x8_t vsriq_n_u16(uint16x8_t a, uint16x8_t b, const int n) { uint16x8_t r; for (int i = 0; i < 8; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 >> n); r[i] = (uint16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint16x8_t vsliq_n_u16(uint16x8_t a, uint16x8_t b, const int n) { uint16x8_t r; for (int i = 0; i < 8; i++) { uint16_t m = (uint16_t)((uint16_t)~(uint16_t)0 << n); r[i] = (uint16_t)(((uint16_t)a[i] & ~m) | ((uint16_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint16x8x2_t vtrnq_u16(uint16x8_t a, uint16x8_t b) { uint16x8x2_t r; for (int i = 0; i < 8; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint16x8x2_t vzipq_u16(uint16x8_t a, uint16x8_t b) { uint16x8x2_t r; for (int i = 0; i < 8; i++) { uint16_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint16_t hi = (i & 1) ? b[4 + i / 2] : a[4 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint16x8x2_t vuzpq_u16(uint16x8_t a, uint16x8_t b) { uint16x8x2_t r; for (int i = 0; i < 8; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 8 ? a[e] : b[e - 8]; r.val[1][i] = o < 8 ? a[o] : b[o - 8]; } return r; }
+__RNQCC_NEON uint16x8_t vpaddq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { int j = 2 * (i % 4); r[i] = (uint16_t)(i < 4 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint16x8x2_t vld2q_u16(const uint16_t *p) { uint16x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint16x8x2_t vld2q_dup_u16(const uint16_t *p) { uint16x8x2_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x8x2_t vld2q_lane_u16(const uint16_t *p, uint16x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_u16(uint16_t *p, uint16x8x2_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_u16(uint16_t *p, uint16x8x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x8x2_t vld1q_u16_x2(const uint16_t *p) { uint16x8x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u16_x2(uint16_t *p, uint16x8x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x8x3_t vld3q_u16(const uint16_t *p) { uint16x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint16x8x3_t vld3q_dup_u16(const uint16_t *p) { uint16x8x3_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x8x3_t vld3q_lane_u16(const uint16_t *p, uint16x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_u16(uint16_t *p, uint16x8x3_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_u16(uint16_t *p, uint16x8x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x8x3_t vld1q_u16_x3(const uint16_t *p) { uint16x8x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u16_x3(uint16_t *p, uint16x8x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x8x4_t vld4q_u16(const uint16_t *p) { uint16x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint16x8x4_t vld4q_dup_u16(const uint16_t *p) { uint16x8x4_t r; for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint16x8x4_t vld4q_lane_u16(const uint16_t *p, uint16x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_u16(uint16_t *p, uint16x8x4_t v) { for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_u16(uint16_t *p, uint16x8x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint16x8x4_t vld1q_u16_x4(const uint16_t *p) { uint16x8x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u16_x4(uint16_t *p, uint16x8x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint16x8_t vabdq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint16_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint16x8_t vhaddq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint16x8_t vrhaddq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint16x8_t vhsubq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) r[i] = (uint16_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint16x8_t vqaddq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x8_t vqsubq_u16(uint16x8_t a, uint16x8_t b) { uint16x8_t r; for (int i = 0; i < 8; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vcreate_u16(uint64_t a) { uint16x4_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON uint32x4_t vmovl_u16(uint16x4_t a) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON uint32x4_t vshll_n_u16(uint16x4_t a, const int n) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] << n); return r; }
+__RNQCC_NEON uint32x4_t vaddl_u16(uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] + (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vsubl_u16(uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] - (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vmull_u16(uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] * (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vmull_n_u16(uint16x4_t a, uint16_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] * (uint32_t)b); return r; }
+__RNQCC_NEON uint32x4_t vabdl_u16(uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint32x4_t vaddw_u16(uint32x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(a[i] + (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vsubw_u16(uint32x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(a[i] - (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vmlal_u16(uint32x4_t acc, uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] + (uint32_t)a[i] * (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vmlal_n_u16(uint32x4_t acc, uint16x4_t a, uint16_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] + (uint32_t)a[i] * (uint32_t)b); return r; }
+__RNQCC_NEON uint32x4_t vmlal_lane_u16(uint32x4_t acc, uint16x4_t a, uint16x4_t v, const int lane) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] + (uint32_t)a[i] * (uint32_t)v[lane]); return r; }
+__RNQCC_NEON uint32x4_t vmlsl_u16(uint32x4_t acc, uint16x4_t a, uint16x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] - (uint32_t)a[i] * (uint32_t)b[i]); return r; }
+__RNQCC_NEON uint32x4_t vmlsl_n_u16(uint32x4_t acc, uint16x4_t a, uint16_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] - (uint32_t)a[i] * (uint32_t)b); return r; }
+__RNQCC_NEON uint32x4_t vmlsl_lane_u16(uint32x4_t acc, uint16x4_t a, uint16x4_t v, const int lane) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(acc[i] - (uint32_t)a[i] * (uint32_t)v[lane]); return r; }
+__RNQCC_NEON uint32x4_t vmull_lane_u16(uint16x4_t a, uint16x4_t v, const int lane) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((uint32_t)a[i] * (uint32_t)v[lane]); return r; }
+__RNQCC_NEON uint16x4_t vmovn_u32(uint32x4_t a) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)a[i]; return r; }
+__RNQCC_NEON uint16x4_t vqmovn_u32(uint32x4_t a) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(a[i] < 0 ? 0 : a[i] > 65535 ? 65535 : a[i]); return r; }
+__RNQCC_NEON uint16x4_t vshrn_n_u32(uint32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)(a[i] >> n); return r; }
+__RNQCC_NEON uint16x4_t vrshrn_n_u32(uint32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint16x4_t vqshrn_n_u32(uint32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = a[i] >> n; r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vqrshrn_n_u32(uint32x4_t a, const int n) { uint16x4_t r; for (int i = 0; i < 4; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint16_t)(x < 0 ? 0 : x > 65535 ? 65535 : x); } return r; }
+__RNQCC_NEON uint16x4_t vaddhn_u32(uint32x4_t a, uint32x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)((a[i] + b[i]) >> 16); return r; }
+__RNQCC_NEON uint16x4_t vraddhn_u32(uint32x4_t a, uint32x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)((a[i] + b[i] + (1LL << 15)) >> 16); return r; }
+__RNQCC_NEON uint16x4_t vsubhn_u32(uint32x4_t a, uint32x4_t b) { uint16x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint16_t)((a[i] - b[i]) >> 16); return r; }
+__RNQCC_NEON int32x2_t vdup_lane_s32(int32x2_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int32x2_t vdup_laneq_s32(int32x4_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int32x2_t vld1_lane_s32(const int32_t *p, int32x2_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_s32(int32_t *p, int32x2_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int32x2_t vshl_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int32_t)(s >= 32 ? 0 : (uint32_t)a[i] << s) : (int32_t)(-s >= 32 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int32x2_t vrshr_n_s32(int32x2_t a, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int32x2_t vrsra_n_s32(int32x2_t a, int32x2_t b, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int32x2_t vsri_n_s32(int32x2_t a, int32x2_t b, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 >> n); r[i] = (int32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int32x2_t vsli_n_s32(int32x2_t a, int32x2_t b, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 << n); r[i] = (int32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] << n)); } return r; }
+__RNQCC_NEON int32x2x2_t vtrn_s32(int32x2_t a, int32x2_t b) { int32x2x2_t r; for (int i = 0; i < 2; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int32x2x2_t vzip_s32(int32x2_t a, int32x2_t b) { int32x2x2_t r; for (int i = 0; i < 2; i++) { int32_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int32_t hi = (i & 1) ? b[1 + i / 2] : a[1 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int32x2x2_t vuzp_s32(int32x2_t a, int32x2_t b) { int32x2x2_t r; for (int i = 0; i < 2; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 2 ? a[e] : b[e - 2]; r.val[1][i] = o < 2 ? a[o] : b[o - 2]; } return r; }
+__RNQCC_NEON int32x2_t vpadd_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { int j = 2 * (i % 1); r[i] = (int32_t)(i < 1 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int32x2x2_t vld2_s32(const int32_t *p) { int32x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int32x2x2_t vld2_dup_s32(const int32_t *p) { int32x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x2x2_t vld2_lane_s32(const int32_t *p, int32x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_s32(int32_t *p, int32x2x2_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_s32(int32_t *p, int32x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x2x2_t vld1_s32_x2(const int32_t *p) { int32x2x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s32_x2(int32_t *p, int32x2x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x2x3_t vld3_s32(const int32_t *p) { int32x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int32x2x3_t vld3_dup_s32(const int32_t *p) { int32x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x2x3_t vld3_lane_s32(const int32_t *p, int32x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_s32(int32_t *p, int32x2x3_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_s32(int32_t *p, int32x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x2x3_t vld1_s32_x3(const int32_t *p) { int32x2x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s32_x3(int32_t *p, int32x2x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x2x4_t vld4_s32(const int32_t *p) { int32x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int32x2x4_t vld4_dup_s32(const int32_t *p) { int32x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x2x4_t vld4_lane_s32(const int32_t *p, int32x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_s32(int32_t *p, int32x2x4_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_s32(int32_t *p, int32x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x2x4_t vld1_s32_x4(const int32_t *p) { int32x2x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s32_x4(int32_t *p, int32x2x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x2_t vabd_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int32x2_t vhadd_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int32x2_t vrhadd_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int32x2_t vhsub_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int32x2_t vqadd_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqsub_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqdmulh_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * b[i] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqdmulh_n_s32(int32x2_t a, int32_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * b + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqdmulh_lane_s32(int32x2_t a, int32x2_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqdmulh_laneq_s32(int32x2_t a, int32x4_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqrdmulh_s32(int32x2_t a, int32x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * b[i] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqrdmulh_n_s32(int32x2_t a, int32_t b) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * b + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqrdmulh_lane_s32(int32x2_t a, int32x2_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqrdmulh_laneq_s32(int32x2_t a, int32x4_t v, const int lane) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vdupq_lane_s32(int32x2_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int32x4_t vdupq_laneq_s32(int32x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int32x4_t vld1q_lane_s32(const int32_t *p, int32x4_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_s32(int32_t *p, int32x4_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int32x4_t vshlq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int32_t)(s >= 32 ? 0 : (uint32_t)a[i] << s) : (int32_t)(-s >= 32 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int32x4_t vrshrq_n_s32(int32x4_t a, const int n) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int32x4_t vrsraq_n_s32(int32x4_t a, int32x4_t b, const int n) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int32x4_t vsriq_n_s32(int32x4_t a, int32x4_t b, const int n) { int32x4_t r; for (int i = 0; i < 4; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 >> n); r[i] = (int32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int32x4_t vsliq_n_s32(int32x4_t a, int32x4_t b, const int n) { int32x4_t r; for (int i = 0; i < 4; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 << n); r[i] = (int32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] << n)); } return r; }
+__RNQCC_NEON int32x4x2_t vtrnq_s32(int32x4_t a, int32x4_t b) { int32x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int32x4x2_t vzipq_s32(int32x4_t a, int32x4_t b) { int32x4x2_t r; for (int i = 0; i < 4; i++) { int32_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int32_t hi = (i & 1) ? b[2 + i / 2] : a[2 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int32x4x2_t vuzpq_s32(int32x4_t a, int32x4_t b) { int32x4x2_t r; for (int i = 0; i < 4; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 4 ? a[e] : b[e - 4]; r.val[1][i] = o < 4 ? a[o] : b[o - 4]; } return r; }
+__RNQCC_NEON int32x4_t vpaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { int j = 2 * (i % 2); r[i] = (int32_t)(i < 2 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int32x4x2_t vld2q_s32(const int32_t *p) { int32x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int32x4x2_t vld2q_dup_s32(const int32_t *p) { int32x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x4x2_t vld2q_lane_s32(const int32_t *p, int32x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_s32(int32_t *p, int32x4x2_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_s32(int32_t *p, int32x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x4x2_t vld1q_s32_x2(const int32_t *p) { int32x4x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s32_x2(int32_t *p, int32x4x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x4x3_t vld3q_s32(const int32_t *p) { int32x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int32x4x3_t vld3q_dup_s32(const int32_t *p) { int32x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x4x3_t vld3q_lane_s32(const int32_t *p, int32x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_s32(int32_t *p, int32x4x3_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_s32(int32_t *p, int32x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x4x3_t vld1q_s32_x3(const int32_t *p) { int32x4x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s32_x3(int32_t *p, int32x4x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x4x4_t vld4q_s32(const int32_t *p) { int32x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int32x4x4_t vld4q_dup_s32(const int32_t *p) { int32x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int32x4x4_t vld4q_lane_s32(const int32_t *p, int32x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_s32(int32_t *p, int32x4x4_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_s32(int32_t *p, int32x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int32x4x4_t vld1q_s32_x4(const int32_t *p) { int32x4x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s32_x4(int32_t *p, int32x4x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int32x4_t vabdq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int32x4_t vhaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON int32x4_t vrhaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON int32x4_t vhsubq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (int32_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON int32x4_t vqaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + b[i]; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqsubq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqdmulhq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b[i] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqdmulhq_n_s32(int32x4_t a, int32_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqdmulhq_lane_s32(int32x4_t a, int32x2_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqdmulhq_laneq_s32(int32x4_t a, int32x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + 0) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqrdmulhq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b[i] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqrdmulhq_n_s32(int32x4_t a, int32_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * b + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqrdmulhq_lane_s32(int32x4_t a, int32x2_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x4_t vqrdmulhq_laneq_s32(int32x4_t a, int32x4_t v, const int lane) { int32x4_t r; for (int i = 0; i < 4; i++) { long long x = (2LL * a[i] * v[lane] + (1LL << 31)) >> 32; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vcreate_s32(uint64_t a) { int32x2_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON int64x2_t vmovl_s32(int32x2_t a) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON int64x2_t vshll_n_s32(int32x2_t a, const int n) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] << n); return r; }
+__RNQCC_NEON int64x2_t vaddl_s32(int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] + (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vsubl_s32(int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] - (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vmull_s32(int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] * (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vmull_n_s32(int32x2_t a, int32_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] * (int64_t)b); return r; }
+__RNQCC_NEON int64x2_t vabdl_s32(int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (int64_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON int64x2_t vaddw_s32(int64x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(a[i] + (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vsubw_s32(int64x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(a[i] - (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vmlal_s32(int64x2_t acc, int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] + (int64_t)a[i] * (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vmlal_n_s32(int64x2_t acc, int32x2_t a, int32_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] + (int64_t)a[i] * (int64_t)b); return r; }
+__RNQCC_NEON int64x2_t vmlal_lane_s32(int64x2_t acc, int32x2_t a, int32x2_t v, const int lane) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] + (int64_t)a[i] * (int64_t)v[lane]); return r; }
+__RNQCC_NEON int64x2_t vmlsl_s32(int64x2_t acc, int32x2_t a, int32x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] - (int64_t)a[i] * (int64_t)b[i]); return r; }
+__RNQCC_NEON int64x2_t vmlsl_n_s32(int64x2_t acc, int32x2_t a, int32_t b) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] - (int64_t)a[i] * (int64_t)b); return r; }
+__RNQCC_NEON int64x2_t vmlsl_lane_s32(int64x2_t acc, int32x2_t a, int32x2_t v, const int lane) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(acc[i] - (int64_t)a[i] * (int64_t)v[lane]); return r; }
+__RNQCC_NEON int64x2_t vmull_lane_s32(int32x2_t a, int32x2_t v, const int lane) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((int64_t)a[i] * (int64_t)v[lane]); return r; }
+__RNQCC_NEON int32x2_t vmovn_s64(int64x2_t a) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)a[i]; return r; }
+__RNQCC_NEON int32x2_t vqmovn_s64(int64x2_t a) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(a[i] < (-2147483647LL - 1) ? (-2147483647LL - 1) : a[i] > 2147483647LL ? 2147483647LL : a[i]); return r; }
+__RNQCC_NEON int32x2_t vshrn_n_s64(int64x2_t a, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)(a[i] >> n); return r; }
+__RNQCC_NEON int32x2_t vrshrn_n_s64(int64x2_t a, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int32x2_t vqshrn_n_s64(int64x2_t a, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = a[i] >> n; r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vqrshrn_n_s64(int64x2_t a, const int n) { int32x2_t r; for (int i = 0; i < 2; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (int32_t)(x < (-2147483647LL - 1) ? (-2147483647LL - 1) : x > 2147483647LL ? 2147483647LL : x); } return r; }
+__RNQCC_NEON int32x2_t vaddhn_s64(int64x2_t a, int64x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)((a[i] + b[i]) >> 32); return r; }
+__RNQCC_NEON int32x2_t vraddhn_s64(int64x2_t a, int64x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)((a[i] + b[i] + (1LL << 31)) >> 32); return r; }
+__RNQCC_NEON int32x2_t vsubhn_s64(int64x2_t a, int64x2_t b) { int32x2_t r; for (int i = 0; i < 2; i++) r[i] = (int32_t)((a[i] - b[i]) >> 32); return r; }
+__RNQCC_NEON uint32x2_t vqmovun_s64(int64x2_t a) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(a[i] < 0 ? 0 : a[i] > 4294967295LL ? 4294967295LL : a[i]); return r; }
+__RNQCC_NEON uint32x2_t vqshrun_n_s64(int64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = a[i] >> n; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vqrshrun_n_s64(int64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vdup_lane_u32(uint32x2_t v, const int lane) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint32x2_t vdup_laneq_u32(uint32x4_t v, const int lane) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint32x2_t vld1_lane_u32(const uint32_t *p, uint32x2_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_u32(uint32_t *p, uint32x2_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint32x2_t vshl_u32(uint32x2_t a, int32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint32_t)(s >= 32 ? 0 : (uint32_t)a[i] << s) : (uint32_t)(-s >= 32 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint32x2_t vrshr_n_u32(uint32x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint32x2_t vrsra_n_u32(uint32x2_t a, uint32x2_t b, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint32x2_t vsri_n_u32(uint32x2_t a, uint32x2_t b, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 >> n); r[i] = (uint32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint32x2_t vsli_n_u32(uint32x2_t a, uint32x2_t b, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 << n); r[i] = (uint32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint32x2x2_t vtrn_u32(uint32x2_t a, uint32x2_t b) { uint32x2x2_t r; for (int i = 0; i < 2; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint32x2x2_t vzip_u32(uint32x2_t a, uint32x2_t b) { uint32x2x2_t r; for (int i = 0; i < 2; i++) { uint32_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint32_t hi = (i & 1) ? b[1 + i / 2] : a[1 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint32x2x2_t vuzp_u32(uint32x2_t a, uint32x2_t b) { uint32x2x2_t r; for (int i = 0; i < 2; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 2 ? a[e] : b[e - 2]; r.val[1][i] = o < 2 ? a[o] : b[o - 2]; } return r; }
+__RNQCC_NEON uint32x2_t vpadd_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) { int j = 2 * (i % 1); r[i] = (uint32_t)(i < 1 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint32x2x2_t vld2_u32(const uint32_t *p) { uint32x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint32x2x2_t vld2_dup_u32(const uint32_t *p) { uint32x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x2x2_t vld2_lane_u32(const uint32_t *p, uint32x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_u32(uint32_t *p, uint32x2x2_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_u32(uint32_t *p, uint32x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x2x2_t vld1_u32_x2(const uint32_t *p) { uint32x2x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u32_x2(uint32_t *p, uint32x2x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x2x3_t vld3_u32(const uint32_t *p) { uint32x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint32x2x3_t vld3_dup_u32(const uint32_t *p) { uint32x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x2x3_t vld3_lane_u32(const uint32_t *p, uint32x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_u32(uint32_t *p, uint32x2x3_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_u32(uint32_t *p, uint32x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x2x3_t vld1_u32_x3(const uint32_t *p) { uint32x2x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u32_x3(uint32_t *p, uint32x2x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x2x4_t vld4_u32(const uint32_t *p) { uint32x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint32x2x4_t vld4_dup_u32(const uint32_t *p) { uint32x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x2x4_t vld4_lane_u32(const uint32_t *p, uint32x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_u32(uint32_t *p, uint32x2x4_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_u32(uint32_t *p, uint32x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x2x4_t vld1_u32_x4(const uint32_t *p) { uint32x2x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u32_x4(uint32_t *p, uint32x2x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x2_t vabd_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint32x2_t vhadd_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint32x2_t vrhadd_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint32x2_t vhsub_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint32x2_t vqadd_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vqsub_u32(uint32x2_t a, uint32x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x4_t vdupq_lane_u32(uint32x2_t v, const int lane) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint32x4_t vdupq_laneq_u32(uint32x4_t v, const int lane) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint32x4_t vld1q_lane_u32(const uint32_t *p, uint32x4_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_u32(uint32_t *p, uint32x4_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint32x4_t vshlq_u32(uint32x4_t a, int32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint32_t)(s >= 32 ? 0 : (uint32_t)a[i] << s) : (uint32_t)(-s >= 32 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint32x4_t vrshrq_n_u32(uint32x4_t a, const int n) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint32x4_t vrsraq_n_u32(uint32x4_t a, uint32x4_t b, const int n) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint32x4_t vsriq_n_u32(uint32x4_t a, uint32x4_t b, const int n) { uint32x4_t r; for (int i = 0; i < 4; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 >> n); r[i] = (uint32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint32x4_t vsliq_n_u32(uint32x4_t a, uint32x4_t b, const int n) { uint32x4_t r; for (int i = 0; i < 4; i++) { uint32_t m = (uint32_t)((uint32_t)~(uint32_t)0 << n); r[i] = (uint32_t)(((uint32_t)a[i] & ~m) | ((uint32_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint32x4x2_t vtrnq_u32(uint32x4_t a, uint32x4_t b) { uint32x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint32x4x2_t vzipq_u32(uint32x4_t a, uint32x4_t b) { uint32x4x2_t r; for (int i = 0; i < 4; i++) { uint32_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint32_t hi = (i & 1) ? b[2 + i / 2] : a[2 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint32x4x2_t vuzpq_u32(uint32x4_t a, uint32x4_t b) { uint32x4x2_t r; for (int i = 0; i < 4; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 4 ? a[e] : b[e - 4]; r.val[1][i] = o < 4 ? a[o] : b[o - 4]; } return r; }
+__RNQCC_NEON uint32x4_t vpaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { int j = 2 * (i % 2); r[i] = (uint32_t)(i < 2 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint32x4x2_t vld2q_u32(const uint32_t *p) { uint32x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint32x4x2_t vld2q_dup_u32(const uint32_t *p) { uint32x4x2_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x4x2_t vld2q_lane_u32(const uint32_t *p, uint32x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_u32(uint32_t *p, uint32x4x2_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_u32(uint32_t *p, uint32x4x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x4x2_t vld1q_u32_x2(const uint32_t *p) { uint32x4x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u32_x2(uint32_t *p, uint32x4x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x4x3_t vld3q_u32(const uint32_t *p) { uint32x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint32x4x3_t vld3q_dup_u32(const uint32_t *p) { uint32x4x3_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x4x3_t vld3q_lane_u32(const uint32_t *p, uint32x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_u32(uint32_t *p, uint32x4x3_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_u32(uint32_t *p, uint32x4x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x4x3_t vld1q_u32_x3(const uint32_t *p) { uint32x4x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u32_x3(uint32_t *p, uint32x4x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x4x4_t vld4q_u32(const uint32_t *p) { uint32x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint32x4x4_t vld4q_dup_u32(const uint32_t *p) { uint32x4x4_t r; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint32x4x4_t vld4q_lane_u32(const uint32_t *p, uint32x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_u32(uint32_t *p, uint32x4x4_t v) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_u32(uint32_t *p, uint32x4x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint32x4x4_t vld1q_u32_x4(const uint32_t *p) { uint32x4x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u32_x4(uint32_t *p, uint32x4x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint32x4_t vabdq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint32_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint32x4_t vhaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(((long long)a[i] + b[i]) >> 1); return r; }
+__RNQCC_NEON uint32x4_t vrhaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(((long long)a[i] + b[i] + 1) >> 1); return r; }
+__RNQCC_NEON uint32x4_t vhsubq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)(((long long)a[i] - b[i]) >> 1); return r; }
+__RNQCC_NEON uint32x4_t vqaddq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] + b[i]; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x4_t vqsubq_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r; for (int i = 0; i < 4; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vcreate_u32(uint64_t a) { uint32x2_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON uint64x2_t vmovl_u32(uint32x2_t a) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = a[i]; return r; }
+__RNQCC_NEON uint64x2_t vshll_n_u32(uint32x2_t a, const int n) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] << n); return r; }
+__RNQCC_NEON uint64x2_t vaddl_u32(uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] + (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vsubl_u32(uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] - (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vmull_u32(uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] * (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vmull_n_u32(uint32x2_t a, uint32_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] * (uint64_t)b); return r; }
+__RNQCC_NEON uint64x2_t vabdl_u32(uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) { long long x = (long long)a[i] - b[i]; r[i] = (uint64_t)(x < 0 ? -x : x); } return r; }
+__RNQCC_NEON uint64x2_t vaddw_u32(uint64x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(a[i] + (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vsubw_u32(uint64x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(a[i] - (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vmlal_u32(uint64x2_t acc, uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] + (uint64_t)a[i] * (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vmlal_n_u32(uint64x2_t acc, uint32x2_t a, uint32_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] + (uint64_t)a[i] * (uint64_t)b); return r; }
+__RNQCC_NEON uint64x2_t vmlal_lane_u32(uint64x2_t acc, uint32x2_t a, uint32x2_t v, const int lane) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] + (uint64_t)a[i] * (uint64_t)v[lane]); return r; }
+__RNQCC_NEON uint64x2_t vmlsl_u32(uint64x2_t acc, uint32x2_t a, uint32x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] - (uint64_t)a[i] * (uint64_t)b[i]); return r; }
+__RNQCC_NEON uint64x2_t vmlsl_n_u32(uint64x2_t acc, uint32x2_t a, uint32_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] - (uint64_t)a[i] * (uint64_t)b); return r; }
+__RNQCC_NEON uint64x2_t vmlsl_lane_u32(uint64x2_t acc, uint32x2_t a, uint32x2_t v, const int lane) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(acc[i] - (uint64_t)a[i] * (uint64_t)v[lane]); return r; }
+__RNQCC_NEON uint64x2_t vmull_lane_u32(uint32x2_t a, uint32x2_t v, const int lane) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((uint64_t)a[i] * (uint64_t)v[lane]); return r; }
+__RNQCC_NEON uint32x2_t vmovn_u64(uint64x2_t a) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)a[i]; return r; }
+__RNQCC_NEON uint32x2_t vqmovn_u64(uint64x2_t a) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(a[i] < 0 ? 0 : a[i] > 4294967295LL ? 4294967295LL : a[i]); return r; }
+__RNQCC_NEON uint32x2_t vshrn_n_u64(uint64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)(a[i] >> n); return r; }
+__RNQCC_NEON uint32x2_t vrshrn_n_u64(uint64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint32x2_t vqshrn_n_u64(uint64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = a[i] >> n; r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vqrshrn_n_u64(uint64x2_t a, const int n) { uint32x2_t r; for (int i = 0; i < 2; i++) { long long x = ((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); r[i] = (uint32_t)(x < 0 ? 0 : x > 4294967295LL ? 4294967295LL : x); } return r; }
+__RNQCC_NEON uint32x2_t vaddhn_u64(uint64x2_t a, uint64x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)((a[i] + b[i]) >> 32); return r; }
+__RNQCC_NEON uint32x2_t vraddhn_u64(uint64x2_t a, uint64x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)((a[i] + b[i] + (1LL << 31)) >> 32); return r; }
+__RNQCC_NEON uint32x2_t vsubhn_u64(uint64x2_t a, uint64x2_t b) { uint32x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint32_t)((a[i] - b[i]) >> 32); return r; }
+__RNQCC_NEON int64x1_t vdup_lane_s64(int64x1_t v, const int lane) { int64x1_t r; for (int i = 0; i < 1; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int64x1_t vdup_laneq_s64(int64x2_t v, const int lane) { int64x1_t r; for (int i = 0; i < 1; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int64x1_t vld1_lane_s64(const int64_t *p, int64x1_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_s64(int64_t *p, int64x1_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int64x1_t vshl_s64(int64x1_t a, int64x1_t b) { int64x1_t r; for (int i = 0; i < 1; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int64_t)(s >= 64 ? 0 : (uint64_t)a[i] << s) : (int64_t)(-s >= 64 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int64x1_t vrshr_n_s64(int64x1_t a, const int n) { int64x1_t r; for (int i = 0; i < 1; i++) r[i] = (int64_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int64x1_t vrsra_n_s64(int64x1_t a, int64x1_t b, const int n) { int64x1_t r; for (int i = 0; i < 1; i++) r[i] = (int64_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int64x1_t vsri_n_s64(int64x1_t a, int64x1_t b, const int n) { int64x1_t r; for (int i = 0; i < 1; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 >> n); r[i] = (int64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int64x1_t vsli_n_s64(int64x1_t a, int64x1_t b, const int n) { int64x1_t r; for (int i = 0; i < 1; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 << n); r[i] = (int64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] << n)); } return r; }
+__RNQCC_NEON int64x1x2_t vtrn_s64(int64x1_t a, int64x1_t b) { int64x1x2_t r; for (int i = 0; i < 1; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int64x1x2_t vzip_s64(int64x1_t a, int64x1_t b) { int64x1x2_t r; for (int i = 0; i < 1; i++) { int64_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int64_t hi = (i & 1) ? b[0 + i / 2] : a[0 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int64x1x2_t vuzp_s64(int64x1_t a, int64x1_t b) { int64x1x2_t r; for (int i = 0; i < 1; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 1 ? a[e] : b[e - 1]; r.val[1][i] = o < 1 ? a[o] : b[o - 1]; } return r; }
+__RNQCC_NEON int64x1_t vpadd_s64(int64x1_t a, int64x1_t b) { return a; }
+__RNQCC_NEON int64x1x2_t vld2_s64(const int64_t *p) { int64x1x2_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int64x1x2_t vld2_dup_s64(const int64_t *p) { int64x1x2_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x1x2_t vld2_lane_s64(const int64_t *p, int64x1x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_s64(int64_t *p, int64x1x2_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_s64(int64_t *p, int64x1x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x1x2_t vld1_s64_x2(const int64_t *p) { int64x1x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s64_x2(int64_t *p, int64x1x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x1x3_t vld3_s64(const int64_t *p) { int64x1x3_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int64x1x3_t vld3_dup_s64(const int64_t *p) { int64x1x3_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x1x3_t vld3_lane_s64(const int64_t *p, int64x1x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_s64(int64_t *p, int64x1x3_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_s64(int64_t *p, int64x1x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x1x3_t vld1_s64_x3(const int64_t *p) { int64x1x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s64_x3(int64_t *p, int64x1x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x1x4_t vld4_s64(const int64_t *p) { int64x1x4_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int64x1x4_t vld4_dup_s64(const int64_t *p) { int64x1x4_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x1x4_t vld4_lane_s64(const int64_t *p, int64x1x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_s64(int64_t *p, int64x1x4_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_s64(int64_t *p, int64x1x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x1x4_t vld1_s64_x4(const int64_t *p) { int64x1x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_s64_x4(int64_t *p, int64x1x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x2_t vdupq_lane_s64(int64x1_t v, const int lane) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int64x2_t vdupq_laneq_s64(int64x2_t v, const int lane) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON int64x2_t vld1q_lane_s64(const int64_t *p, int64x2_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_s64(int64_t *p, int64x2_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON int64x2_t vshlq_s64(int64x2_t a, int64x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (int64_t)(s >= 64 ? 0 : (uint64_t)a[i] << s) : (int64_t)(-s >= 64 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON int64x2_t vrshrq_n_s64(int64x2_t a, const int n) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int64x2_t vrsraq_n_s64(int64x2_t a, int64x2_t b, const int n) { int64x2_t r; for (int i = 0; i < 2; i++) r[i] = (int64_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON int64x2_t vsriq_n_s64(int64x2_t a, int64x2_t b, const int n) { int64x2_t r; for (int i = 0; i < 2; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 >> n); r[i] = (int64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] >> n)); } return r; }
+__RNQCC_NEON int64x2_t vsliq_n_s64(int64x2_t a, int64x2_t b, const int n) { int64x2_t r; for (int i = 0; i < 2; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 << n); r[i] = (int64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] << n)); } return r; }
+__RNQCC_NEON int64x2x2_t vtrnq_s64(int64x2_t a, int64x2_t b) { int64x2x2_t r; for (int i = 0; i < 2; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON int64x2x2_t vzipq_s64(int64x2_t a, int64x2_t b) { int64x2x2_t r; for (int i = 0; i < 2; i++) { int64_t lo = (i & 1) ? b[i / 2] : a[i / 2]; int64_t hi = (i & 1) ? b[1 + i / 2] : a[1 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON int64x2x2_t vuzpq_s64(int64x2_t a, int64x2_t b) { int64x2x2_t r; for (int i = 0; i < 2; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 2 ? a[e] : b[e - 2]; r.val[1][i] = o < 2 ? a[o] : b[o - 2]; } return r; }
+__RNQCC_NEON int64x2_t vpaddq_s64(int64x2_t a, int64x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) { int j = 2 * (i % 1); r[i] = (int64_t)(i < 1 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON int64x2x2_t vld2q_s64(const int64_t *p) { int64x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON int64x2x2_t vld2q_dup_s64(const int64_t *p) { int64x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x2x2_t vld2q_lane_s64(const int64_t *p, int64x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_s64(int64_t *p, int64x2x2_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_s64(int64_t *p, int64x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x2x2_t vld1q_s64_x2(const int64_t *p) { int64x2x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s64_x2(int64_t *p, int64x2x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x2x3_t vld3q_s64(const int64_t *p) { int64x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON int64x2x3_t vld3q_dup_s64(const int64_t *p) { int64x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x2x3_t vld3q_lane_s64(const int64_t *p, int64x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_s64(int64_t *p, int64x2x3_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_s64(int64_t *p, int64x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x2x3_t vld1q_s64_x3(const int64_t *p) { int64x2x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s64_x3(int64_t *p, int64x2x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x2x4_t vld4q_s64(const int64_t *p) { int64x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON int64x2x4_t vld4q_dup_s64(const int64_t *p) { int64x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON int64x2x4_t vld4q_lane_s64(const int64_t *p, int64x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_s64(int64_t *p, int64x2x4_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_s64(int64_t *p, int64x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON int64x2x4_t vld1q_s64_x4(const int64_t *p) { int64x2x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_s64_x4(int64_t *p, int64x2x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON int64x1_t vcreate_s64(uint64_t a) { int64x1_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON uint64x1_t vdup_lane_u64(uint64x1_t v, const int lane) { uint64x1_t r; for (int i = 0; i < 1; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint64x1_t vdup_laneq_u64(uint64x2_t v, const int lane) { uint64x1_t r; for (int i = 0; i < 1; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint64x1_t vld1_lane_u64(const uint64_t *p, uint64x1_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1_lane_u64(uint64_t *p, uint64x1_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint64x1_t vshl_u64(uint64x1_t a, int64x1_t b) { uint64x1_t r; for (int i = 0; i < 1; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint64_t)(s >= 64 ? 0 : (uint64_t)a[i] << s) : (uint64_t)(-s >= 64 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint64x1_t vrshr_n_u64(uint64x1_t a, const int n) { uint64x1_t r; for (int i = 0; i < 1; i++) r[i] = (uint64_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint64x1_t vrsra_n_u64(uint64x1_t a, uint64x1_t b, const int n) { uint64x1_t r; for (int i = 0; i < 1; i++) r[i] = (uint64_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint64x1_t vsri_n_u64(uint64x1_t a, uint64x1_t b, const int n) { uint64x1_t r; for (int i = 0; i < 1; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 >> n); r[i] = (uint64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint64x1_t vsli_n_u64(uint64x1_t a, uint64x1_t b, const int n) { uint64x1_t r; for (int i = 0; i < 1; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 << n); r[i] = (uint64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint64x1x2_t vtrn_u64(uint64x1_t a, uint64x1_t b) { uint64x1x2_t r; for (int i = 0; i < 1; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint64x1x2_t vzip_u64(uint64x1_t a, uint64x1_t b) { uint64x1x2_t r; for (int i = 0; i < 1; i++) { uint64_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint64_t hi = (i & 1) ? b[0 + i / 2] : a[0 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint64x1x2_t vuzp_u64(uint64x1_t a, uint64x1_t b) { uint64x1x2_t r; for (int i = 0; i < 1; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 1 ? a[e] : b[e - 1]; r.val[1][i] = o < 1 ? a[o] : b[o - 1]; } return r; }
+__RNQCC_NEON uint64x1_t vpadd_u64(uint64x1_t a, uint64x1_t b) { return a; }
+__RNQCC_NEON uint64x1x2_t vld2_u64(const uint64_t *p) { uint64x1x2_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint64x1x2_t vld2_dup_u64(const uint64_t *p) { uint64x1x2_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x1x2_t vld2_lane_u64(const uint64_t *p, uint64x1x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2_u64(uint64_t *p, uint64x1x2_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2_lane_u64(uint64_t *p, uint64x1x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x1x2_t vld1_u64_x2(const uint64_t *p) { uint64x1x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u64_x2(uint64_t *p, uint64x1x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x1x3_t vld3_u64(const uint64_t *p) { uint64x1x3_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint64x1x3_t vld3_dup_u64(const uint64_t *p) { uint64x1x3_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x1x3_t vld3_lane_u64(const uint64_t *p, uint64x1x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3_u64(uint64_t *p, uint64x1x3_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3_lane_u64(uint64_t *p, uint64x1x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x1x3_t vld1_u64_x3(const uint64_t *p) { uint64x1x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u64_x3(uint64_t *p, uint64x1x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x1x4_t vld4_u64(const uint64_t *p) { uint64x1x4_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint64x1x4_t vld4_dup_u64(const uint64_t *p) { uint64x1x4_t r; for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x1x4_t vld4_lane_u64(const uint64_t *p, uint64x1x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4_u64(uint64_t *p, uint64x1x4_t v) { for (int i = 0; i < 1; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4_lane_u64(uint64_t *p, uint64x1x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x1x4_t vld1_u64_x4(const uint64_t *p) { uint64x1x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1_u64_x4(uint64_t *p, uint64x1x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x2_t vdupq_lane_u64(uint64x1_t v, const int lane) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint64x2_t vdupq_laneq_u64(uint64x2_t v, const int lane) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = v[lane]; return r; }
+__RNQCC_NEON uint64x2_t vld1q_lane_u64(const uint64_t *p, uint64x2_t v, const int lane) { v[lane] = *p; return v; }
+__RNQCC_NEON void vst1q_lane_u64(uint64_t *p, uint64x2_t v, const int lane) { *p = v[lane]; }
+__RNQCC_NEON uint64x2_t vshlq_u64(uint64x2_t a, int64x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) { int s = (signed char)b[i]; r[i] = s >= 0 ? (uint64_t)(s >= 64 ? 0 : (uint64_t)a[i] << s) : (uint64_t)(-s >= 64 ? (a[i] < 0 ? -1 : 0) : a[i] >> -s); } return r; }
+__RNQCC_NEON uint64x2_t vrshrq_n_u64(uint64x2_t a, const int n) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)((a[i] >> n) + ((a[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint64x2_t vrsraq_n_u64(uint64x2_t a, uint64x2_t b, const int n) { uint64x2_t r; for (int i = 0; i < 2; i++) r[i] = (uint64_t)(a[i] + (b[i] >> n) + ((b[i] >> (n - 1)) & 1)); return r; }
+__RNQCC_NEON uint64x2_t vsriq_n_u64(uint64x2_t a, uint64x2_t b, const int n) { uint64x2_t r; for (int i = 0; i < 2; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 >> n); r[i] = (uint64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] >> n)); } return r; }
+__RNQCC_NEON uint64x2_t vsliq_n_u64(uint64x2_t a, uint64x2_t b, const int n) { uint64x2_t r; for (int i = 0; i < 2; i++) { uint64_t m = (uint64_t)((uint64_t)~(uint64_t)0 << n); r[i] = (uint64_t)(((uint64_t)a[i] & ~m) | ((uint64_t)b[i] << n)); } return r; }
+__RNQCC_NEON uint64x2x2_t vtrnq_u64(uint64x2_t a, uint64x2_t b) { uint64x2x2_t r; for (int i = 0; i < 2; i += 2) { r.val[0][i] = a[i]; r.val[0][i + 1] = b[i]; r.val[1][i] = a[i + 1]; r.val[1][i + 1] = b[i + 1]; } return r; }
+__RNQCC_NEON uint64x2x2_t vzipq_u64(uint64x2_t a, uint64x2_t b) { uint64x2x2_t r; for (int i = 0; i < 2; i++) { uint64_t lo = (i & 1) ? b[i / 2] : a[i / 2]; uint64_t hi = (i & 1) ? b[1 + i / 2] : a[1 + i / 2]; r.val[0][i] = lo; r.val[1][i] = hi; } return r; }
+__RNQCC_NEON uint64x2x2_t vuzpq_u64(uint64x2_t a, uint64x2_t b) { uint64x2x2_t r; for (int i = 0; i < 2; i++) { int e = 2 * i, o = 2 * i + 1; r.val[0][i] = e < 2 ? a[e] : b[e - 2]; r.val[1][i] = o < 2 ? a[o] : b[o - 2]; } return r; }
+__RNQCC_NEON uint64x2_t vpaddq_u64(uint64x2_t a, uint64x2_t b) { uint64x2_t r; for (int i = 0; i < 2; i++) { int j = 2 * (i % 1); r[i] = (uint64_t)(i < 1 ? a[j] + a[j + 1] : b[j] + b[j + 1]); } return r; }
+__RNQCC_NEON uint64x2x2_t vld2q_u64(const uint64_t *p) { uint64x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[i * 2 + j]; return r; }
+__RNQCC_NEON uint64x2x2_t vld2q_dup_u64(const uint64_t *p) { uint64x2x2_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x2x2_t vld2q_lane_u64(const uint64_t *p, uint64x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst2q_u64(uint64_t *p, uint64x2x2_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) p[i * 2 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst2q_lane_u64(uint64_t *p, uint64x2x2_t v, const int lane) { for (int j = 0; j < 2; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x2x2_t vld1q_u64_x2(const uint64_t *p) { uint64x2x2_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u64_x2(uint64_t *p, uint64x2x2_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x2x3_t vld3q_u64(const uint64_t *p) { uint64x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[i * 3 + j]; return r; }
+__RNQCC_NEON uint64x2x3_t vld3q_dup_u64(const uint64_t *p) { uint64x2x3_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x2x3_t vld3q_lane_u64(const uint64_t *p, uint64x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst3q_u64(uint64_t *p, uint64x2x3_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++) p[i * 3 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst3q_lane_u64(uint64_t *p, uint64x2x3_t v, const int lane) { for (int j = 0; j < 3; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x2x3_t vld1q_u64_x3(const uint64_t *p) { uint64x2x3_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u64_x3(uint64_t *p, uint64x2x3_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x2x4_t vld4q_u64(const uint64_t *p) { uint64x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[i * 4 + j]; return r; }
+__RNQCC_NEON uint64x2x4_t vld4q_dup_u64(const uint64_t *p) { uint64x2x4_t r; for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) r.val[j][i] = p[j]; return r; }
+__RNQCC_NEON uint64x2x4_t vld4q_lane_u64(const uint64_t *p, uint64x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) v.val[j][lane] = p[j]; return v; }
+__RNQCC_NEON void vst4q_u64(uint64_t *p, uint64x2x4_t v) { for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) p[i * 4 + j] = v.val[j][i]; }
+__RNQCC_NEON void vst4q_lane_u64(uint64_t *p, uint64x2x4_t v, const int lane) { for (int j = 0; j < 4; j++) p[j] = v.val[j][lane]; }
+__RNQCC_NEON uint64x2x4_t vld1q_u64_x4(const uint64_t *p) { uint64x2x4_t r; memcpy(&r, p, sizeof r); return r; }
+__RNQCC_NEON void vst1q_u64_x4(uint64_t *p, uint64x2x4_t v) { memcpy(p, &v, sizeof v); }
+__RNQCC_NEON uint64x1_t vcreate_u64(uint64_t a) { uint64x1_t r; memcpy(&r, &a, sizeof r); return r; }
+__RNQCC_NEON uint8_t vqrshrnh_n_u16(uint16_t a, const int n) { unsigned x = (a >> n) + ((a >> (n - 1)) & 1); return (uint8_t)(x > 255 ? 255 : x); }
+__RNQCC_NEON uint8x8_t vtbl1_u8(uint8x8_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 8 ? t[idx[i]] : 0; return r; }
+__RNQCC_NEON uint8x8_t vtbl2_u8(uint8x8x2_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 16 ? t.val[idx[i] / 8][idx[i] % 8] : 0; return r; }
+__RNQCC_NEON uint8x16_t vqtbl2q_u8(uint8x16x2_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 32 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON uint8x8_t vqtbl2_u8(uint8x16x2_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 32 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON uint8x8_t vtbl3_u8(uint8x8x3_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 24 ? t.val[idx[i] / 8][idx[i] % 8] : 0; return r; }
+__RNQCC_NEON uint8x16_t vqtbl3q_u8(uint8x16x3_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 48 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON uint8x8_t vqtbl3_u8(uint8x16x3_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 48 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON uint8x8_t vtbl4_u8(uint8x8x4_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 32 ? t.val[idx[i] / 8][idx[i] % 8] : 0; return r; }
+__RNQCC_NEON uint8x16_t vqtbl4q_u8(uint8x16x4_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 64 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON uint8x8_t vqtbl4_u8(uint8x16x4_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 64 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
 __RNQCC_NEON uint8x16_t vqtbl1q_u8(uint8x16_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }
 __RNQCC_NEON int8x16_t vqtbl1q_s8(int8x16_t t, uint8x16_t idx) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }
 __RNQCC_NEON uint8x8_t vqtbl1_u8(uint8x16_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }

@@ -26817,6 +26817,40 @@ fn stores_through_address_of_struct_pointer_array_element() {
 }
 
 #[test]
+fn stores_into_vectors_held_in_arrays_and_structs() {
+    // `r.val[j][i] = x` used to write into a temporary copy of the vector.
+    let source = "typedef unsigned char v8 __attribute__((vector_size(8)));\n\
+        typedef struct { v8 val[2]; } v8x2;\n\
+        static v8x2 make(void) { v8x2 r; for (int i = 0; i < 8; i++) { r.val[0][i] = i; r.val[1][i] = 10 + i; } return r; }\n\
+        static int get(v8x2 t, int j, int i) { return t.val[j][i]; }\n\
+        int main(void) {\n\
+            v8x2 r = make();\n\
+            v8 arr[2]; arr[1][3] = 42;\n\
+            v8x2 *p = &r; p->val[1][2] = 99; (*p).val[0][0] += 5;\n\
+            return r.val[0][3] == 3 && r.val[1][7] == 17 && arr[1][3] == 42 && get(r, 1, 2) == 99 && r.val[0][0] == 5 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(compile_and_run("vector-elem-store", source, &[]), Some(0));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_shim_structured_and_widening_intrinsics() {
+    let source = "#include <arm_neon.h>\n\
+        int main(void) {\n\
+            uint8_t b[32]; for (int i = 0; i < 32; i++) b[i] = (uint8_t)(i * 9);\n\
+            uint8x8x4_t v = vld4_u8(b);\n\
+            uint8x8x2_t z = vzip_u8(v.val[0], v.val[1]);\n\
+            uint16x8_t w = vaddl_u8(v.val[2], v.val[3]);\n\
+            int16x8_t s = vqaddq_s16(vdupq_n_s16(32000), vdupq_n_s16(1000));\n\
+            uint8x8_t n = vqmovun_s16(vdupq_n_s16(-5));\n\
+            uint8_t out[32]; vst4_u8(out, v);\n\
+            return v.val[1][2] == 81 && z.val[0][1] == 9 && vgetq_lane_u16(w, 1) == 54 + 63\n\
+                && vgetq_lane_s16(s, 0) == 32767 && vget_lane_u8(n, 0) == 0 && out[31] == 279 % 256 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(compile_and_run("neon-shim-ext", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

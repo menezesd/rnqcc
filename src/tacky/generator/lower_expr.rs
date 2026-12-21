@@ -4322,6 +4322,36 @@ impl TackyGen {
         arr: Exp,
         idx: Exp,
     ) -> TackyResult<(TackyVal, CType, FullType)> {
+        // `arr[j][i]` / `s.val[j][i]` on a vector stored in memory: index
+        // from the vector's own address. Evaluating it as a value would copy
+        // it, and stores through the copy would be lost.
+        if matches!(
+            arr,
+            Exp::Subscript(_, _)
+                | Exp::Dot(_, _)
+                | Exp::Arrow(_, _)
+                | Exp::Unary(UnaryOp::Deref, _)
+        ) {
+            if let FullType::Vector { elem, .. } = self.typeof_exp(&arr) {
+                let elem_full = elem.as_ref().clone();
+                let elem_type = elem_full.to_ctype();
+                let (base, _) = self.emit_exp(Exp::Unary(UnaryOp::AddrOf, Box::new(arr)))?;
+                let (index, index_type) = self.emit_exp(idx)?;
+                let index = self.convert_to(index, index_type, CType::Long);
+                let scale = elem_full
+                    .checked_byte_size_with(&self.struct_defs)
+                    .and_then(|size| i64::try_from(size).ok())
+                    .ok_or_else(|| "vector subscript element size is too large".to_string())?;
+                let ptr = self.fresh_tmp_full(&FullType::Pointer(Box::new(elem_full.clone())));
+                self.emit(TackyInstr::AddPtr {
+                    ptr: base,
+                    index,
+                    scale,
+                    dst: ptr.clone(),
+                });
+                return Ok((ptr, elem_type, elem_full));
+            }
+        }
         let (first_val, first_type) = self.emit_exp(arr)?;
         let (second_val, second_type) = self.emit_exp(idx)?;
 

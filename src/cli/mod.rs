@@ -22,11 +22,12 @@ pub fn extension(filename: &str) -> &str {
 }
 
 pub fn input_kind(filename: &str, language: Option<&str>) -> Result<InputKind, String> {
-    if let Some(language) = language {
-        if language != "c" {
-            return Err(format!("unsupported language for -x: {}", language));
-        }
-        return Ok(InputKind::CSource);
+    match language {
+        Some("c" | "c-header") => return Ok(InputKind::CSource),
+        Some("cpp-output") => return Ok(InputKind::PreprocessedC),
+        Some("assembler" | "assembler-with-cpp") => return Ok(InputKind::Assembly),
+        Some("none") | None => {}
+        Some(language) => return Err(format!("unsupported language for -x: {}", language)),
     }
     if filename == "-" {
         return Err("reading from stdin requires -x c".to_string());
@@ -2583,6 +2584,21 @@ pub fn real_main() -> Result<(), String> {
         .collect();
     let output = matches.get_one::<String>("output").map(String::as_str);
     let language = matches.get_one::<String>("language").map(String::as_str);
+    // `cc -c header.h -o header.h.gch` builds a GCC precompiled header. rnqcc
+    // has no PCH format; leave no file behind so `-include header.h` falls
+    // back to the header text (a stale non-PCH .gch would be rejected by the
+    // external preprocessor).
+    if stage == Stage::Object
+        && output.is_some_and(|path| path.ends_with(".gch") || path.ends_with(".pch"))
+        && src_files
+            .iter()
+            .all(|src| language == Some("c-header") || (language.is_none() && src.ends_with(".h")))
+    {
+        if let Some(path) = output {
+            let _ = std::fs::remove_file(path);
+        }
+        return Ok(());
+    }
     let sysroot = matches
         .get_one::<String>("sysroot")
         .map(String::as_str)

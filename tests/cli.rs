@@ -26337,6 +26337,54 @@ fn conditional_with_null_arm_takes_the_pointer_arm_type() {
 }
 
 #[test]
+fn header_precompile_requests_leave_no_pch_and_accept_more_languages() {
+    let dir = TempPath::new("pch-dir", "d");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let header = dir.path().join("pre.h");
+    let gch = dir.path().join("pre.h.gch");
+    std::fs::write(&header, "#define PRE_OK 1\n").unwrap();
+    std::fs::write(&gch, "stale").unwrap();
+    let status = Command::new(rnqcc())
+        .arg("-c")
+        .arg(&header)
+        .arg("-o")
+        .arg(&gch)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !gch.exists(),
+        "a non-PCH .gch would be rejected by the host preprocessor"
+    );
+
+    let asm = dir.path().join("five.asm");
+    let object = dir.path().join("five.o");
+    let asm_text = "	.globl five_symbol
+five_symbol:
+	ret
+";
+    std::fs::write(&asm, asm_text).unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-c", "-x", "assembler"])
+        .arg(&asm)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(object.exists());
+}
+
+#[test]
+fn builtin_available_is_true_for_the_host() {
+    let source = "int main(void) {\n\
+            if (__builtin_available(macOS 10.9, iOS 7, *)) return 0;\n\
+            return 1;\n\
+        }\n";
+    assert_eq!(compile_and_run("builtin-available", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

@@ -3100,6 +3100,21 @@ impl Parser {
                             );
                         return Ok(Exp::Constant(compatible as i64));
                     }
+                    if name == "__builtin_available" {
+                        // Clang's `__builtin_available(macOS 15.4, iOS 18.4, *)`.
+                        // rnqcc compiles for the host it runs on, so treat the
+                        // listed platform versions as available.
+                        let mut depth = 0usize;
+                        loop {
+                            match self.advance()? {
+                                Token::OpenParen => depth += 1,
+                                Token::CloseParen if depth == 0 => break,
+                                Token::CloseParen => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        return Ok(Exp::Constant(1));
+                    }
                     if name == "__builtin_offsetof" {
                         let full_type = self.parse_type_name_full()?;
                         self.expect_token(Token::Comma)?;

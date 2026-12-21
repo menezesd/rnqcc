@@ -365,6 +365,10 @@ pub struct TackyGen {
     /// Struct definitions
     struct_defs: IndexMap<String, StructDef>,
     transparent_unions: IndexMap<String, FullType>,
+    /// Every member type of each transparent union; an argument of any of
+    /// them may be passed where the union (lowered as its first member) is
+    /// expected.
+    transparent_union_members: IndexMap<String, Vec<FullType>>,
     nested_functions: Vec<TackyFunction>,
     instrument_functions: bool,
     permissive: bool,
@@ -429,6 +433,7 @@ impl TackyGen {
             array_sizes: IndexMap::new(),
             struct_defs: IndexMap::new(),
             transparent_unions: IndexMap::new(),
+            transparent_union_members: IndexMap::new(),
             nested_functions: Vec::new(),
             instrument_functions: false,
             permissive: false,
@@ -2081,7 +2086,13 @@ impl TackyGen {
         src: &FullType,
         context: &str,
     ) -> TackyResult<()> {
-        if !self.compatible_full_types(dst, src) {
+        let transparent_member = self.transparent_union_members.values().any(|members| {
+            members.first() == Some(dst)
+                && members
+                    .iter()
+                    .any(|member| self.compatible_full_types(member, src))
+        });
+        if !transparent_member && !self.compatible_full_types(dst, src) {
             return Err(format!(
                 "incompatible types in {}: cannot convert {:?} to {:?}",
                 context, src, dst
@@ -5776,6 +5787,13 @@ pub fn generate_with_target_options_and_warnings(
                     if let Some(member) = sd.members.first() {
                         gen.transparent_unions
                             .insert(sd.tag.clone(), member.member_full_type.clone());
+                        gen.transparent_union_members.insert(
+                            sd.tag.clone(),
+                            sd.members
+                                .iter()
+                                .map(|m| m.member_full_type.clone())
+                                .collect(),
+                        );
                     }
                 }
                 let def = StructDef::from_declaration(sd, &gen.struct_defs)?;

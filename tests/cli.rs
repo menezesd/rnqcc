@@ -26508,6 +26508,30 @@ fn positional_initializers_address_anonymous_members_as_a_whole() {
 }
 
 #[test]
+fn address_constants_cast_to_integers_and_transparent_union_members() {
+    let source = "#include <stdint.h>\n\
+        #include <string.h>\n\
+        static int target_int = 5;\n\
+        struct opt { const char *name; intptr_t defval; long other; };\n\
+        static struct opt opts[] = { { \"a\", (intptr_t)\"all\", 0 }, { \"b\", (intptr_t)&target_int, (long)&target_int } };\n\
+        static intptr_t lone = (intptr_t)\"xyz\";\n\
+        struct a { int x; }; struct b { int y; };\n\
+        typedef union { struct a *pa; struct b *pb; } any_t __attribute__((__transparent_union__));\n\
+        static int first(any_t value) { return value.pa->x; }\n\
+        int main(void) {\n\
+            struct b bv = { 7 };\n\
+            if (strcmp((const char *)opts[0].defval, \"all\") != 0) return 1;\n\
+            if (*(int *)opts[1].defval != 5 || *(int *)opts[1].other != 5) return 2;\n\
+            if (((const char *)lone)[1] != 'y') return 3;\n\
+            return first(&bv) == 7 ? 0 : 4;\n\
+        }\n";
+    assert_eq!(
+        compile_and_run("address-constant-cast", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

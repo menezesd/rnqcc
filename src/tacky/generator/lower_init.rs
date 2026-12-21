@@ -1814,6 +1814,25 @@ impl TackyGen {
                     )?;
                 }
             }
+            // `(intptr_t)"str"` / `(long)&object`: an address constant cast to a
+            // pointer-sized integer is a relocatable static initializer in
+            // GCC and Clang (git's OPT_* tables).
+            (FullType::Scalar(ctype), Exp::Cast(cast_type, _, inner))
+                if ctype.size() == 8
+                    && !ctype.is_floating()
+                    && cast_type.size() == 8
+                    && !cast_type.is_floating()
+                    && (matches!(inner.as_ref(), Exp::StringLiteral(_))
+                        || self.static_pointer_initializer(inner).is_some()) =>
+            {
+                let pointer = match inner.as_ref() {
+                    Exp::StringLiteral(s) => StaticInit::PointerInit(self.make_string_constant(s)),
+                    _ => self
+                        .static_pointer_initializer(inner)
+                        .ok_or_else(|| non_constant_static_initializer(init))?,
+                };
+                builder.put(base_offset, pointer)?;
+            }
             (FullType::Pointer(_), Exp::StringLiteral(s)) => {
                 self.assert_pointer_initializer_assignable(base_ft, init)?;
                 let label = self.make_string_constant(s);
@@ -3139,6 +3158,13 @@ impl TackyGen {
                         if let Some(member) = sd.members.first() {
                             self.transparent_unions
                                 .insert(sd.tag.clone(), member.member_full_type.clone());
+                            self.transparent_union_members.insert(
+                                sd.tag.clone(),
+                                sd.members
+                                    .iter()
+                                    .map(|m| m.member_full_type.clone())
+                                    .collect(),
+                            );
                         }
                     }
                     let def = StructDef::from_declaration(&sd, &self.struct_defs)?;

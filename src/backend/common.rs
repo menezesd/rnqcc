@@ -514,60 +514,6 @@ pub fn parse_inline_asm_template<'a>(
     Ok(pieces)
 }
 
-#[cfg(test)]
-mod inline_asm_template_tests {
-    use super::*;
-
-    #[test]
-    fn parses_operands_modifiers_names_and_escapes() {
-        let names = vec![None, Some("acc".to_string())];
-        let pieces = parse_inline_asm_template("add %w0, %[acc], #1 // 100%% %=", &names).unwrap();
-        assert_eq!(
-            pieces,
-            vec![
-                TemplatePiece::Text("add "),
-                TemplatePiece::Operand {
-                    modifier: Some('w'),
-                    index: 0
-                },
-                TemplatePiece::Text(", "),
-                TemplatePiece::Operand {
-                    modifier: None,
-                    index: 1
-                },
-                TemplatePiece::Text(", #1 // 100"),
-                TemplatePiece::Text("%"),
-                TemplatePiece::Text(" "),
-                TemplatePiece::UniqueId,
-            ]
-        );
-    }
-
-    #[test]
-    fn picks_first_dialect_alternative() {
-        let names = vec![None];
-        let pieces = parse_inline_asm_template("{movl %0, %%eax|mov eax, %0}", &names).unwrap();
-        assert_eq!(
-            pieces,
-            vec![
-                TemplatePiece::Text("movl "),
-                TemplatePiece::Operand {
-                    modifier: None,
-                    index: 0
-                },
-                TemplatePiece::Text(", "),
-                TemplatePiece::Text("%"),
-                TemplatePiece::Text("eax"),
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_out_of_range_operand() {
-        assert!(parse_inline_asm_template("mov %3, %0", &[None]).is_err());
-    }
-}
-
 /// How a backend treats a register named in an inline asm clobber list.
 pub enum ClobberedRegister {
     /// A register the operand allocator could pick: keep operands off it.
@@ -825,4 +771,58 @@ pub fn lower_inline_asm(
     }
     let _ = target.is_x86;
     Ok(())
+}
+
+#[cfg(test)]
+mod inline_asm_template_tests {
+    use super::*;
+
+    #[test]
+    fn parses_operands_modifiers_names_and_escapes() {
+        let names = vec![None, Some("acc".to_string())];
+        let pieces = parse_inline_asm_template("add %w0, %[acc], #1 // 100%% %=", &names).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                TemplatePiece::Text("add "),
+                TemplatePiece::Operand {
+                    modifier: Some('w'),
+                    index: 0
+                },
+                TemplatePiece::Text(", "),
+                TemplatePiece::Operand {
+                    modifier: None,
+                    index: 1
+                },
+                TemplatePiece::Text(", #1 // 100"),
+                TemplatePiece::Text("%"),
+                TemplatePiece::Text(" "),
+                TemplatePiece::UniqueId,
+            ]
+        );
+    }
+
+    #[test]
+    fn picks_first_dialect_alternative() {
+        let names = vec![None];
+        let pieces = parse_inline_asm_template("{movl %0, %%eax|mov eax, %0}", &names).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                TemplatePiece::Text("movl "),
+                TemplatePiece::Operand {
+                    modifier: None,
+                    index: 0
+                },
+                TemplatePiece::Text(", "),
+                TemplatePiece::Text("%"),
+                TemplatePiece::Text("eax"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_operand() {
+        assert!(parse_inline_asm_template("mov %3, %0", &[None]).is_err());
+    }
 }

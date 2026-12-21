@@ -201,7 +201,7 @@ impl TackyGen {
                     TackyAsmOperand {
                         name: input.name,
                         kind: TackyAsmOperandKind::Imm,
-                        val: TackyVal::Constant(constant.value as i64),
+                        val: TackyVal::Constant(constant.value),
                         tied_to: None,
                         early_clobber: false,
                     }

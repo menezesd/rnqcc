@@ -1101,14 +1101,7 @@ impl TackyGen {
             | Exp::WideStringLiteral(_)
             | Exp::Utf16StringLiteral(_)
             | Exp::Utf32StringLiteral(_) => Some(init),
-            // A struct compound literal is a brace list for its target; an
-            // array compound literal is an address (it decays to a pointer).
-            Exp::Cast(_, ft, inner)
-                if matches!(inner.as_ref(), Exp::ArrayInit(_))
-                    && !matches!(ft, Some(FullType::Array { .. })) =>
-            {
-                Some(inner)
-            }
+            Exp::Cast(_, _, inner) if matches!(inner.as_ref(), Exp::ArrayInit(_)) => Some(inner),
             _ => None,
         }
     }
@@ -2812,6 +2805,19 @@ impl TackyGen {
         Ok(label)
     }
 
+    /// Scalar type of `*ptr`. The value's full type wins over the pointer
+    /// depth bookkeeping, which loses a level for addresses like `&arr[i]`
+    /// when `arr` holds struct pointers.
+    fn pointee_ctype(&self, ptr: &TackyVal) -> CType {
+        let TackyVal::Var(name) = ptr else {
+            return CType::Int;
+        };
+        match self.val_full_type(ptr) {
+            FullType::Pointer(inner) if inner.is_pointer() => CType::Pointer,
+            _ => self.deref_type(name),
+        }
+    }
+
     /// Get the type you get when dereferencing a pointer variable
     fn deref_type(&self, name: &str) -> CType {
         if let Some(&(base, depth)) = self.ptr_info.get(name) {
@@ -3224,11 +3230,19 @@ impl TackyGen {
                 Ok((dst, pointee_type))
             }
             Exp::AtomicExchange { ptr, value } => {
+                // The object's full type (e.g. `_Atomic(T *)` array elements,
+                // mimalloc's td_cache): pointer-tracking alone loses it.
+                let pointee_full = match self.typeof_exp(&ptr) {
+                    FullType::Pointer(inner) if inner.is_scalar() || inner.is_pointer() => {
+                        Some(*inner)
+                    }
+                    _ => None,
+                };
                 let (ptr_val, _) = self.emit_exp(*ptr)?;
-                let pointee_type = if let TackyVal::Var(ref name) = ptr_val {
-                    self.deref_type(name)
-                } else {
-                    CType::Int
+                let pointee_type = match (&pointee_full, &ptr_val) {
+                    (Some(full), _) => full.to_ctype(),
+                    (None, TackyVal::Var(name)) => self.deref_type(name),
+                    (None, _) => CType::Int,
                 };
                 if pointee_type.is_floating() {
                     return Err(
@@ -3238,7 +3252,10 @@ impl TackyGen {
                 }
                 let (value_val, value_type) = self.emit_exp(*value)?;
                 let value_val = self.convert_to(value_val, value_type, pointee_type);
-                let dst = self.fresh_tmp(pointee_type);
+                let dst = match &pointee_full {
+                    Some(full) => self.fresh_tmp_full(full),
+                    None => self.fresh_tmp(pointee_type),
+                };
                 self.emit(TackyInstr::AtomicExchange {
                     ptr: ptr_val,
                     value: value_val,
@@ -3656,11 +3673,7 @@ impl TackyGen {
                 };
                 let (ptr, _) = self.emit_exp(*ptr_exp)?;
                 let ptr_ft = self.val_full_type(&ptr);
-                let pointee_type = if let TackyVal::Var(ref name) = ptr {
-                    self.deref_type(name)
-                } else {
-                    CType::Int
-                };
+                let pointee_type = self.pointee_ctype(&ptr);
                 let pointee_ft = match ptr_ft {
                     FullType::Pointer(inner) => *inner,
                     _ => FullType::Scalar(pointee_type),
@@ -4138,11 +4151,7 @@ impl TackyGen {
                     return Err("Expression is not a dereference lvalue".to_string());
                 };
                 let (ptr, _) = self.emit_exp(*ptr_exp)?;
-                let pointee_type = if let TackyVal::Var(ref name) = ptr {
-                    self.deref_type(name)
-                } else {
-                    CType::Int
-                };
+                let pointee_type = self.pointee_ctype(&ptr);
                 let (rhs, rhs_type) = self.emit_exp(*right)?;
                 if pointee_type == CType::Pointer && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                     let cur_val = self.fresh_tmp_full(&lhs_ft);
@@ -6850,7 +6859,10 @@ mod tests {
             "nonconstant static initializer should fail",
         )?;
 
-        assert_eq!(err, "Static variable initializer must be a constant");
+        assert!(
+            err.starts_with("Static variable initializer must be a constant"),
+            "{err}"
+        );
         Ok(())
     }
 

@@ -7414,7 +7414,9 @@ mod tests {
         let macros = HashMap::new();
         let include_paths = IncludePaths::default();
         let mut state = PreprocessorState::new("base.c".to_string());
+        let token_macros = preprocess::macro_expand::MacroTable::default();
         let context = IfEvalContext {
+            token_macros: &token_macros,
             file: "source.c",
             line_number: 1,
             base_dir: Path::new("."),

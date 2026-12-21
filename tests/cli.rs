@@ -181,6 +181,7 @@ fn multi_input_assembly_failure_preserves_completed_outputs() {
     std::fs::write(second.path(), "int second(\n").expect("failed to write second source");
 
     let output = Command::new(rnqcc())
+        .current_dir(first.path().parent().unwrap())
         .arg("-S")
         .arg(first.path())
         .arg(second.path())
@@ -6557,6 +6558,7 @@ fn warning_error_flags_follow_command_line_order() {
         (&["-Wno-error", "-Wno-error", "-Werror"][..], false),
     ] {
         let output = Command::new(rnqcc())
+            .arg("-Wunreachable-code")
             .args(flags)
             .args(["--stage", "validate"])
             .arg(src.path())
@@ -15393,7 +15395,7 @@ fn preprocess_and_side_effect_dependencies_can_write_to_stdout() {
             command
                 .current_dir(&dir)
                 .args(cpp)
-                .args(["-E", "-MMD", "-MF", "-"]);
+                .args(["-E", "-P", "-MMD", "-MF", "-"]);
             if output_stdout {
                 command.args(["-o", "-"]);
             }
@@ -15689,6 +15691,7 @@ fn internal_cpp_mmd_mp_writes_phony_targets_to_dependency_file() {
         .arg("-MF")
         .arg(&dep)
         .arg("-E")
+        .arg("-P")
         .arg(&src)
         .output()
         .expect("failed to run rnqcc");
@@ -16080,6 +16083,7 @@ fn internal_cpp_md_mf_preprocesses_to_stdout_without_dependency_text() {
         .arg("-MF")
         .arg(&dep)
         .arg("-E")
+        .arg("-P")
         .arg(&src)
         .output()
         .expect("failed to run rnqcc");
@@ -25500,6 +25504,7 @@ fn preserves_inner_i_suffix_when_emitting_assembly() {
     let _ = std::fs::remove_file(&wrong_asm);
 
     let output = Command::new(rnqcc())
+        .current_dir(src.parent().unwrap())
         .arg("-S")
         .arg(&src)
         .output()
@@ -25725,6 +25730,7 @@ fn keep_temps_preserves_preprocessed_and_assembly_files() {
     std::fs::write(&src, "int main(void) { return 0; }\n").expect("failed to write source input");
 
     let output = Command::new(rnqcc())
+        .current_dir(src.parent().unwrap())
         .arg("--keep-temps")
         .arg("-c")
         .arg(&src)
@@ -25846,7 +25852,7 @@ fn uses_cc_option_for_preprocessing() {
     let output = Command::new(rnqcc())
         .arg("--cc")
         .arg(&cc_script)
-        .args(["-E", "tests/return_42.c"])
+        .args(["-E", "-P", "tests/return_42.c"])
         .output()
         .expect("failed to run rnqcc");
 
@@ -26789,6 +26795,25 @@ fn generic_selection_result_can_be_called() {
         #define CALL(x) _Generic((x), double: two, default: one)(x)\n\
         int main(void) { return CALL(3) == 4 && CALL(2.0) == 4 ? 0 : 1; }\n";
     assert_eq!(compile_and_run("generic-call", source, &[]), Some(0));
+}
+
+#[test]
+fn stores_through_address_of_struct_pointer_array_element() {
+    // `*&arr[i] = p` is what <stdatomic.h> stores expand to (CPython's
+    // mimalloc td_cache); the store was typed as the struct, not a pointer.
+    let source = "#include <stdatomic.h>\n\
+        typedef struct td_s { int a; long b; } td_t;\n\
+        static _Atomic(td_t *) cache[4];\n\
+        static td_t *plain[4];\n\
+        int main(void) {\n\
+            static td_t x[3];\n\
+            atomic_store_explicit(&cache[1], &x[0], memory_order_release);\n\
+            td_t *old = atomic_exchange_explicit(&cache[1], &x[1], memory_order_acq_rel);\n\
+            *&plain[2] = &x[0];\n\
+            *&plain[2] += 2;\n\
+            return old == &x[0] && atomic_load(&cache[1]) == &x[1] && plain[2] == &x[2] ? 0 : 1;\n\
+        }\n";
+    assert_eq!(compile_and_run("store-addr-ptr-elem", source, &[]), Some(0));
 }
 
 #[test]
@@ -37871,13 +37896,14 @@ fn block_scope_declarations_may_start_with_alignas() {
     )
     .expect("failed to write source");
     let output = Command::new(rnqcc())
+        .current_dir(src.parent().unwrap())
         .arg("-c")
         .arg(&src)
         .output()
         .expect("failed to run rnqcc");
     assert!(output.status.success(), "{}", stderr(output));
+    let _ = std::fs::remove_file(src.with_extension("o"));
     let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(std::path::Path::new(&"alignas-decl-start.o"));
 }
 
 #[test]

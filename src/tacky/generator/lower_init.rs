@@ -960,11 +960,18 @@ impl TackyGen {
     }
 
     pub(super) fn eval_designator_index(exp: &Exp) -> Option<i64> {
-        Self::eval_designator_index_simple(exp).or_else(|| {
-            // Casts, sizeof, conditionals, ... (prism's
-            // `[PM_TOKEN_MAXIMUM] = ...` style tables).
-            eval_static_integer_constant_exp(exp).and_then(|value| i64::try_from(value.value).ok())
-        })
+        // Literals and arithmetic use checked evaluation (overflow is an
+        // error); casts, sizeof, conditionals, ... use the general constant
+        // evaluator (Ruby prism's token tables in mruby).
+        match exp {
+            Exp::Constant(_)
+            | Exp::LongConstant(_)
+            | Exp::UIntConstant(_)
+            | Exp::ULongConstant(_)
+            | Exp::Unary(_, _)
+            | Exp::Binary(_, _, _) => Self::eval_designator_index_simple(exp),
+            _ => eval_static_integer_constant_exp(exp).map(|value| value.value),
+        }
     }
 
     fn eval_designator_index_simple(exp: &Exp) -> Option<i64> {
@@ -1835,7 +1842,10 @@ impl TackyGen {
                     && cast_type.size() == 8
                     && !cast_type.is_floating()
                     && (matches!(inner.as_ref(), Exp::StringLiteral(_))
-                        || self.static_pointer_initializer(inner).is_some()) =>
+                        || matches!(
+                            self.static_pointer_initializer(inner),
+                            Some(StaticInit::PointerInit(_) | StaticInit::PointerInitOffset(..))
+                        )) =>
             {
                 let pointer = match inner.as_ref() {
                     Exp::StringLiteral(s) => StaticInit::PointerInit(self.make_string_constant(s)),
@@ -4874,6 +4884,89 @@ impl TackyGen {
     }
 }
 
+/// Error for a static initializer that is not a constant expression, quoting
+/// a bounded rendering of the expression to locate it.
+pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
+    let mut rendered = format!("{exp:?}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if rendered.len() > 160 {
+        let mut cut = 160;
+        while !rendered.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        rendered.truncate(cut);
+        rendered.push_str("...");
+    }
+    format!("Static variable initializer must be a constant (found {rendered})")
+}
+
+impl TackyGen {
+    /// Index of the direct member of `def` named `field`, or of the anonymous
+    /// struct/union member that (transitively) contains it.
+    fn member_index_for_field(&self, def: &StructDef, field: &str) -> Option<usize> {
+        def.members.iter().position(|member| {
+            if member.name == field {
+                return true;
+            }
+            if !member.name.is_empty() {
+                return false;
+            }
+            let FullType::Struct(tag) = &member.member_full_type else {
+                return false;
+            };
+            self.struct_defs
+                .get(tag)
+                .is_some_and(|inner| self.member_index_for_field(inner, field).is_some())
+        })
+    }
+
+    pub(super) fn record_anonymous_member_groups(&mut self, declaration: &StructDeclaration) {
+        let mut groups = Vec::new();
+        let mut index = 0usize;
+        for member in &declaration.members {
+            if member.name.is_empty() {
+                // Unnamed bit-fields occupy no member slot in the layout.
+                if let (FullType::Struct(tag), None) = (&member.member_full_type, member.bit_width)
+                {
+                    let count = self.struct_defs.get(tag).map_or(0, |def| def.members.len());
+                    groups.push((index, count, tag.clone()));
+                    index += count;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if groups.is_empty() {
+            self.anonymous_member_groups.remove(&declaration.tag);
+        } else {
+            self.anonymous_member_groups
+                .insert(declaration.tag.clone(), groups);
+        }
+    }
+
+    /// The anonymous member starting at flattened member `index` of `tag`:
+    /// (flattened member count, anonymous tag, byte offset within `tag`).
+    pub(super) fn anonymous_member_at(
+        &self,
+        tag: &str,
+        index: usize,
+    ) -> Option<(usize, String, i64)> {
+        let (_, count, anon_tag) = self
+            .anonymous_member_groups
+            .get(tag)?
+            .iter()
+            .find(|(start, count, _)| *start == index && *count > 0)?
+            .clone();
+        let parent = self.struct_defs.get(tag)?;
+        let anon = self.struct_defs.get(&anon_tag)?;
+        let first_in_parent = parent.members.get(index)?.offset as i64;
+        let first_in_anon = anon.members.first()?.offset as i64;
+        Some((count, anon_tag, first_in_parent - first_in_anon))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4931,90 +5024,5 @@ mod tests {
             )),
             Some(1)
         );
-    }
-}
-
-/// Error for a static initializer that is not a constant expression, quoting
-/// a bounded rendering of the expression to locate it.
-pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
-    let mut rendered = format!("{exp:?}")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if rendered.len() > 160 {
-        let mut cut = 160;
-        while !rendered.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        rendered.truncate(cut);
-        rendered.push_str("...");
-    }
-    format!("Static variable initializer must be a constant (found {rendered})")
-}
-
-impl TackyGen {
-    /// Index of the direct member of `def` named `field`, or of the anonymous
-    /// struct/union member that (transitively) contains it.
-    fn member_index_for_field(&self, def: &StructDef, field: &str) -> Option<usize> {
-        def.members.iter().position(|member| {
-            if member.name == field {
-                return true;
-            }
-            if !member.name.is_empty() {
-                return false;
-            }
-            let FullType::Struct(tag) = &member.member_full_type else {
-                return false;
-            };
-            self.struct_defs
-                .get(tag)
-                .is_some_and(|inner| self.member_index_for_field(inner, field).is_some())
-        })
-    }
-
-    pub(super) fn record_anonymous_member_groups(&mut self, declaration: &StructDeclaration) {
-        let mut groups = Vec::new();
-        let mut index = 0usize;
-        for member in &declaration.members {
-            if member.name.is_empty() {
-                match (&member.member_full_type, member.bit_width) {
-                    (FullType::Struct(tag), None) => {
-                        let count = self.struct_defs.get(tag).map_or(0, |def| def.members.len());
-                        groups.push((index, count, tag.clone()));
-                        index += count;
-                    }
-                    // Unnamed bit-fields occupy no member slot in the layout.
-                    _ => {}
-                }
-            } else {
-                index += 1;
-            }
-        }
-        if groups.is_empty() {
-            self.anonymous_member_groups.remove(&declaration.tag);
-        } else {
-            self.anonymous_member_groups
-                .insert(declaration.tag.clone(), groups);
-        }
-    }
-
-    /// The anonymous member starting at flattened member `index` of `tag`:
-    /// (flattened member count, anonymous tag, byte offset within `tag`).
-    pub(super) fn anonymous_member_at(
-        &self,
-        tag: &str,
-        index: usize,
-    ) -> Option<(usize, String, i64)> {
-        let (_, count, anon_tag) = self
-            .anonymous_member_groups
-            .get(tag)?
-            .iter()
-            .find(|(start, count, _)| *start == index && *count > 0)?
-            .clone();
-        let parent = self.struct_defs.get(tag)?;
-        let anon = self.struct_defs.get(&anon_tag)?;
-        let first_in_parent = parent.members.get(index)?.offset as i64;
-        let first_in_anon = anon.members.first()?.offset as i64;
-        Some((count, anon_tag, first_in_parent - first_in_anon))
     }
 }

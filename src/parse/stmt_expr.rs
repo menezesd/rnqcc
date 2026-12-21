@@ -438,8 +438,8 @@ impl Parser {
         };
         let mut depth = 0usize;
         let mut close = None;
-        for index in open..self.tokens.len() {
-            match self.tokens[index] {
+        for (index, token) in self.tokens.iter().enumerate().skip(open) {
+            match token {
                 Token::OpenBrace => depth += 1,
                 Token::CloseBrace => {
                     depth -= 1;

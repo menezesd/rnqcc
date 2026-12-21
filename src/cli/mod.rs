@@ -601,7 +601,12 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
         "-Wdeprecated-declarations" => {
             normalized.push(OsString::from("--Wdeprecated-declarations"));
         }
-        "-Wno-unreachable" => normalized.push(OsString::from("--Wno-unreachable")),
+        "-Wno-unreachable" | "-Wno-unreachable-code" => {
+            normalized.push(OsString::from("--Wno-unreachable"))
+        }
+        "-Wunreachable-code" | "-Wunreachable" => {
+            normalized.push(OsString::from("--Wunreachable-code"))
+        }
         "-Wno-missing-return" => normalized.push(OsString::from("--Wno-missing-return")),
         "-Wno-compare-distinct-pointer-types" => {
             normalized.push(OsString::from("--Wno-compare-distinct-pointer-types"));
@@ -2475,6 +2480,12 @@ pub fn real_main() -> Result<(), String> {
                 .help("Do not treat warnings as errors"),
         )
         .arg(
+            Arg::new("wunreachable_code")
+                .long("Wunreachable-code")
+                .action(ArgAction::SetTrue)
+                .help("Warn about statements that can never run (off by default, as in GCC and Clang)"),
+        )
+        .arg(
             Arg::new("wno_unreachable")
                 .long("Wno-unreachable")
                 .action(ArgAction::SetTrue)
@@ -2776,7 +2787,9 @@ pub fn real_main() -> Result<(), String> {
     };
     let warnings = compile::WarningOptions {
         enabled: true,
-        unreachable: !matches.get_flag("wno_unreachable"),
+        // Like GCC and Clang, unreachable-code warnings are opt-in; -Werror
+        // builds (MicroPython) otherwise fail on code after noreturn calls.
+        unreachable: matches.get_flag("wunreachable_code") && !matches.get_flag("wno_unreachable"),
         missing_return: !matches.get_flag("wno_missing_return"),
         compare_distinct_pointer_types: !matches.get_flag("wno_compare_distinct_pointer_types"),
         deprecated_declarations: !matches.get_flag("wno_deprecated_declarations"),

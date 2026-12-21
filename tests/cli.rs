@@ -6480,6 +6480,7 @@ fn emits_resolve_warnings_without_failing_compilation() {
     std::fs::write(&src, "int main(void) { return 7; 1 + 2; }\n").expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .arg("-Wunreachable-code")
         .arg("-o")
         .arg(&exe)
         .arg(&src)
@@ -6497,6 +6498,18 @@ fn emits_resolve_warnings_without_failing_compilation() {
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn unreachable_code_warnings_are_opt_in() {
+    let src = TempPath::new("unreachable-default", "i");
+    std::fs::write(src.path(), "int main(void) { return 7; 1 + 2; }\n").unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-Wall", "-Werror", "--stage", "validate"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
 }
 
 #[test]
@@ -6518,6 +6531,7 @@ fn warning_controls_can_disable_or_promote_warnings() {
 
     let promoted = Command::new(rnqcc())
         .arg("--Werror")
+        .arg("-Wunreachable-code")
         .arg("--stage")
         .arg("validate")
         .arg(&src)
@@ -26649,6 +26663,21 @@ fn do_while_zero_return_macros_do_not_trigger_missing_return() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(output));
+}
+
+#[test]
+fn address_comparisons_fold_in_array_size_static_asserts() {
+    let source = "struct t { int x; };\n\
+        static const struct t ta, tb;\n\
+        static int check(const struct t *p) {\n\
+            if ((((void)sizeof(char[1 - 2 * !((&ta) != &tb)])), p == &ta)) return 1;\n\
+            return 0;\n\
+        }\n\
+        int main(void) { return check(&ta) == 1 && sizeof(char[(&ta == &ta) + 1]) == 2 ? 0 : 1; }\n";
+    assert_eq!(
+        compile_and_run("address-compare-fold", source, &[]),
+        Some(0)
+    );
 }
 
 #[test]

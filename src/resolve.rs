@@ -1024,6 +1024,20 @@ impl Resolver {
         &mut self,
         func: FunctionDeclaration,
     ) -> ResolveResult<FunctionDeclaration> {
+        let name = func.name.clone();
+        let has_body = func.body.is_some();
+        self.resolve_function_inner(func).map_err(|mut err| {
+            if has_body && !err.message.contains("in function '") {
+                err.message = format!("in function '{name}': {}", err.message);
+            }
+            err
+        })
+    }
+
+    fn resolve_function_inner(
+        &mut self,
+        func: FunctionDeclaration,
+    ) -> ResolveResult<FunctionDeclaration> {
         match func.body {
             None => {
                 // Resolve struct tags in prototypes too

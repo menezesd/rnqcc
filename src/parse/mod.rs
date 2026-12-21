@@ -1231,6 +1231,34 @@ impl Parser {
 
     fn eval_integer_constant_value_with_layout(&self, exp: &Exp) -> Option<IntegerConstantValue> {
         match exp {
+            // `&a != &b` for named objects is known at compile time; GCC and
+            // Clang fold it (static-assert idioms like MicroPython's
+            // `sizeof(char[1 - 2 * !(&type_a != &type_b)])`).
+            Exp::Binary(op @ (BinaryOp::Equal | BinaryOp::NotEqual), left, right) => {
+                if let (Exp::Unary(UnaryOp::AddrOf, left), Exp::Unary(UnaryOp::AddrOf, right)) =
+                    (left.as_ref(), right.as_ref())
+                {
+                    if let (Exp::Var(left), Exp::Var(right)) = (left.as_ref(), right.as_ref()) {
+                        let same = left == right;
+                        let value = if matches!(op, BinaryOp::Equal) {
+                            same
+                        } else {
+                            !same
+                        };
+                        return Some(IntegerConstantValue::signed(i64::from(value)));
+                    }
+                }
+                self.eval_integer_constant_value_with_layout_inner(exp)
+            }
+            _ => self.eval_integer_constant_value_with_layout_inner(exp),
+        }
+    }
+
+    fn eval_integer_constant_value_with_layout_inner(
+        &self,
+        exp: &Exp,
+    ) -> Option<IntegerConstantValue> {
+        match exp {
             Exp::SizeOf(inner) => {
                 let ft = self.typeof_expression(inner).ok()?;
                 if ft.contains_vla_placeholder_with(&self.struct_defs) {

@@ -26731,6 +26731,24 @@ fn portable_arm_neon_header_computes_like_neon() {
 }
 
 #[test]
+fn array_compound_literals_initialize_static_pointers() {
+    // These used to be silently zero-filled (or collapsed to their single
+    // element), crashing FFmpeg-style option tables at run time.
+    let source = "struct opt { const char *name; const int *vals; };\n\
+        static const struct opt opts[] = { { \"a\", (const int[]){3, 8, 4, 9, -1} }, { \"b\", (int[]){7} } };\n\
+        static const int *lone = (const int[]){5, 6};\n\
+        static const int *one = (int[1]){42};\n\
+        int main(void) {\n\
+            return opts[0].vals[3] == 9 && opts[0].vals[4] == -1 && opts[1].vals[0] == 7\n\
+                && lone[1] == 6 && one[0] == 42 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(
+        compile_and_run("static-array-compound-literal", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

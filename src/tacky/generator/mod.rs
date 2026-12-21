@@ -845,6 +845,17 @@ impl TackyGen {
                 base: None,
                 offset: *value,
             }),
+            // An array compound literal decays to the address of its (static)
+            // storage: `static const int *p = (const int[]){1, 2};`.
+            Exp::Cast(_, Some(ft @ FullType::Array { .. }), inner)
+                if matches!(inner.as_ref(), Exp::ArrayInit(_)) =>
+            {
+                let label = self.make_static_compound_literal(ft, inner).ok()?;
+                Some(StaticAddressConstant {
+                    base: Some(label),
+                    offset: 0,
+                })
+            }
             Exp::Cast(_, _, inner) => self.static_address_constant(inner),
             Exp::Unary(UnaryOp::AddrOf, inner) => self.static_lvalue_address_constant(inner),
             Exp::Unary(UnaryOp::Deref, inner) => self.static_address_constant(inner),
@@ -1077,7 +1088,14 @@ impl TackyGen {
             | Exp::WideStringLiteral(_)
             | Exp::Utf16StringLiteral(_)
             | Exp::Utf32StringLiteral(_) => Some(init),
-            Exp::Cast(_, _, inner) if matches!(inner.as_ref(), Exp::ArrayInit(_)) => Some(inner),
+            // A struct compound literal is a brace list for its target; an
+            // array compound literal is an address (it decays to a pointer).
+            Exp::Cast(_, ft, inner)
+                if matches!(inner.as_ref(), Exp::ArrayInit(_))
+                    && !matches!(ft, Some(FullType::Array { .. })) =>
+            {
+                Some(inner)
+            }
             _ => None,
         }
     }
@@ -2703,6 +2721,32 @@ impl TackyGen {
     }
 
     fn make_static_compound_literal(&mut self, ft: &FullType, init: &Exp) -> TackyResult<String> {
+        // `(const int[]){3, 8, -1}`: an unsized array literal takes its length
+        // from the initializer (FFmpeg's option tables).
+        let sized;
+        let ft = match (ft, init) {
+            (FullType::Array { elem, size: 0 }, Exp::ArrayInit(elems)) => {
+                let mut next = 0usize;
+                let mut length = 0usize;
+                for elem_init in elems {
+                    if let Exp::DesignatedInit(designators, _) = elem_init {
+                        if let Some(Designator::Index(index)) = designators.first() {
+                            if let Some(value) = eval_static_integer_constant_exp(index) {
+                                next = usize::try_from(value.value).unwrap_or(next);
+                            }
+                        }
+                    }
+                    next += 1;
+                    length = length.max(next);
+                }
+                sized = FullType::Array {
+                    elem: elem.clone(),
+                    size: length,
+                };
+                &sized
+            }
+            _ => ft,
+        };
         let label = format!("__compound_literal_{}", self.string_counter);
         self.string_counter += 1;
         let total_bytes = ft.byte_size_with(&self.struct_defs);

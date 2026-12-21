@@ -1479,8 +1479,12 @@ impl TackyGen {
                 .static_designated_initializer_target(base_ft, designators, value, base_offset)?;
             return self.put_static_initializer(builder, &target_ft, &target_value, target_offset);
         }
-        if let Exp::Cast(_, _, inner) = init {
-            if let Exp::ArrayInit(elems) = inner.as_ref() {
+        if let Exp::Cast(_, cast_ft, inner) = init {
+            // An array compound literal initializing a pointer is an address,
+            // handled by the pointer arms below.
+            let array_literal_to_pointer =
+                base_ft.is_pointer() && matches!(cast_ft, Some(FullType::Array { .. }));
+            if let (Exp::ArrayInit(elems), false) = (inner.as_ref(), array_literal_to_pointer) {
                 if base_ft.is_array() || base_ft.is_struct() || base_ft.is_vector() {
                     return self.put_static_initializer(builder, base_ft, inner, base_offset);
                 }

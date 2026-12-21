@@ -2831,6 +2831,7 @@ impl Parser {
         self.pending_constexpr = false;
         self.pending_weak = false;
         let mut sc: Option<StorageClass> = None;
+        let mut has_bool = false;
         let mut has_int = false;
         let mut has_long = false;
         let mut has_short = false;
@@ -3102,13 +3103,19 @@ impl Parser {
                         && !has_void
                         && !has_unsigned
                         && !has_signed
-                        && !has_char =>
+                        && !has_char
+                        && !has_bool =>
                 {
+                    // Keep scanning: storage classes, `inline`, and qualifiers
+                    // may follow (`static bool inline f(void)`).
                     self.advance()?;
-                    return Ok((sc, CType::Bool));
+                    has_bool = true;
                 }
                 _ => break,
             }
+        }
+        if has_bool {
+            return Ok((sc, CType::Bool));
         }
 
         if !has_int

@@ -26603,6 +26603,35 @@ fn c23_keyword_spellings_are_accepted() {
     );
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn extern_struct_members_resolve_through_the_got() {
+    // `fns.lock(...)` on an extern struct defined in another dylib used a
+    // direct @PAGE reference, which the linker cannot fix up (libevent).
+    let source = "struct cb { int v; int (*lock)(int, void *); };\n\
+        extern struct cb fns;\n\
+        int use(void *l) { return fns.lock ? fns.lock(0x10, l) : -1; }\n";
+    let src = TempPath::new("extern-member-got", "c");
+    std::fs::write(src.path(), source).unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-S", "-o", "-"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let asm = stdout(output);
+    assert!(asm.contains("_fns@GOTPAGE"), "{asm}");
+    assert!(!asm.contains("_fns@PAGE\n"), "{asm}");
+}
+
+#[test]
+fn bool_specifier_may_be_followed_by_inline_and_storage_class() {
+    let source = "static _Bool inline yes(void) { return 1; }\n\
+        _Bool static const flag = 1;\n\
+        int main(void) { return yes() && flag ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("bool-inline-order", source, &[]), Some(0));
+}
+
 #[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();

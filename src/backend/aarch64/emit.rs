@@ -570,11 +570,13 @@ fn emit_load_macho_data_offset_address(
     addr_reg: &'static str,
 ) -> std::io::Result<()> {
     if let Some(data_offset) = split_data_offset(name) {
+        // Go through the GOT: the base may live in another image (an extern
+        // struct defined by a different dylib); ld relaxes local symbols.
         let base_label = data_label(target, data_offset.base);
-        writeln!(w, "\tadrp {}, {}@PAGE", addr_reg, base_label)?;
+        writeln!(w, "\tadrp {}, {}@GOTPAGE", addr_reg, base_label)?;
         writeln!(
             w,
-            "\tadd {}, {}, {}@PAGEOFF",
+            "\tldr {}, [{}, {}@GOTPAGEOFF]",
             addr_reg, addr_reg, base_label
         )?;
         if data_offset.offset != 0 {
@@ -583,8 +585,12 @@ fn emit_load_macho_data_offset_address(
         Ok(())
     } else {
         let label = data_label(target, name);
-        writeln!(w, "\tadrp {}, {}@PAGE", addr_reg, label)?;
-        writeln!(w, "\tadd {}, {}, {}@PAGEOFF", addr_reg, addr_reg, label)
+        writeln!(w, "\tadrp {}, {}@GOTPAGE", addr_reg, label)?;
+        writeln!(
+            w,
+            "\tldr {}, [{}, {}@GOTPAGEOFF]",
+            addr_reg, addr_reg, label
+        )
     }
 }
 

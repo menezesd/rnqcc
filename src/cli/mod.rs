@@ -41,8 +41,17 @@ pub fn input_kind(filename: &str, language: Option<&str>) -> Result<InputKind, S
         "c" | "h" => Ok(InputKind::CSource),
         "i" => Ok(InputKind::PreprocessedC),
         "s" | "S" => Ok(InputKind::Assembly),
-        "o" | "obj" => Ok(InputKind::Object),
-        "a" | "so" | "dylib" => Ok(InputKind::Library),
+        // `.lo` is a libtool object (LMDB's Makefile links them directly).
+        "o" | "obj" | "lo" => Ok(InputKind::Object),
+        "a" | "so" | "dylib" | "tbd" => Ok(InputKind::Library),
+        // Versioned shared libraries: libfoo.so.1.2.3.
+        _ if Path::new(filename)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(".so.")) =>
+        {
+            Ok(InputKind::Library)
+        }
         _ => Err(format!(
             "expected C source, assembly, object, or library input with .c, .h, .i, .s, .S, .o, .obj, .a, .so, or .dylib extension: {}",
             filename
@@ -640,7 +649,11 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
             normalized.push(OsString::from("--linker-arg"));
             normalized.push(OsString::from(text));
         }
-        "-shared" | "-static" | "-rdynamic" | "-dynamiclib" | "-pie" | "-no-pie" => {
+        "-shared" | "-static" | "-rdynamic" | "-dynamiclib" | "-pie" | "-no-pie"
+        // Darwin linker-driver flags (Tcl's, CPython's, and libtool's links).
+        | "-headerpad_max_install_names" | "-bundle" | "-dynamic" | "-flat_namespace"
+        | "-twolevel_namespace" | "-dead_strip" | "-single_module" | "-search_paths_first"
+        | "-prebind" => {
             normalized.push(OsString::from("--linker-arg"));
             normalized.push(OsString::from(text));
         }
@@ -987,7 +1000,16 @@ where
                 normalized.push(OsString::from("--linker-arg"));
                 normalized.push(OsString::from(value));
             }
-            "-install_name" | "-compatibility_version" | "-current_version" => {
+            "-install_name"
+            | "-compatibility_version"
+            | "-current_version"
+            | "-undefined"
+            | "-bundle_loader"
+            | "-headerpad"
+            | "-multiply_defined"
+            | "-exported_symbols_list"
+            | "-unexported_symbols_list"
+            | "-sectcreate" => {
                 normalized.push(OsString::from("--linker-arg"));
                 normalized.push(OsString::from(flag));
                 normalized.push(OsString::from("--linker-arg"));

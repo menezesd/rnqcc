@@ -26681,6 +26681,31 @@ fn address_comparisons_fold_in_array_size_static_asserts() {
 }
 
 #[test]
+fn atomic_type_names_quiet_comparisons_and_darwin_link_flags() {
+    let source = "#include <stdatomic.h>\n#include <math.h>\n\
+        typedef struct blk { int x; } blk_t;\n\
+        struct h { _Atomic(blk_t *) p; _Atomic(int) n; };\n\
+        static _Atomic(blk_t *) gp;\n\
+        int main(void) {\n\
+            static blk_t b = {5};\n\
+            struct h hh;\n\
+            double n = NAN, one = 1, two = 2;\n\
+            atomic_store(&gp, &b);\n\
+            hh.p = &b;\n\
+            if (atomic_load(&gp)->x != 5 || hh.p->x != 5) return 1;\n\
+            if (!isgreater(two, one) || isgreater(n, one) || !isunordered(n, one)) return 2;\n\
+            if (!islessgreater(one, two) || !islessequal(one, one)) return 3;\n\
+            return 0;\n\
+        }\n";
+    let args: &[&str] = if cfg!(target_os = "macos") {
+        &["-headerpad_max_install_names", "-Wl,-dead_strip"]
+    } else {
+        &[]
+    };
+    assert_eq!(compile_and_run("atomic-typename", source, args), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

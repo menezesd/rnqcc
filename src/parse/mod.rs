@@ -1694,6 +1694,37 @@ impl Parser {
         result.unwrap_or_else(|| Self::int_const(0))
     }
 
+    /// C99 quiet comparison macros (`isgreater` & co.), which Darwin's
+    /// <math.h> maps to builtins: ordinary comparisons are false for NaN
+    /// operands, matching their results.
+    fn floating_comparison_builtin(name: &str, args: &[Exp]) -> Option<ParseResult<Exp>> {
+        let op = match name {
+            "__builtin_isgreater" => Some(BinaryOp::GreaterThan),
+            "__builtin_isgreaterequal" => Some(BinaryOp::GreaterEqual),
+            "__builtin_isless" => Some(BinaryOp::LessThan),
+            "__builtin_islessequal" => Some(BinaryOp::LessEqual),
+            "__builtin_islessgreater" | "__builtin_isunordered" => None,
+            _ => return None,
+        };
+        let [left, right] = args else {
+            return Some(Err(format!("{name} requires two arguments")));
+        };
+        let (left, right) = (Box::new(left.clone()), Box::new(right.clone()));
+        Some(Ok(match op {
+            Some(op) => Exp::Binary(op, left, right),
+            None if name == "__builtin_islessgreater" => Exp::Binary(
+                BinaryOp::LogicalOr,
+                Box::new(Exp::Binary(BinaryOp::LessThan, left.clone(), right.clone())),
+                Box::new(Exp::Binary(BinaryOp::GreaterThan, left, right)),
+            ),
+            None => Exp::Binary(
+                BinaryOp::LogicalOr,
+                Box::new(Exp::Binary(BinaryOp::NotEqual, left.clone(), left)),
+                Box::new(Exp::Binary(BinaryOp::NotEqual, right.clone(), right)),
+            ),
+        }))
+    }
+
     fn fortified_builtin_fallback(name: &str, args: &[Exp]) -> Option<ParseResult<Exp>> {
         let (fallback, keep_args) = match name {
             "__builtin___memcpy_chk" => ("__builtin_memcpy", 3),
@@ -3011,9 +3042,13 @@ impl Parser {
                 Some(Token::KWAtomic) => {
                     self.advance()?;
                     if self.eat(&Token::OpenParen) {
-                        let (_atomic_sc, atomic_type) = self.parse_specifiers()?;
+                        // `_Atomic(type-name)` takes a full type name, which
+                        // may include a declarator (`_Atomic(block_t *)`).
+                        let full_type = self.parse_type_name_full()?;
                         self.expect_token(Token::CloseParen)?;
-                        return Ok((sc, atomic_type));
+                        let ctype = full_type.to_ctype();
+                        self.last_typedef_full_type = Some(full_type);
+                        return Ok((sc, ctype));
                     }
                     continue;
                 }
@@ -3358,8 +3393,10 @@ impl Parser {
             self.advance()?;
         }
         if self.eat(&Token::KWAtomic) && self.eat(&Token::OpenParen) {
-            let ty = self.parse_type()?;
+            let full_type = self.parse_type_name_full()?;
             self.expect_token(Token::CloseParen)?;
+            let ty = full_type.to_ctype();
+            self.last_typedef_full_type = Some(full_type);
             return Ok(ty);
         }
         if self.at(&Token::KWVoid) {

@@ -3313,6 +3313,9 @@ impl Parser {
                         }
                     }
                     let (name, args) = Self::c11_atomic_to_gnu(name, args);
+                    if let Some(comparison) = Self::floating_comparison_builtin(&name, &args) {
+                        return comparison;
+                    }
                     if let Some(fallback) = Self::fortified_builtin_fallback(&name, &args) {
                         return fallback.map_err(|err| self.format_error(&err));
                     }

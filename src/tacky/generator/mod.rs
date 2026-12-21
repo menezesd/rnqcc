@@ -2058,7 +2058,8 @@ impl TackyGen {
                     && (*dst_variadic == *src_variadic
                         && (dst_params == src_params
                             || self.canonical_param_full_types(dst_params)
-                                == self.canonical_param_full_types(src_params))
+                                == self.canonical_param_full_types(src_params)
+                            || Self::params_match_up_to_enum_signedness(dst_params, src_params))
                         || Self::has_unspecified_function_params(dst_params, *dst_variadic)
                         || Self::has_unspecified_function_params(src_params, *src_variadic))
             }
@@ -2078,6 +2079,23 @@ impl TackyGen {
             (FullType::Struct(a), FullType::Struct(b)) => a == b,
             _ => false,
         }
+    }
+
+    /// Enumerated types are represented as `int`, but GCC and Clang give an
+    /// enum without negative constants the compatible type `unsigned int`; a
+    /// prototype written with the enum and a definition written with
+    /// `unsigned` (git's odb write_object callbacks) must agree. Accept
+    /// parameter lists that differ only in the signedness of `int`.
+    fn params_match_up_to_enum_signedness(left: &[FullType], right: &[FullType]) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| {
+                left == right
+                    || matches!(
+                        (left, right),
+                        (FullType::Scalar(CType::Int), FullType::Scalar(CType::UInt))
+                            | (FullType::Scalar(CType::UInt), FullType::Scalar(CType::Int))
+                    )
+            })
     }
 
     fn assert_assignable_full_type(

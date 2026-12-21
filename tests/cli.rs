@@ -26532,6 +26532,15 @@ fn address_constants_cast_to_integers_and_transparent_union_members() {
 }
 
 #[test]
+fn function_pointer_params_accept_enum_versus_unsigned() {
+    let source = "enum flags { F_A = 1, F_B = 2 };\n\
+        struct ops { int (*write)(const void *buf, enum flags flags); };\n\
+        static int impl(const void *buf, unsigned flags) { (void)buf; return (int)flags; }\n\
+        int main(void) { struct ops o; o.write = impl; return o.write(0, F_B) == 2 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("enum-unsigned-fnptr", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

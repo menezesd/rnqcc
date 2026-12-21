@@ -30,7 +30,8 @@ pub fn input_kind(filename: &str, language: Option<&str>) -> Result<InputKind, S
         Some(language) => return Err(format!("unsupported language for -x: {}", language)),
     }
     if filename == "-" {
-        return Err("reading from stdin requires -x c".to_string());
+        // Standard input is C (GCC requires -x only when compiling it).
+        return Ok(InputKind::CSource);
     }
     let ext = Path::new(filename)
         .extension()
@@ -88,6 +89,18 @@ pub fn ensure_compilable_c_input(kind: InputKind, stage: &Stage) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Default output for `-c`/`-S`/`-MD` without `-o`: like GCC and Clang, the
+/// source's file name with a new extension, in the current directory.
+pub fn default_output_name(src: &str, new_extension: &str) -> String {
+    let name = Path::new(src)
+        .file_name()
+        .map(Path::new)
+        .unwrap_or(Path::new(src));
+    name.with_extension(new_extension)
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn replace_extension(filename: &str, new_extension: &str) -> String {
@@ -918,15 +931,17 @@ where
                 normalized.push(OsString::from("--linker-arg"));
                 normalized.push(OsString::from(value));
             }
+            // Darwin's `-arch` selects the target; rnqcc adds the matching
+            // `-arch` to every host-driver command itself (a second copy makes
+            // Clang refuse `-E` with "multiple -arch options").
             "-arch" => {
-                normalized.push(OsString::from("--Xpreprocessor"));
-                normalized.push(OsString::from("-arch"));
-                normalized.push(OsString::from("--Xpreprocessor"));
-                normalized.push(OsString::from(value));
-                normalized.push(OsString::from("--linker-arg"));
-                normalized.push(OsString::from("-arch"));
-                normalized.push(OsString::from("--linker-arg"));
-                normalized.push(OsString::from(value));
+                let target = match value {
+                    "arm64" | "arm64e" | "aarch64" => "aarch64-macos",
+                    "x86_64" | "x86_64h" => "x86_64-macos",
+                    _ => return None,
+                };
+                normalized.push(OsString::from("--target"));
+                normalized.push(OsString::from(target));
             }
             _ => return None,
         }
@@ -1488,7 +1503,7 @@ pub fn dependency_target(src: &str, options: &DependencyOptions) -> String {
     if !options.targets.is_empty() {
         return options.targets.join(" ");
     }
-    quote_make_word(&replace_extension(src, "o"))
+    quote_make_word(&default_output_name(src, "o"))
 }
 
 pub fn dependency_rule(src: &str, dependencies: &[PathBuf], options: &DependencyOptions) -> String {
@@ -1542,10 +1557,10 @@ pub fn write_dependency_side_effect(
             adjusted.targets.push(quote_make_word(output));
         }
     }
-    let path = adjusted
-        .file
-        .clone()
-        .unwrap_or_else(|| replace_extension(output.unwrap_or(src), "d"));
+    let path = adjusted.file.clone().unwrap_or_else(|| match output {
+        Some(output) => replace_extension(output, "d"),
+        None => default_output_name(src, "d"),
+    });
     let rule = dependency_rule(src, dependencies, &adjusted);
     if path == "-" {
         Ok(Some(rule))
@@ -1795,7 +1810,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         };
         let mut assembly_generated = true;
         if stage == Stage::Assembly && output.is_none() {
-            let final_asm = replace_extension(src, "s");
+            let final_asm = default_output_name(src, "s");
             if let Err(error) = move_or_copy_output(&assembly_name, &final_asm) {
                 cleanup_generated_artifact(&assembly_name, true, keep_temps);
                 return Err(error);
@@ -1878,7 +1893,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         for artifact in &compiled {
             let obj_file = output
                 .map(str::to_string)
-                .unwrap_or_else(|| replace_extension(&artifact.src, "o"));
+                .unwrap_or_else(|| default_output_name(&artifact.src, "o"));
             let stdout_object = if obj_file == "-" {
                 let path = match temp_path_for("object-stdout", 0, "o") {
                     Ok(path) => path,
@@ -2827,19 +2842,7 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            args,
-            vec![
-                "--Xpreprocessor",
-                "-arch",
-                "--Xpreprocessor",
-                "arm64",
-                "--linker-arg",
-                "-arch",
-                "--linker-arg",
-                "arm64",
-            ]
-        );
+        assert_eq!(args, vec!["--target", "aarch64-macos"]);
     }
 
     #[test]

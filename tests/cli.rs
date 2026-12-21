@@ -26382,6 +26382,46 @@ fn builtin_available_is_true_for_the_host() {
 }
 
 #[test]
+fn default_outputs_go_to_the_current_directory_and_arch_selects_target() {
+    let dir = TempPath::new("cwd-output", "d");
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(
+        dir.path().join("sub/unit.c"),
+        "int unit(void) { return 1; }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .current_dir(dir.path())
+        .args(["-arch", "arm64", "-arch", "arm64", "-c", "sub/unit.c"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(
+        dir.path().join("unit.o").exists(),
+        "object belongs in the current directory"
+    );
+    assert!(!dir.path().join("sub/unit.o").exists());
+
+    let output = Command::new(rnqcc())
+        .args(["-E", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"int from_stdin;\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(output.status.success());
+    assert!(stdout(output).contains("int from_stdin;"));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

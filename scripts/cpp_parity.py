@@ -78,13 +78,42 @@ def preprocess_args(args: list[str]) -> list[str]:
     return out + ["-E", "--line-markers"]
 
 
+IGNORE_ATTRIBUTES = False
+
+
+def drop_attributes(tokens: list[str], locations: list[tuple[str, int]]):
+    """Remove `__attribute__((...))` groups, which rnqcc ignores and which its
+    internal preprocessor deliberately omits for availability annotations."""
+    kept_tokens, kept_locations = [], []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in ("__attribute__", "__attribute") and i + 1 < len(tokens) and tokens[i + 1] == "(":
+            depth = 0
+            j = i + 1
+            while j < len(tokens):
+                if tokens[j] == "(":
+                    depth += 1
+                elif tokens[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            i = j + 1
+            continue
+        kept_tokens.append(tokens[i])
+        kept_locations.append(locations[i])
+        i += 1
+    return kept_tokens, kept_locations
+
+
 def tokens_with_locations(text: str) -> tuple[list[str], list[tuple[str, int]]]:
     tokens: list[str] = []
     locations: list[tuple[str, int]] = []
     file_name, line_number = "<unknown>", 0
     for raw_line in text.splitlines():
+        raw_line = re.sub(r"//.*$", "", raw_line) if '"' not in raw_line else raw_line
         stripped = raw_line.lstrip()
-        if stripped.startswith("#") and not stripped.startswith("#pragma"):
+        if stripped.startswith("#") and (IGNORE_ATTRIBUTES or not stripped.startswith("#pragma")):
             marker = LINE_MARKER_RE.match(stripped)
             if marker:
                 line_number = int(marker.group(1)) - 1
@@ -94,11 +123,25 @@ def tokens_with_locations(text: str) -> tuple[list[str], list[tuple[str, int]]]:
         for token in TOKEN_RE.findall(raw_line):
             tokens.append(token)
             locations.append((file_name, line_number))
+    if IGNORE_ATTRIBUTES:
+        return drop_attributes(tokens, locations)
     return tokens, locations
 
 
+# Clang identity macros. Undefining them on the external side makes system
+# headers take the same (GNU) paths the internal preprocessor takes, so the
+# remaining differences are preprocessing differences, not compiler identity.
+CLANG_IDENTITY_MACROS = [
+    "__clang__", "__clang_major__", "__clang_minor__", "__clang_patchlevel__",
+    "__clang_version__", "__llvm__", "__apple_build_version__",
+    "__clang_literal_encoding__", "__clang_wide_literal_encoding__",
+]
+EXTERNAL_EXTRA: list[str] = []
+
+
 def run(rnqcc: str, cwd: str, args: list[str], internal: bool, timeout: float):
-    command = [rnqcc] + (["--internal-cpp"] if internal else []) + args
+    extra = [] if internal else EXTERNAL_EXTRA
+    command = [rnqcc] + (["--internal-cpp"] if internal else []) + extra + args
     try:
         result = subprocess.run(
             command, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout
@@ -114,6 +157,10 @@ def compare(rnqcc: str, cwd: str, args: list[str], timeout: float) -> dict:
     pp_args = preprocess_args(args)
     source = next((arg for arg in args if arg.endswith(SOURCE_SUFFIXES)), "?")
     report = {"cwd": cwd, "source": source, "args": pp_args}
+    if not os.path.isdir(cwd) or not os.path.exists(os.path.join(cwd, source)):
+        # Configure probes delete their scratch directories.
+        report["status"] = "skipped"
+        return report
     external, external_error = run(rnqcc, cwd, pp_args, False, timeout)
     internal, internal_error = run(rnqcc, cwd, pp_args, True, timeout)
     if external_error:
@@ -154,9 +201,17 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--json", type=Path, help="write all reports to this JSON file")
+    parser.add_argument("--ignore-attributes", action="store_true",
+                        help="ignore __attribute__ groups and #pragma lines")
+    parser.add_argument("--external-as-gnu", action="store_true",
+                        help="undefine Clang identity macros for the external preprocessor")
     parser.add_argument("compile_args", nargs="*", help="a single compile command's arguments")
     args = parser.parse_args()
 
+    global IGNORE_ATTRIBUTES
+    IGNORE_ATTRIBUTES = args.ignore_attributes
+    if args.external_as_gnu:
+        EXTERNAL_EXTRA.extend(f"-U{name}" for name in CLANG_IDENTITY_MACROS)
     if args.commands:
         commands = compile_commands(args.commands)
     elif args.compile_args:
@@ -170,7 +225,7 @@ def main() -> int:
     counts: dict[str, int] = {}
     for report in reports:
         counts[report["status"]] = counts.get(report["status"], 0) + 1
-        if report["status"] == "match":
+        if report["status"] in ("match", "skipped"):
             continue
         print(f"{report['status']}: {report['cwd']} :: {report['source']}")
         detail = report.get("detail")
@@ -182,7 +237,8 @@ def main() -> int:
     print("summary: " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
     if args.json:
         args.json.write_text(json.dumps(reports, indent=2))
-    return 0 if counts.get("match", 0) == len(reports) else 1
+    checked = len(reports) - counts.get("skipped", 0)
+    return 0 if counts.get("match", 0) == checked else 1
 
 
 if __name__ == "__main__":

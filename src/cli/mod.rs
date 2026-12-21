@@ -1324,6 +1324,30 @@ fn ordered_cli_macros(matches: &clap::ArgMatches) -> Vec<preprocess_driver::CliM
         .collect()
 }
 
+/// Whether `extern inline`/`inline` follow GNU89 rules: C90 modes, or an
+/// explicit `-fgnu89-inline` (the last of it and `-fno-gnu89-inline` wins).
+fn gnu89_inline_semantics(preprocessor_args: &[OsString]) -> bool {
+    let mut gnu89 = false;
+    for arg in preprocessor_args.iter().filter_map(|arg| arg.to_str()) {
+        if let Some(standard) = arg.strip_prefix("-std=") {
+            gnu89 = matches!(
+                standard,
+                "c89" | "c90" | "iso9899:1990" | "iso9899:199409" | "gnu89" | "gnu90"
+            );
+        } else if arg == "-ansi" {
+            gnu89 = true;
+        }
+    }
+    for arg in preprocessor_args.iter().filter_map(|arg| arg.to_str()) {
+        match arg {
+            "-fgnu89-inline" => gnu89 = true,
+            "-fno-gnu89-inline" => gnu89 = false,
+            _ => {}
+        }
+    }
+    gnu89
+}
+
 /// Environment variable recording how many rnqcc processes are on the current
 /// process chain. rnqcc exports it (incremented) to every child it spawns.
 const NESTING_ENV: &str = "RNQCC_NESTING_DEPTH";
@@ -1756,13 +1780,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             no_coalescing,
             instrument_functions,
             permissive,
-            gnu_inline_mode: extra_preprocessor_args
-                .iter()
-                .filter_map(|arg| arg.to_str()?.strip_prefix("-std="))
-                .next_back()
-                .is_some_and(|standard| {
-                    matches!(standard, "c89" | "c90" | "iso9899:1990" | "gnu89" | "gnu90")
-                }),
+            gnu_inline_mode: gnu89_inline_semantics(&extra_preprocessor_args),
             keep_temps,
             cleanup_preprocessed: preprocessed_name.generated,
             dumps,

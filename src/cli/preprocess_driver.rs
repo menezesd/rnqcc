@@ -220,6 +220,43 @@ impl preprocess::macro_expand::MacroExpansionHooks for LiveMacroExpansionHooks<'
         };
         preprocess::lexer::lex(&replacement).map(Some)
     }
+
+    fn expand_probe_operator(
+        &mut self,
+        tokens: &[preprocess::token::PpToken],
+        index: usize,
+    ) -> Result<Option<(Vec<preprocess::token::PpToken>, usize)>, String> {
+        use preprocess::predicate::PredicateOperand;
+        // An operator name without its parenthesized operand stays as is
+        // (for example a macro body that only names it).
+        let Ok(Some(parsed)) = preprocess::predicate::parse_predicate_operand(tokens, index) else {
+            return Ok(None);
+        };
+        let value = match &parsed.operand {
+            PredicateOperand::HasBuiltin { name } => preprocess::probes::has_builtin(name) as u32,
+            PredicateOperand::HasAttribute { name } => {
+                preprocess::probes::has_attribute(name) as u32
+            }
+            PredicateOperand::HasCAttribute { name } => {
+                preprocess::probes::c_attribute_version(name)
+            }
+            PredicateOperand::HasDeclspecAttribute { name } => {
+                preprocess::probes::has_declspec_attribute(name) as u32
+            }
+            PredicateOperand::HasFeature { name } => preprocess::probes::has_feature(name) as u32,
+            PredicateOperand::HasExtension { name } => {
+                preprocess::probes::has_extension(name) as u32
+            }
+            PredicateOperand::HasWarning { name } => preprocess::probes::has_warning(name) as u32,
+            PredicateOperand::IsIdentifier { name } => {
+                preprocess::probes::is_identifier(name) as u32
+            }
+            _ => return Ok(None),
+        };
+        let replacement = tokens[index]
+            .clone_with_text(preprocess::token::PpTokenKind::Number(value.to_string()));
+        Ok(Some((vec![replacement], parsed.next_index)))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -250,9 +287,9 @@ impl Default for IncludePaths {
 }
 
 impl IncludePaths {
-    fn append_system_defaults(&mut self, target: &Target) {
+    fn append_system_defaults(&mut self, target: &Target, sysroot: Option<&str>) {
         if self.use_standard_system {
-            for dir in default_system_include_dirs(target) {
+            for dir in default_system_include_dirs(target, sysroot) {
                 if !self.system.iter().any(|existing| existing == &dir) {
                     self.system.push(dir);
                 }
@@ -890,7 +927,7 @@ fn resolve_include_path_and_dir(
         }
     };
 
-    match spec {
+    let found = match spec {
         IncludeSpec::Quoted(name) | IncludeSpec::Angled(name) => dirs.into_iter().find_map(|dir| {
             let path = dir.join(name);
             path.exists().then(|| {
@@ -909,7 +946,45 @@ fn resolve_include_path_and_dir(
                 (path, origin)
             })
         }),
+    };
+    found.or_else(|| {
+        if include_next {
+            return None;
+        }
+        let (IncludeSpec::Quoted(name) | IncludeSpec::Angled(name)) = spec;
+        resolve_framework_header(name, include_paths)
+    })
+}
+
+/// Darwin framework headers: `<Name/Header.h>` lives in
+/// `Name.framework/Headers/Header.h` (or `PrivateHeaders`) under the SDK's
+/// `System/Library/Frameworks`, found next to the SDK's `usr/include`.
+fn resolve_framework_header(
+    name: &str,
+    include_paths: &IncludePaths,
+) -> Option<(PathBuf, PathBuf)> {
+    let (framework, header) = name.split_once('/')?;
+    if framework.is_empty() || header.is_empty() || Path::new(name).is_absolute() {
+        return None;
     }
+    let mut roots: Vec<PathBuf> = include_paths
+        .system
+        .iter()
+        .filter(|dir| dir.ends_with("usr/include"))
+        .filter_map(|dir| {
+            dir.parent()?
+                .parent()
+                .map(|sdk| sdk.join("System/Library/Frameworks"))
+        })
+        .collect();
+    roots.push(PathBuf::from("/Library/Frameworks"));
+    roots.into_iter().find_map(|root| {
+        let bundle = root.join(format!("{framework}.framework"));
+        ["Headers", "PrivateHeaders"].iter().find_map(|kind| {
+            let path = bundle.join(kind).join(header);
+            path.is_file().then(|| (path, bundle.join(kind)))
+        })
+    })
 }
 
 pub fn include_not_found(spec: &IncludeSpec) -> String {
@@ -5337,6 +5412,7 @@ pub fn apply_language_standard(
     flags: &[std::ffi::OsString],
 ) {
     let mut std_name: Option<String> = None;
+    let mut gnu89_inline: Option<bool> = None;
     for flag in flags {
         let text = flag.to_string_lossy();
         if let Some(value) = text.strip_prefix("-std=") {
@@ -5345,7 +5421,22 @@ pub fn apply_language_standard(
             std_name = Some("c90".to_string());
         } else if text == "-ffreestanding" {
             define_builtin_macro(macros, "__STDC_HOSTED__", "0");
+        } else if text == "-fgnu89-inline" {
+            gnu89_inline = Some(true);
+        } else if text == "-fno-gnu89-inline" {
+            gnu89_inline = Some(false);
         }
+    }
+    // C90 has no C99 inline semantics: GCC and Clang announce GNU inline.
+    let c90 = std_name.as_deref().is_some_and(|name| {
+        matches!(
+            name,
+            "c89" | "c90" | "iso9899:1990" | "iso9899:199409" | "gnu89" | "gnu90"
+        )
+    });
+    if gnu89_inline.unwrap_or(c90) {
+        macros.remove("__GNUC_STDC_INLINE__");
+        define_builtin_macro(macros, "__GNUC_GNU_INLINE__", "1");
     }
     let Some(std_name) = std_name else {
         return;
@@ -5793,14 +5884,36 @@ pub fn push_linux_gcc_include_dirs(dirs: &mut Vec<PathBuf>, target: &Target) {
     }
 }
 
-pub fn default_system_include_dirs(target: &Target) -> Vec<PathBuf> {
+pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    // An explicit sysroot (or Xcode's SDKROOT) replaces the host's headers.
+    let sysroot = sysroot
+        .map(PathBuf::from)
+        .or_else(|| {
+            (target.os == TargetOs::MacOs)
+                .then(|| std::env::var_os("SDKROOT").map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|root| root.join("usr/include").is_dir());
     for var in ["CPATH", "C_INCLUDE_PATH"] {
         if let Some(paths) = std::env::var_os(var) {
             for path in std::env::split_paths(&paths) {
                 push_existing_include_dir(&mut dirs, path);
             }
         }
+    }
+
+    if let Some(root) = sysroot {
+        push_existing_include_dir(&mut dirs, root.join("usr/local/include"));
+        if target.os == TargetOs::Linux {
+            let multiarch = match target.arch {
+                Arch::X86_64 => "usr/include/x86_64-linux-gnu",
+                Arch::AArch64 => "usr/include/aarch64-linux-gnu",
+            };
+            push_existing_include_dir(&mut dirs, root.join(multiarch));
+        }
+        push_existing_include_dir(&mut dirs, root.join("usr/include"));
+        return dirs;
     }
 
     match target.os {
@@ -6082,6 +6195,7 @@ pub fn internal_preprocess_source(
                     Directive::Include {
                         operand,
                         include_next,
+                        import,
                     } => {
                         if let Some(stats) = context.stats_mut() {
                             stats.includes += 1;
@@ -6138,6 +6252,9 @@ pub fn internal_preprocess_source(
                                 include_not_found(&spec),
                             ));
                         };
+                        if import && context.once_files.contains(&canonical_path(&include_path)) {
+                            continue;
+                        }
                         trace_include(&include_path, context);
                         record_dependency(&include_path, context);
                         let included = internal_preprocess_source(
@@ -6148,6 +6265,9 @@ pub fn internal_preprocess_source(
                             state,
                         )
                         .map_err(|err| pp_include_error(&logical_file, current_line_number, err))?;
+                        if import {
+                            context.once_files.insert(canonical_path(&include_path));
+                        }
                         unrecord_dependency(&include_path, context);
                         out.push_str(&included);
                         if !included.ends_with('\n') {
@@ -6454,6 +6574,8 @@ pub struct InternalPreprocessInvocation<'a> {
     suppress_preprocessed_output: bool,
     trace_includes: bool,
     line_markers: bool,
+    /// `--sysroot`/`-isysroot`: system headers come from `<sysroot>/usr/include`.
+    sysroot: Option<&'a str>,
 }
 
 pub fn internal_preprocess(
@@ -6484,7 +6606,7 @@ pub fn internal_preprocess(
         invocation.src.to_string()
     });
     let mut effective_include_paths = invocation.include_paths.clone();
-    effective_include_paths.append_system_defaults(invocation.target);
+    effective_include_paths.append_system_defaults(invocation.target, invocation.sysroot);
     let mut dependencies = Vec::new();
     let mut stats = InternalCppStats::enabled_from_env().then(InternalCppStats::default);
     let mut context = InternalPreprocessContext {
@@ -6720,6 +6842,7 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 suppress_preprocessed_output: invocation.suppress_preprocessed_output,
                 trace_includes: invocation.trace_includes,
                 line_markers: invocation.line_markers,
+                sysroot: invocation.sysroot,
             })
         } else {
             (|| -> Result<Vec<PathBuf>, String> {

@@ -1395,7 +1395,10 @@ impl Lexer {
             "_Noreturn" => Token::KWNoreturn,
             "_Generic" => Token::KWGeneric,
             "__auto_type" => Token::KWAutoType,
-            "__extension__" | "_Nullable" | "_Nonnull" | "_Null_unspecified" => Token::Skip, // gcc/clang extensions — skip
+            // gcc/clang extensions and Clang's nullability qualifiers (also in
+            // their `__nullable` spellings, which Clang predefines on Darwin).
+            "__extension__" | "_Nullable" | "_Nonnull" | "_Null_unspecified"
+            | "_Nullable_result" | "__nullable" | "__nonnull" | "__null_unspecified" => Token::Skip,
             "__asm__" | "__asm" | "asm" => {
                 self.skip_whitespace_and_comments()?;
                 let mut asm_volatile = false;

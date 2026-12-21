@@ -25,6 +25,32 @@ pub trait MacroExpansionHooks {
     ) -> Result<Option<Vec<PpToken>>, String> {
         Ok(None)
     }
+
+    /// Evaluate a feature-probe operator (`__has_attribute(x)`, ...) that
+    /// appears outside `#if`; Clang expands these wherever they occur.
+    /// Returns the replacement and the index just past the operator's `)`.
+    fn expand_probe_operator(
+        &mut self,
+        _tokens: &[PpToken],
+        _index: usize,
+    ) -> Result<Option<(Vec<PpToken>, usize)>, String> {
+        Ok(None)
+    }
+}
+
+/// Probe operators Clang evaluates during ordinary macro expansion.
+pub fn is_expression_probe_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "__has_attribute"
+            | "__has_builtin"
+            | "__has_feature"
+            | "__has_extension"
+            | "__has_c_attribute"
+            | "__has_declspec_attribute"
+            | "__has_warning"
+            | "__is_identifier"
+    )
 }
 
 struct NoMacroExpansionHooks;
@@ -400,6 +426,16 @@ fn expand_macros_rescan(
                 }
             }
             None => {
+                if is_expression_probe_operator(name) {
+                    if let Some((replacement, next_index)) =
+                        hooks.expand_probe_operator(tokens, index)?
+                    {
+                        stats.record_hook_expansion(name);
+                        out.extend(replacement);
+                        index = next_index;
+                        continue;
+                    }
+                }
                 if let Some(replacement) = hooks.expand_unknown_ident(token, name)? {
                     stats.record_hook_expansion(name);
                     out.extend(expand_macros_inner(

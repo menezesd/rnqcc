@@ -35,6 +35,8 @@ pub enum Directive {
     Include {
         operand: IncludeOperand,
         include_next: bool,
+        /// `#import`: include the file only if it was not included before.
+        import: bool,
     },
     Embed {
         tokens: Vec<PpToken>,
@@ -105,10 +107,17 @@ pub fn parse_directive_tokens(tokens: &[PpToken]) -> Result<Option<Directive>, S
         "include" => Directive::Include {
             operand: parse_include_operand(rest)?,
             include_next: false,
+            import: false,
         },
         "include_next" => Directive::Include {
             operand: parse_include_operand(rest)?,
             include_next: true,
+            import: false,
+        },
+        "import" => Directive::Include {
+            operand: parse_include_operand(rest)?,
+            include_next: false,
+            import: true,
         },
         "embed" => Directive::Embed {
             tokens: trim_tokens(rest),
@@ -488,6 +497,7 @@ mod tests {
             Directive::Include {
                 operand: IncludeOperand::Literal(HeaderName::Angled("stdio.h".to_string())),
                 include_next: false,
+                import: false,
             }
         );
         assert_eq!(
@@ -495,6 +505,7 @@ mod tests {
             Directive::Include {
                 operand: IncludeOperand::Literal(HeaderName::Quoted("local.h".to_string())),
                 include_next: false,
+                import: false,
             }
         );
         Ok(())
@@ -530,6 +541,7 @@ mod tests {
                     r#"dir/a\\\" spaced header.h"#.to_string()
                 )),
                 include_next: false,
+                import: false,
             }
         );
         Ok(())
@@ -544,6 +556,7 @@ mod tests {
                     "my headers/local config.h".to_string()
                 )),
                 include_next: false,
+                import: false,
             }
         );
         Ok(())
@@ -558,6 +571,7 @@ mod tests {
                     "vendor-1/sys.bits/config+abi_v2.h".to_string()
                 )),
                 include_next: false,
+                import: false,
             }
         );
         Ok(())
@@ -630,6 +644,7 @@ mod tests {
             Directive::Include {
                 operand: IncludeOperand::Literal(HeaderName::Angled("digraph.h".to_string())),
                 include_next: false,
+                import: false,
             }
         );
         Ok(())

@@ -26170,6 +26170,111 @@ fn applies_pragma_pack_when_compiling_preprocessed_input() {
     assert_eq!(status.code(), Some(0));
 }
 
+fn internal_cpp_output(name: &str, source: &str, args: &[&str]) -> String {
+    let src = TempPath::new(name, "c");
+    std::fs::write(src.path(), source).unwrap();
+    let output = Command::new(rnqcc())
+        .arg("--internal-cpp")
+        .args(args)
+        .arg("-E")
+        .arg(src.path())
+        .output()
+        .expect("failed to run rnqcc");
+    assert!(output.status.success(), "{}", stderr(output));
+    stdout(output)
+}
+
+#[test]
+fn internal_cpp_expands_probe_operators_outside_if() {
+    let text = internal_cpp_output(
+        "probe-expansion",
+        "#define CAT(a,b) CAT_(a,b)\n#define CAT_(a,b) a##b\n\
+         #define CHOOSE_0(...)\n#define CHOOSE_1(...) __VA_ARGS__\n\
+         #define ATTR(x, ...) CAT(CHOOSE_, __has_attribute(x))(__attribute__((__##x##__(__VA_ARGS__))))\n\
+         ATTR(visibility, \"default\") int a = __has_builtin(__builtin_expect) + __has_attribute(no_such_attr_xyz);\n",
+        &[],
+    );
+    assert!(
+        text.contains("__attribute__((__visibility__(\"default\"))) int a = 1 + 0;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn internal_cpp_import_includes_once() {
+    let dir = TempPath::new("import-dir", "d");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(dir.path().join("h.h"), "int from_header;\n").unwrap();
+    let source = format!(
+        "#import \"{0}/h.h\"\n#import \"{0}/h.h\"\n#include \"{0}/h.h\"\nint after;\n",
+        dir.path().display()
+    );
+    let text = internal_cpp_output("import-once", &source, &[]);
+    assert_eq!(text.matches("int from_header;").count(), 1, "{text}");
+}
+
+#[test]
+fn internal_cpp_c90_modes_announce_gnu_inline() {
+    for args in [
+        &["-std=c89"][..],
+        &["-ansi"][..],
+        &["-std=c99", "-fgnu89-inline"][..],
+    ] {
+        let text = internal_cpp_output(
+            "gnu-inline",
+            "#ifdef __GNUC_GNU_INLINE__\nint gnu;\n#endif\n#ifdef __GNUC_STDC_INLINE__\nint stdc;\n#endif\n",
+            args,
+        );
+        assert!(
+            text.contains("int gnu;") && !text.contains("int stdc;"),
+            "{args:?}: {text}"
+        );
+    }
+    let text = internal_cpp_output(
+        "stdc-inline",
+        "#ifdef __GNUC_STDC_INLINE__\nint stdc;\n#endif\n",
+        &["-std=c99"],
+    );
+    assert!(text.contains("int stdc;"), "{text}");
+}
+
+#[test]
+fn internal_cpp_uses_sysroot_for_system_headers() {
+    let root = TempPath::new("sysroot", "d");
+    std::fs::create_dir_all(root.path().join("usr/include")).unwrap();
+    std::fs::write(
+        root.path().join("usr/include/only_in_sysroot.h"),
+        "int from_sysroot;\n",
+    )
+    .unwrap();
+    let text = internal_cpp_output(
+        "sysroot-include",
+        "#include <only_in_sysroot.h>\n",
+        &["--sysroot", root.path().to_str().unwrap()],
+    );
+    assert!(text.contains("int from_sysroot;"), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn internal_cpp_finds_framework_headers() {
+    let source = "#include <CoreFoundation/CoreFoundation.h>\n\
+        int main(void) {\n\
+            CFStringRef s = CFStringCreateWithCString(NULL, \"xy\", kCFStringEncodingUTF8);\n\
+            long n = CFStringGetLength(s);\n\
+            CFRelease(s);\n\
+            return n == 2 ? 0 : 1;\n\
+        }\n";
+    assert_eq!(
+        compile_and_run(
+            "framework-header",
+            source,
+            &["--internal-cpp", "-framework", "CoreFoundation"]
+        ),
+        Some(0)
+    );
+}
+
 #[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();

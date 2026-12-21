@@ -1971,10 +1971,18 @@ fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
     let texts: Vec<&str> = args.iter().skip(1).filter_map(|arg| arg.to_str()).collect();
     let mut target = Target::host();
     let mut cc: Option<String> = None;
+    let mut has_input = false;
     let mut index = 0;
     while index < texts.len() {
         let text = texts[index];
         let value = |prefix: &str| text.strip_prefix(prefix).map(str::to_string);
+        if matches!(text, "-o" | "-x" | "-I" | "-D" | "-U" | "-arch") {
+            index += 2;
+            continue;
+        }
+        if !text.starts_with('-') || text == "-" {
+            has_input = true;
+        }
         if text == "-t" || text == "--target" || text == "--cc" {
             if let Some(next) = texts.get(index + 1) {
                 if text == "--cc" {
@@ -2009,7 +2017,18 @@ fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
                 | "-print-sysroot"
         ) || text.starts_with("-print-prog-name=")
             || text.starts_with("-print-file-name=")
-    })?;
+    });
+    let Some(query) = query else {
+        // `cc -v` with nothing to compile identifies the compiler; configure
+        // scripts grep it for "gcc"/"clang" to pick GCC-compatible flags.
+        if !has_input && texts.contains(&"-v") {
+            eprintln!("rnqcc version 0.2.0 (gcc version 4.2.1 compatible)");
+            eprintln!("Target: {}", gnu_triple(target));
+            eprintln!("Thread model: posix");
+            return Some(Ok(()));
+        }
+        return None;
+    };
     Some(match *query {
         // Matches the predefined __GNUC__/__GNUC_MINOR__/__GNUC_PATCHLEVEL__.
         "-dumpversion" | "-dumpfullversion" => {

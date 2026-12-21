@@ -26520,6 +26520,10 @@ fn answers_gcc_driver_information_queries() {
     assert!(machine.status.success());
     assert_eq!(stdout(machine).trim(), "x86_64-pc-linux-gnu");
 
+    let banner = Command::new(rnqcc()).arg("-v").output().unwrap();
+    assert!(banner.status.success());
+    assert!(stderr(banner).contains("gcc version"));
+
     let machine = Command::new(rnqcc())
         .args(["--target=aarch64-linux", "-dumpmachine"])
         .output()

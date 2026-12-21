@@ -5884,6 +5884,30 @@ pub fn push_linux_gcc_include_dirs(dirs: &mut Vec<PathBuf>, target: &Target) {
     }
 }
 
+/// Directory holding rnqcc's portable `<arm_neon.h>` (NEON intrinsics as
+/// GNU vector element loops). It is searched before the system headers on
+/// AArch64 so code that includes the header unconditionally still builds.
+pub fn neon_shim_include_dir() -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    const HEADER: &str = include_str!("../virtual_headers/arm_neon.h");
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        HEADER.hash(&mut hasher);
+        let dir = std::env::temp_dir().join(format!("rnqcc-shims-{:016x}", hasher.finish()));
+        let header = dir.join("arm_neon.h");
+        if std::fs::read_to_string(&header).is_ok_and(|text| text == HEADER) {
+            return Some(dir);
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let staging = dir.join(format!("arm_neon.h.{}.tmp", std::process::id()));
+        std::fs::write(&staging, HEADER).ok()?;
+        std::fs::rename(&staging, &header).ok()?;
+        Some(dir)
+    })
+    .clone()
+}
+
 pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     // An explicit sysroot (or Xcode's SDKROOT) replaces the host's headers.
@@ -6607,6 +6631,11 @@ pub fn internal_preprocess(
     });
     let mut effective_include_paths = invocation.include_paths.clone();
     effective_include_paths.append_system_defaults(invocation.target, invocation.sysroot);
+    if invocation.target.arch == Arch::AArch64 && effective_include_paths.use_standard_system {
+        if let Some(dir) = neon_shim_include_dir() {
+            effective_include_paths.system.insert(0, dir);
+        }
+    }
     let mut dependencies = Vec::new();
     let mut stats = InternalCppStats::enabled_from_env().then(InternalCppStats::default);
     let mut context = InternalPreprocessContext {
@@ -6906,6 +6935,13 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 }
                 if let Some(sysroot) = invocation.sysroot {
                     args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
+                }
+                if invocation.target.arch == Arch::AArch64
+                    && invocation.include_paths.use_standard_system
+                {
+                    if let Some(dir) = neon_shim_include_dir() {
+                        args.extend([OsString::from("-isystem"), dir.into_os_string()]);
+                    }
                 }
                 args.extend(invocation.extra_preprocessor_args.iter().cloned());
                 args.extend(invocation.cli_macros.iter().flat_map(CliMacro::driver_args));

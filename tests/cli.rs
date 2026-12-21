@@ -26705,6 +26705,31 @@ fn atomic_type_names_quiet_comparisons_and_darwin_link_flags() {
     assert_eq!(compile_and_run("atomic-typename", source, args), Some(0));
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn portable_arm_neon_header_computes_like_neon() {
+    let source = "#include <arm_neon.h>\n\
+        int main(void) {\n\
+            uint8_t buf[16], out[16];\n\
+            for (int i = 0; i < 16; i++) buf[i] = (uint8_t)(i * 3);\n\
+            uint8x16_t v = vld1q_u8(buf);\n\
+            vst1q_u8(out, veorq_u8(v, vdupq_n_u8(0x0f)));\n\
+            uint32x4_t a = vdupq_n_u32(4);\n\
+            uint32x4_t s = vshrq_n_u32(vshlq_n_u32(vaddq_u32(a, a), 3), 2);\n\
+            uint16x8_t p = vpaddlq_u8(vcntq_u8(v));\n\
+            uint64x2_t q = vreinterpretq_u64_u8(v);\n\
+            uint8x16_t t = vqtbl1q_u8(v, vdupq_n_u8(2));\n\
+            if (out[5] != 0 || vgetq_lane_u32(s, 3) != 16 || vaddvq_u16(p) != 42) return 1;\n\
+            if (vgetq_lane_u64(q, 0) != 0x15120f0c09060300ULL || t[7] != 6) return 2;\n\
+            return vmaxvq_u8(v) == 45 && vaddlvq_u8(v) == 360 ? 0 : 3;\n\
+        }\n";
+    assert_eq!(compile_and_run("neon-shim", source, &[]), Some(0));
+    assert_eq!(
+        compile_and_run("neon-shim-icpp", source, &["--internal-cpp"]),
+        Some(0)
+    );
+}
+
 #[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();

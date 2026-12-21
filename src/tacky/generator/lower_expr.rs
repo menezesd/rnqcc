@@ -2226,6 +2226,11 @@ impl TackyGen {
         // so decide "struct-valued" from the arms' static types, not the value.
         let arms_are_struct =
             self.typeof_exp(&then_exp).is_struct() && self.typeof_exp(&else_exp).is_struct();
+        // `c ? NULL : (T *)p` has type `T *`; type the result from the whole
+        // expression rather than from whichever arm is emitted first.
+        let null_then_arm_type = Self::is_c_null_pointer_constant(&then_exp)
+            .then(|| self.typeof_exp(&else_exp))
+            .filter(FullType::is_pointer);
         let cond_val = self.emit_condition_value(cond)?;
         let else_label = self.fresh_label("cond_else");
         let end_label = self.fresh_label("cond_end");
@@ -2343,7 +2348,7 @@ impl TackyGen {
         }
         if then_type == CType::Pointer && matches!(then_ft, FullType::Pointer(_)) {
             let else_exp_for_type = else_exp.clone();
-            let result = self.fresh_tmp_full(&then_ft);
+            let result = self.fresh_tmp_full(null_then_arm_type.as_ref().unwrap_or(&then_ft));
             self.emit(TackyInstr::Copy {
                 src: then_val,
                 dst: result.clone(),

@@ -3287,7 +3287,12 @@ impl Parser {
                     | Token::KWRestrict
                     | Token::KWThreadLocal
                     | Token::KWRegister
-                    | Token::KWAuto,
+                    | Token::KWAuto
+                    // Function attributes before a parameter's type
+                    // (git's `NORETURN_PTR report_fn routine`) do not
+                    // change the parameter's type.
+                    | Token::AttributeNoreturn
+                    | Token::AttributeNoInstrumentFunction,
                 ) => {
                     self.advance()?;
                 }

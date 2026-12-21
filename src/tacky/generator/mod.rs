@@ -2084,6 +2084,25 @@ impl TackyGen {
         Ok(())
     }
 
+    /// A null pointer constant in the C sense: an integer constant zero, or
+    /// one cast to `void *`.
+    fn is_c_null_pointer_constant(exp: &Exp) -> bool {
+        match exp {
+            Exp::Constant(0)
+            | Exp::LongConstant(0)
+            | Exp::UIntConstant(0)
+            | Exp::ULongConstant(0) => true,
+            Exp::Cast(_, Some(FullType::Pointer(inner)), value) => {
+                matches!(inner.as_ref(), FullType::Scalar(CType::Void))
+                    && Self::is_c_null_pointer_constant(value)
+            }
+            Exp::Cast(ctype, None, value) => {
+                *ctype != CType::Pointer && Self::is_c_null_pointer_constant(value)
+            }
+            _ => false,
+        }
+    }
+
     fn is_null_pointer_constant(exp: &Exp) -> bool {
         matches!(
             exp,
@@ -2485,6 +2504,14 @@ impl TackyGen {
             Exp::Conditional(_, then_e, else_e) => {
                 let t = self.typeof_exp(then_e);
                 let e = self.typeof_exp(else_e);
+                // C11 6.5.15p6: a null pointer constant arm takes the other
+                // arm's pointer type (`p ? (T *)p : NULL` is a `T *`).
+                if Self::is_c_null_pointer_constant(then_e) && e.is_pointer() {
+                    return e;
+                }
+                if Self::is_c_null_pointer_constant(else_e) && t.is_pointer() {
+                    return t;
+                }
                 match (&t, &e) {
                     (FullType::Scalar(tt), FullType::Scalar(et))
                         if tt == et && tt.is_small_integer() =>

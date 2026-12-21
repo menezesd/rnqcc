@@ -26319,6 +26319,24 @@ fn accepts_dollar_in_identifiers_and_member_sizeof_constants() {
 }
 
 #[test]
+fn conditional_with_null_arm_takes_the_pointer_arm_type() {
+    let source = "#include <stddef.h>\n\
+        struct conn { int ctx; };\n\
+        struct ssl { int type; struct conn c; };\n\
+        static int f(struct ssl *s) {\n\
+            int a = (s == NULL ? NULL : (struct conn *)&s->c)->ctx;\n\
+            int b = (s ? (struct conn *)&s->c : NULL)->ctx;\n\
+            int c = (s == NULL ? NULL : (s->type ? (struct conn *)&s->c : (s->type > 1 ? (struct conn *)0 : NULL)))->ctx;\n\
+            int d = (s ? (struct conn *)&s->c : 0)->ctx;\n\
+            return a + b + c + d;\n\
+        }\n\
+        typedef void (*report_fn)(const char *);\n\
+        void set_routine(__attribute__((__noreturn__)) report_fn routine);\n\
+        int main(void) { struct ssl s = { 1, { 5 } }; return f(&s) == 20 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("null-conditional", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

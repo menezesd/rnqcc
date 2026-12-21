@@ -429,10 +429,12 @@ impl Parser {
         ) {
             return;
         }
-        let Some(open) = (self.pos + 1..self.tokens.len().min(self.pos + 8))
-            .find(|&index| self.tokens[index] == Token::OpenBrace)
-        else {
-            return;
+        // The tag body brace follows the keyword directly or after the tag;
+        // anything else (`struct S f(void) { ... }`) is not a tag body.
+        let open = match (self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2)) {
+            (Some(Token::OpenBrace), _) => self.pos + 1,
+            (Some(Token::Identifier(_)), Some(Token::OpenBrace)) => self.pos + 2,
+            _ => return,
         };
         let mut depth = 0usize;
         let mut close = None;

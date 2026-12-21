@@ -26448,6 +26448,8 @@ fn storage_class_after_tag_body_and_positional_after_designator() {
     let source = "enum e { A, B } typedef et;\n\
         struct s { int x; } typedef st;\n\
         struct three { int a, b, c; };\n\
+        struct three make(void) { struct three t = {1, 2, 3}; return t; }\n\
+        typedef struct three three_t;\n\
         int main(void) {\n\
             struct q { int y; } typedef qt;\n\
             qt z = {4};\n\

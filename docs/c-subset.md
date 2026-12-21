@@ -74,10 +74,17 @@ assembly/linking.
   `__builtin_offsetof` for struct/union member designators,
   `__builtin_unreachable`, `__builtin_trap`, `__attribute__`, `__declspec`,
   simple `asm(...)` symbol annotations, and C++-style `[[...]]` attributes.
-  Nonempty extended, volatile, or `asm goto` assembly is rejected
-  unless a recognized compatibility lowering exists; a small set of x87
-  idioms is supported. Empty asm annotations are accepted with limited operand
-  handling, but their memory clobbers do not act as optimizer barriers.
+- GNU basic and extended inline assembly is supported on both backends:
+  numbered and `[named]` outputs and inputs, `=`/`+`/`&` modifiers, `r`/`g`
+  registers, fixed x86-64 `a`/`b`/`c`/`d`/`S`/`D` registers, FP/SIMD `w`
+  (AArch64) and `x` (x86-64) registers (integers in them move bit-for-bit),
+  memory (`m`, AArch64 `Q`), immediates (`i`, `n`, ...), matching (`"0"`)
+  constraints, register clobbers (callee-saved ones are saved around the
+  template), and template modifiers such as `%w0`, `%x1`, `%k0`, `%b0`, `%c0`,
+  `%[name]`, `%=`, and `{att|intel}` alternatives. The optimizer treats an asm
+  statement like a call. `asm goto` and x87 stack constraints (`t`, `u`, `f`)
+  are rejected with a diagnostic; empty-template asm is still accepted as a
+  no-op compatibility barrier, and a few x87 idioms keep their C lowering.
 - GNU statement expressions of the form `({ ... expr; })` are supported for
   scalar and aggregate-side-effect macros; the value is the final expression
   statement, or `void` when the block does not end in an expression statement.
@@ -122,7 +129,10 @@ assembly/linking.
   libc-style control/allocation helpers including
   `__builtin_abort`, `__builtin_exit`, `__builtin_printf`,
   `__builtin_sprintf`, `__builtin_snprintf`, `__builtin_puts`,
-  `__builtin_alloca`, `__builtin_malloc`, `__builtin_free`, and standard
+  `__builtin_alloca` (a run-time size is served from the heap and freed
+  when the function returns, since frames are addressed from a fixed stack
+  pointer; memory abandoned by `longjmp` is not reclaimed),
+  `__builtin_malloc`, `__builtin_free`, and standard
   absolute-value helpers, floating math aliases including `__builtin_fabs`,
   `__builtin_copysign`, `__builtin_pow`, and complex conjugate families,
   `__builtin_object_size`, `__builtin_dynamic_object_size`, and libc-style
@@ -242,7 +252,19 @@ assembly/linking.
 - Full source spans are not carried through every diagnostic yet.
 - The internal preprocessor intentionally does not exactly mirror every hosted
   compiler predefined macro, compiler-specific header directive, or macro
-  expansion corner case yet.
+  expansion corner case yet. It does not claim to be Clang (`__clang__` and
+  `__BLOCKS__` stay undefined), so Darwin headers take their GCC paths.
+  `scripts/cpp_parity.py` replays logged compile commands through both
+  preprocessors and reports the first token difference; `--external-as-gnu`
+  and `--ignore-attributes` filter out compiler-identity and availability
+  noise.
+- Positional initializers aimed at an anonymous struct/union member (rather
+  than at one of its fields) are not supported: anonymous members are flattened
+  into the enclosing layout.
+- NEON/SVE intrinsics (`<arm_neon.h>`) and x86 SIMD intrinsics are not
+  supported; their feature macros are left undefined so portable fallbacks are
+  chosen, but projects that include `<arm_neon.h>` unconditionally on AArch64
+  do not build.
 - Full arbitrary-width `_BitInt(N)` needs a real bit-precise integer type in the
   rich type representation, usual arithmetic conversions that preserve precision
   and signedness, constant folding with unsigned modulo behavior at result

@@ -34,6 +34,7 @@ sources with existing `.o`, `.a`, `.so`, and `.dylib` artifacts.
 | struct copies and member access | yes | yes |
 | small aggregate args/returns | yes | yes |
 | large aggregate arguments/hidden returns | stack args | indirect args |
+| GNU extended inline asm | yes | yes |
 | cross-target assembly with `-S` | yes | yes |
 | object/executable output | host target only | host target only |
 
@@ -127,6 +128,14 @@ results, and checks that they can share an on-disk database:
 
 ```sh
 python3 scripts/sqlite_oracle.py /path/to/sqlite-amalgamation
+```
+
+To compare the internal preprocessor with the external one on a real build,
+log compile commands as JSON lines (`{"cwd": ..., "args": [...]}`, for example
+from a wrapper used as `CC`) and replay them:
+
+```sh
+python3 scripts/cpp_parity.py --commands build-commands.jsonl --external-as-gnu --ignore-attributes
 ```
 
 The Linux AArch64 ABI oracle runs freestanding programs under QEMU and checks

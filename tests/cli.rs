@@ -26276,6 +26276,49 @@ fn internal_cpp_finds_framework_headers() {
 }
 
 #[test]
+fn dynamic_alloca_survives_deep_recursion_and_is_released() {
+    // A run-time alloca size used to reserve a fixed 1 MiB frame area, which
+    // overflowed QuickJS's stack limit and broke deep recursion.
+    let source = "#include <string.h>\n\
+        static int depth_sum(int n, int width) {\n\
+            char *buf = __builtin_alloca(width + n);\n\
+            memset(buf, n & 0x7f, width + n);\n\
+            if (n == 0) return buf[0];\n\
+            int r = depth_sum(n - 1, width);\n\
+            if (n % 3 == 0) return buf[width] + r;\n\
+            char *more = __builtin_alloca(n * 4);\n\
+            memset(more, 1, n * 4);\n\
+            return buf[width] + r + more[n * 4 - 1];\n\
+        }\n\
+        int main(void) {\n\
+            long total = 0;\n\
+            for (int i = 0; i < 200; i++) total += depth_sum(2000, 3000);\n\
+            return total == 200L * 126494 ? 0 : 1;\n\
+        }\n";
+    for args in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("dynamic-alloca", source, args),
+            Some(0),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn accepts_dollar_in_identifiers_and_member_sizeof_constants() {
+    let source = "struct rec { int id; char name[24]; double v; };\n\
+        static const unsigned char name_size = (unsigned char)sizeof(((struct rec *)0)->name);\n\
+        static const unsigned long total = 8 + sizeof(((struct rec *)0)->v);\n\
+        static int my$counter = 3;\n\
+        int main(void) { return name_size == 24 && total == 16 && my$counter == 3 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("dollar-ident", source, &[]), Some(0));
+    assert_eq!(
+        compile_and_run("dollar-ident-icpp", source, &["--internal-cpp"]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

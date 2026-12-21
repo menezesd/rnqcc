@@ -1016,23 +1016,7 @@ impl TackyGen {
             )
             .and_then(|constant| usize::try_from(constant.value).ok());
             let Some(size) = size else {
-                let _ = self.emit_exp(args[0].clone())?;
-                let name = format!("__alloca_dynamic.{}", self.current_function);
-                let size = 1024 * 1024;
-                if !self.array_sizes.contains_key(&name) {
-                    let ft = FullType::Array {
-                        elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
-                        size,
-                    };
-                    self.register_var(&name, ft);
-                    self.array_sizes.insert(name.clone(), size);
-                }
-                let dst = self.fresh_tmp_full(&Self::void_pointer_type());
-                self.emit(TackyInstr::GetAddress {
-                    src: TackyVal::Var(name),
-                    dst: dst.clone(),
-                });
-                return Ok((dst, CType::Pointer));
+                return self.emit_dynamic_alloca(args[0].clone());
             };
             if size == 0 {
                 let dst = self.fresh_tmp_full(&Self::void_pointer_type());
@@ -5552,6 +5536,82 @@ impl TackyGen {
             }
             Statement::Null => {}
         }
+        Ok(())
+    }
+
+    /// `alloca(n)` with a run-time size. The backends address locals relative
+    /// to a fixed stack pointer, so the block comes from the heap: each one is
+    /// prefixed with a link to the previous block and the chain is freed on
+    /// every return (see [`TackyGen::release_dynamic_allocas`]).
+    fn emit_dynamic_alloca(&mut self, size: Exp) -> TackyResult<(TackyVal, CType)> {
+        const HEADER: i64 = 16;
+        let head = match &self.dynamic_alloca_head {
+            Some(head) => head.clone(),
+            None => {
+                let head = format!("__alloca_chain.{}", self.next_tmp_name());
+                self.register_var(&head, Self::void_pointer_type());
+                self.dynamic_alloca_head = Some(head.clone());
+                head
+            }
+        };
+        let (size_val, size_type) = self.emit_exp(size)?;
+        let size_val = self.convert_to(size_val, size_type, CType::ULong);
+        let total = self.fresh_tmp(CType::ULong);
+        self.emit(TackyInstr::Binary {
+            op: TackyBinaryOp::Add,
+            left: size_val,
+            right: TackyVal::Constant(HEADER),
+            dst: total.clone(),
+        });
+        let TackyVal::Var(total_name) = total else {
+            unreachable!("fresh temporaries are variables");
+        };
+        let (block, _) = self.emit_exp(Exp::FunctionCall(
+            "__builtin_malloc".to_string(),
+            vec![Exp::Var(total_name)],
+        ))?;
+        self.emit(TackyInstr::Store {
+            src: TackyVal::Var(head.clone()),
+            dst_ptr: block.clone(),
+        });
+        self.emit(TackyInstr::Copy {
+            src: block.clone(),
+            dst: TackyVal::Var(head),
+        });
+        let dst = self.fresh_tmp_full(&Self::void_pointer_type());
+        self.emit(TackyInstr::AddPtr {
+            ptr: block,
+            index: TackyVal::Constant(HEADER),
+            scale: 1,
+            dst: dst.clone(),
+        });
+        Ok((dst, CType::Pointer))
+    }
+
+    /// Free the dynamic-alloca chain headed by `head` (emitted before returns).
+    pub(super) fn release_dynamic_allocas(&mut self, head: &str) -> TackyResult<()> {
+        let loop_label = self.fresh_label("alloca_free_loop");
+        let done_label = self.fresh_label("alloca_free_done");
+        self.emit(TackyInstr::Label(loop_label.clone()));
+        self.emit(TackyInstr::JumpIfZero(
+            TackyVal::Var(head.to_string()),
+            done_label.clone(),
+        ));
+        let next = self.fresh_tmp_full(&Self::void_pointer_type());
+        self.emit(TackyInstr::Load {
+            src_ptr: TackyVal::Var(head.to_string()),
+            dst: next.clone(),
+        });
+        self.emit_exp(Exp::FunctionCall(
+            "__builtin_free".to_string(),
+            vec![Exp::Var(head.to_string())],
+        ))?;
+        self.emit(TackyInstr::Copy {
+            src: next,
+            dst: TackyVal::Var(head.to_string()),
+        });
+        self.emit(TackyInstr::Jump(loop_label));
+        self.emit(TackyInstr::Label(done_label));
         Ok(())
     }
 }

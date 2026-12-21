@@ -1676,6 +1676,8 @@ impl Parser {
             "__builtin___strncpy_chk" => ("__builtin_strncpy", 3),
             "__builtin___strcat_chk" => ("__builtin_strcat", 2),
             "__builtin___strncat_chk" => ("__builtin_strncat", 3),
+            "__builtin___stpncpy_chk" => ("stpncpy", 3),
+            "__builtin___memccpy_chk" => ("memccpy", 4),
             _ => return None,
         };
         Some(if args.len() > keep_args {

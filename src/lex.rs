@@ -157,11 +157,12 @@ fn parse_hex_float_bits(
 }
 
 fn is_ident_start(ch: char) -> bool {
-    ch == '_' || unicode_ident::is_xid_start(ch)
+    // GCC and Clang accept `$` in identifiers (Darwin's `close$NOCANCEL`).
+    ch == '_' || ch == '$' || unicode_ident::is_xid_start(ch)
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || unicode_ident::is_xid_continue(ch)
+    ch == '_' || ch == '$' || unicode_ident::is_xid_continue(ch)
 }
 
 fn is_identifier_text(text: &str) -> bool {

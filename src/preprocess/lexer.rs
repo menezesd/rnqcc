@@ -365,11 +365,12 @@ impl Lexer {
 }
 
 pub(crate) fn is_ident_start(ch: char) -> bool {
-    ch == '_' || unicode_ident::is_xid_start(ch)
+    // GCC and Clang accept `$` in identifiers (Darwin's `close$NOCANCEL`).
+    ch == '_' || ch == '$' || unicode_ident::is_xid_start(ch)
 }
 
 pub(crate) fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || unicode_ident::is_xid_continue(ch)
+    ch == '_' || ch == '$' || unicode_ident::is_xid_continue(ch)
 }
 
 fn starts_string_or_char_literal(ch: char, next: Option<char>, after_next: Option<char>) -> bool {

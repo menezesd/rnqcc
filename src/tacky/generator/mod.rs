@@ -316,6 +316,9 @@ pub struct TackyGen {
     string_counter: usize,
     instructions: Vec<TackyInstr>,
     current_function: String,
+    /// Hidden local heading the list of heap blocks behind this function's
+    /// non-constant `alloca` calls; freed on every return.
+    dynamic_alloca_head: Option<String>,
     current_function_params: Vec<String>,
     current_function_locals: HashSet<String>,
     label_address_function: Option<String>,
@@ -389,6 +392,7 @@ impl TackyGen {
             string_counter: 0,
             instructions: Vec::new(),
             current_function: String::new(),
+            dynamic_alloca_head: None,
             current_function_params: Vec::new(),
             current_function_locals: HashSet::new(),
             label_address_function: None,

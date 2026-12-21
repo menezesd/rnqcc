@@ -1821,7 +1821,7 @@ impl TackyGen {
                         &self.static_const_values,
                         &self.static_wide_const_values,
                     )
-                    .ok_or_else(|| "Static variable initializer must be a constant".to_string())?;
+                    .ok_or_else(|| non_constant_static_initializer(init))?;
                     builder.put(
                         base_offset,
                         make_static_wide_integer_init(
@@ -1909,7 +1909,7 @@ impl TackyGen {
                 &self.static_const_values,
                 &self.static_wide_const_values,
             )
-            .ok_or_else(|| "Static variable initializer must be a constant".to_string())?;
+            .ok_or_else(|| non_constant_static_initializer(exp))?;
             return Ok(static_wide_integer_as_narrow_constant(value, target).as_scalar_value());
         }
         if let Some(value) = eval_static_integer_constant_exp_with_context_and_values(
@@ -1929,7 +1929,7 @@ impl TackyGen {
         ) {
             return Ok(static_wide_integer_as_narrow_constant(value, target).as_scalar_value());
         }
-        Err("Static variable initializer must be a constant".to_string())
+        Err(non_constant_static_initializer(exp))
     }
 
     pub(super) fn eval_static_complex_constant_init(
@@ -2788,7 +2788,7 @@ impl TackyGen {
                         &self.static_const_values,
                         &self.static_wide_const_values,
                     )
-                    .ok_or_else(|| "Static variable initializer must be a constant".to_string())?
+                    .ok_or_else(|| non_constant_static_initializer(init))?
                 } else {
                     StaticWideIntegerConstant::new(0, !vd.var_type.is_signed())
                 };
@@ -4353,6 +4353,8 @@ impl TackyGen {
         &mut self,
         func: FunctionDeclaration,
     ) -> TackyResult<Option<TackyFunction>> {
+        // Nested functions are emitted while their parent is in progress.
+        let saved_dynamic_alloca_head = self.dynamic_alloca_head.take();
         self.function_symbols.insert(func.name.clone());
         let param_types: Vec<CType> = func.params.iter().map(|(_, t, _)| *t).collect();
         self.func_types.insert(
@@ -4692,6 +4694,20 @@ impl TackyGen {
         self.warned_deprecated_vars = saved_warned_deprecated_vars;
         emit_result?;
         self.emit(TackyInstr::Return(TackyVal::Constant(0)));
+        if let Some(head) = self.dynamic_alloca_head.take() {
+            let body = std::mem::take(&mut self.instructions);
+            self.emit(TackyInstr::Copy {
+                src: TackyVal::Constant(0),
+                dst: TackyVal::Var(head.clone()),
+            });
+            for instr in body {
+                if matches!(instr, TackyInstr::Return(_)) {
+                    self.release_dynamic_allocas(&head)?;
+                }
+                self.instructions.push(instr);
+            }
+        }
+        self.dynamic_alloca_head = saved_dynamic_alloca_head;
         self.apply_function_instrumentation(func.no_instrument_function);
 
         Ok(Some(TackyFunction {

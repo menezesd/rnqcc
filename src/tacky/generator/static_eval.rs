@@ -188,6 +188,47 @@ pub(super) fn eval_static_expr_full_type(
     }
 }
 
+/// [`eval_static_expr_full_type`] that also types member accesses, so
+/// `sizeof(((T *)0)->member)` (a common field-size idiom) is a constant.
+pub(super) fn eval_static_expr_full_type_with_structs(
+    exp: &Exp,
+    full_types: &IndexMap<String, FullType>,
+    struct_defs: &IndexMap<String, StructDef>,
+) -> Option<FullType> {
+    let member_type = |base: FullType, member: &str| -> Option<FullType> {
+        let FullType::Struct(tag) = base else {
+            return None;
+        };
+        struct_defs
+            .get(&tag)?
+            .members
+            .iter()
+            .find(|candidate| candidate.name == member)
+            .map(|found| found.member_full_type.clone())
+    };
+    let recurse =
+        |inner: &Exp| eval_static_expr_full_type_with_structs(inner, full_types, struct_defs);
+    match exp {
+        Exp::Dot(base, member) => member_type(recurse(base)?, member),
+        Exp::Arrow(base, member) => match recurse(base)? {
+            FullType::Pointer(pointee) | FullType::Array { elem: pointee, .. } => {
+                member_type(*pointee, member)
+            }
+            _ => None,
+        },
+        Exp::Unary(UnaryOp::Deref, inner) => match recurse(inner)? {
+            FullType::Pointer(pointee) | FullType::Array { elem: pointee, .. } => Some(*pointee),
+            _ => None,
+        },
+        Exp::Unary(UnaryOp::AddrOf, inner) => Some(FullType::Pointer(Box::new(recurse(inner)?))),
+        Exp::Subscript(arr, _) => match recurse(arr)? {
+            FullType::Array { elem, .. } | FullType::Pointer(elem) => Some(*elem),
+            _ => None,
+        },
+        _ => eval_static_expr_full_type(exp, full_types),
+    }
+}
+
 pub(super) fn eval_static_integer_expr_ctype(
     exp: &Exp,
     full_types: &IndexMap<String, FullType>,
@@ -357,7 +398,7 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             )
         }),
         Exp::SizeOf(inner) => {
-            let ft = eval_static_expr_full_type(inner, full_types)?;
+            let ft = eval_static_expr_full_type_with_structs(inner, full_types, struct_defs)?;
             if ft.contains_vla_placeholder_with(struct_defs) {
                 return None;
             }
@@ -990,7 +1031,7 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
             })
         }),
         Exp::SizeOf(inner) => {
-            let ft = eval_static_expr_full_type(inner, full_types)?;
+            let ft = eval_static_expr_full_type_with_structs(inner, full_types, struct_defs)?;
             if ft.contains_vla_placeholder_with(struct_defs) {
                 return None;
             }

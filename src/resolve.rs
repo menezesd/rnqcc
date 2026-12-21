@@ -1691,8 +1691,10 @@ fn integer_constant_exp_from_value(value: IntegerConstantValue) -> Option<Exp> {
     Some(match value.ctype {
         CType::Int => Exp::Constant(i64::try_from(value.value).ok()?),
         CType::Long => Exp::LongConstant(i64::try_from(value.value).ok()?),
-        CType::UInt => Exp::UIntConstant(i64::try_from(value.value).ok()?),
-        CType::ULong => Exp::ULongConstant(i64::try_from(value.value).ok()?),
+        // Unsigned constants carry their bit pattern (values of 2^63 and up
+        // are negative as i64 and read back with `as u64`).
+        CType::UInt => Exp::UIntConstant(u64::try_from(value.value).ok()? as i64),
+        CType::ULong => Exp::ULongConstant(u64::try_from(value.value).ok()? as i64),
         CType::Int128 => Exp::Int128Constant(value.value),
         CType::UInt128 => Exp::UInt128Constant(value.value as u128),
         _ => Exp::Constant(i64::try_from(value.value).ok()?),

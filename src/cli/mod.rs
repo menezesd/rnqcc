@@ -689,6 +689,44 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
             normalized.push(OsString::from("--assembler-arg"));
             normalized.push(OsString::from(&text["-Xassembler=".len()..]));
         }
+        // `-Wp,a,b` hands options to the preprocessor (`-Wp,-dM`,
+        // `-Wp,-MD,deps.d`); map the ones rnqcc models onto its own flags.
+        _ if text.starts_with("-Wp,") => {
+            let parts: Vec<&str> = text["-Wp,".len()..]
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .collect();
+            let mut index = 0;
+            while index < parts.len() {
+                let part = parts[index];
+                match part {
+                    "-dM" => normalized.push(OsString::from("--dump-macros")),
+                    "-dD" => normalized.push(OsString::from("--dump-macro-definitions")),
+                    "-P" => normalized.push(OsString::from("--suppress-line-markers")),
+                    "-MD" | "-MMD" if index + 1 < parts.len() => {
+                        normalized.push(OsString::from(if part == "-MD" {
+                            "--MD"
+                        } else {
+                            "--MMD"
+                        }));
+                        normalized.push(OsString::from("--MF"));
+                        normalized.push(OsString::from(parts[index + 1]));
+                        index += 1;
+                    }
+                    _ if part.starts_with("-D")
+                        || part.starts_with("-U")
+                        || part.starts_with("-I") =>
+                    {
+                        normalized.extend(normalize_driver_arg_text(part));
+                    }
+                    _ => {
+                        normalized.push(OsString::from("--Xpreprocessor"));
+                        normalized.push(OsString::from(part));
+                    }
+                }
+                index += 1;
+            }
+        }
         _ if text.starts_with("-Wa,") => {
             for part in text["-Wa,".len()..]
                 .split(',')
@@ -710,6 +748,25 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
         _ if text.starts_with("-std=") => {
             normalized.push(OsString::from("--Xpreprocessor"));
             normalized.push(OsString::from(text));
+            // C23 spells bool/true/false/nullptr/alignas/alignof as keywords and
+            // <stdbool.h> no longer defines them; map them onto the forms the
+            // parser understands.
+            if matches!(
+                &text["-std=".len()..],
+                "c2x" | "c23" | "gnu2x" | "gnu23" | "c2y" | "gnu2y" | "iso9899:2024"
+            ) {
+                for define in [
+                    "bool=_Bool",
+                    "true=1",
+                    "false=0",
+                    "nullptr=((void*)0)",
+                    "alignas=_Alignas",
+                    "alignof=_Alignof",
+                ] {
+                    normalized.push(OsString::from("-D"));
+                    normalized.push(OsString::from(define));
+                }
+            }
         }
         "-fPIC" | "-fpic" | "-fPIE" | "-fpie" => {
             normalized.push(OsString::from("--Xpreprocessor"));
@@ -2602,6 +2659,10 @@ pub fn real_main() -> Result<(), String> {
             .and_then(Stage::parse)
             .unwrap_or(Stage::Executable)
     };
+    // Like GCC and Clang, `-E` output carries `# line "file"` markers unless
+    // -P is given (MicroPython's qstr scan splits on them).
+    let default_line_markers = matches.get_flag("line_markers")
+        || (stage == Stage::Preprocess && !matches.get_flag("suppress_line_markers"));
 
     let target = match matches.get_one::<String>("target").map(String::as_str) {
         Some(target_name) => Target::parse(target_name)
@@ -2747,7 +2808,9 @@ pub fn real_main() -> Result<(), String> {
         dump_macros,
         suppress_preprocessed_output,
         trace_includes: matches.get_flag("trace_includes"),
-        line_markers: matches.get_flag("line_markers"),
+        // Like GCC and Clang, `-E` output carries `# line "file"` markers
+        // unless -P is given (MicroPython's qstr scan splits on them).
+        line_markers: default_line_markers,
         sysroot,
         nostdlib: matches.get_flag("nostdlib"),
         nodefaultlibs: matches.get_flag("nodefaultlibs"),

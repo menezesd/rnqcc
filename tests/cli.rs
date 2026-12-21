@@ -26541,6 +26541,69 @@ fn function_pointer_params_accept_enum_versus_unsigned() {
 }
 
 #[test]
+fn preprocess_output_has_line_markers_unless_p_and_wp_options_work() {
+    for internal in [false, true] {
+        let mut command = Command::new(rnqcc());
+        if internal {
+            command.arg("--internal-cpp");
+        }
+        let text = stdout(command.args(["-E", "tests/return_42.c"]).output().unwrap());
+        assert!(
+            text.contains("# 1 \"tests/return_42.c\""),
+            "internal={internal}: {text}"
+        );
+        let mut command = Command::new(rnqcc());
+        if internal {
+            command.arg("--internal-cpp");
+        }
+        let text = stdout(
+            command
+                .args(["-E", "-P", "tests/return_42.c"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!text.contains("# 1 "), "internal={internal}: {text}");
+    }
+    let text = stdout(
+        Command::new(rnqcc())
+            .args(["-E", "-Wp,-dM", "-Wp,-DWP_DEFINED=3", "tests/return_42.c"])
+            .output()
+            .unwrap(),
+    );
+    assert!(text.contains("#define WP_DEFINED 3"), "{text}");
+}
+
+#[test]
+fn case_labels_fold_large_unsigned_shifts() {
+    let source = "#include <stdint.h>\n\
+        static int f(uint64_t v) {\n\
+            switch (v) {\n\
+            case (1UL << 63) >> 48: return 1;\n\
+            case ((uint64_t)(1) << 63 | (uint64_t)0x7ff0 << 48 | (uint64_t)(2) << 48) >> 48: return 2;\n\
+            default: return 0;\n\
+            }\n\
+        }\n\
+        int main(void) { return f(0x8000) == 1 && f(0xfff2) == 2 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("unsigned-case-fold", source, &[]), Some(0));
+}
+
+#[test]
+fn c23_keyword_spellings_are_accepted() {
+    let source = "#include <stdbool.h>\n#include <stddef.h>\n\
+        static bool flip(bool b) { return !b; }\n\
+        int main(void) { int *p = nullptr; alignas(16) int x = 1;\n\
+            return flip(false) == true && p == NULL && alignof(int) == 4 && x ? 0 : 1; }\n";
+    assert_eq!(
+        compile_and_run("c23-keywords", source, &["-std=c23"]),
+        Some(0)
+    );
+    assert_eq!(
+        compile_and_run("c23-keywords-icpp", source, &["-std=c2x", "--internal-cpp"]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

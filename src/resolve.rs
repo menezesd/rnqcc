@@ -1250,13 +1250,17 @@ fn statement_guarantees_return(
                 eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
             }) && !statement_breaks_to(body, label)
         }
+        // The body runs at least once: if it always returns (the
+        // `do { ...; return x; } while (0)` macro idiom) the loop cannot
+        // complete.
         Statement::DoWhile {
             body,
             condition,
             label,
         } => {
-            eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
-                && !statement_breaks_to(body, label)
+            !statement_breaks_to(body, label)
+                && (eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
+                    || statement_guarantees_return(body, functions))
         }
         // A switch with a default whose final statement returns, and that is
         // never broken out of, cannot fall off its end.

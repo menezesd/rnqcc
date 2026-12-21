@@ -26633,6 +26633,23 @@ fn bool_specifier_may_be_followed_by_inline_and_storage_class() {
 }
 
 #[test]
+fn do_while_zero_return_macros_do_not_trigger_missing_return() {
+    let src = TempPath::new("do-while-return", "c");
+    std::fs::write(
+        src.path(),
+        "#define RET(x) do { return (x); } while (0)\n\
+         int f(int a) { if (a) RET(1); RET(2); }\n",
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-Wall", "-Werror", "-c", "-o", "/dev/null"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

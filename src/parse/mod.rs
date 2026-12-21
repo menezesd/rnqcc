@@ -4057,8 +4057,10 @@ impl Parser {
         &mut self,
         base_type: CType,
     ) -> ParseResult<(String, FullType, Option<FunctionDeclaratorInfo>)> {
-        let tree = self.parse_declarator_tree()?;
+        // Take the base typedef first: parameter lists inside the declarator
+        // (`Proc *(*fn)(const T *)`) parse their own types and overwrite it.
         let td_ft = self.last_typedef_full_type.take();
+        let tree = self.parse_declarator_tree()?;
         Ok(Self::process_declarator(&tree, base_type, td_ft.as_ref()))
     }
 

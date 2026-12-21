@@ -26870,6 +26870,24 @@ fn unnamed_executable_is_a_out_in_working_directory() {
 }
 
 #[test]
+fn member_returning_pointer_to_function_typedef_keeps_its_type() {
+    // Tcl's stub tables: `Proc *(*getproc)(const T *)` where Proc is a
+    // function typedef and the parameter list names another typedef.
+    let source = "typedef int (Proc)(void *data, int mode);\n\
+        typedef struct T { int x; } T;\n\
+        static int impl(void *d, int m) { (void)d; return m + 1; }\n\
+        static Proc *getproc(const T *t) { (void)t; return impl; }\n\
+        typedef struct Stubs { int magic; Proc *(*getprocp)(const T *t); } Stubs;\n\
+        static const Stubs stubs = { 1, getproc };\n\
+        int main(void) { T t; struct L { Proc *(*g)(const T *); } l = { getproc };\n\
+            return stubs.getprocp(&t)(0, 41) == 42 && l.g(&t)(0, 1) == 2 ? 0 : 1; }\n";
+    assert_eq!(
+        compile_and_run("member-fn-typedef-return", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

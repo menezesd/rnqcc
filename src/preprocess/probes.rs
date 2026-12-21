@@ -57,6 +57,7 @@ const NUMERIC_BUILTIN_PROBES: &[&str] = &[
     "__builtin_isinfl",
     "__builtin_bswap16",
     "__builtin_bitreverse8",
+    "__builtin___CFStringMakeConstantString",
     "__builtin_isgreater",
     "__builtin_isgreaterequal",
     "__builtin_isless",

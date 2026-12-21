@@ -551,6 +551,7 @@ impl TackyGen {
             | Exp::UIntConstant(_)
             | Exp::ULongConstant(_) => true,
             Exp::Cast(_, Some(_), inner) if matches!(inner.as_ref(), Exp::ArrayInit(_)) => true,
+            Exp::FunctionCall(name, _) => name == "__builtin___CFStringMakeConstantString",
             Exp::Cast(_, _, inner)
             | Exp::Unary(UnaryOp::AddrOf, inner)
             | Exp::Unary(UnaryOp::Deref, inner) => Self::static_address_constant_candidate(inner),
@@ -853,6 +854,18 @@ impl TackyGen {
                 let label = self.make_static_compound_literal(ft, inner).ok()?;
                 Some(StaticAddressConstant {
                     base: Some(label),
+                    offset: 0,
+                })
+            }
+            Exp::FunctionCall(name, args)
+                if name == "__builtin___CFStringMakeConstantString"
+                    && matches!(args.as_slice(), [Exp::StringLiteral(_)]) =>
+            {
+                let [Exp::StringLiteral(text)] = args.as_slice() else {
+                    return None;
+                };
+                Some(StaticAddressConstant {
+                    base: Some(self.make_cfstring_constant(text)),
                     offset: 0,
                 })
             }
@@ -2686,6 +2699,37 @@ impl TackyGen {
     }
 
     /// Create a constant string in read-only data and return its label name
+    /// A CoreFoundation constant string (Clang's
+    /// `__builtin___CFStringMakeConstantString`, behind `CFSTR()`): a static
+    /// `{ isa, flags, bytes, length }` object CFString recognizes.
+    fn make_cfstring_constant(&mut self, s: &str) -> String {
+        let bytes = self.make_string_constant(s);
+        let label = format!("__cfstring_const_{}", self.string_counter);
+        self.string_counter += 1;
+        self.register_var(
+            &label,
+            FullType::Array {
+                elem: Box::new(FullType::Scalar(CType::Long)),
+                size: 4,
+            },
+        );
+        self.static_vars.push(TackyStaticVar {
+            name: label.clone(),
+            global: false,
+            thread_local: false,
+            alignment: 8,
+            init_values: vec![
+                StaticInit::PointerInit("__CFConstantStringClassReference".to_string()),
+                StaticInit::IntInit(0x7c8),
+                StaticInit::ZeroInit(4),
+                StaticInit::PointerInit(bytes),
+                StaticInit::LongInit(c_string_byte_len(s) as i64),
+            ],
+            tentative: false,
+        });
+        label
+    }
+
     fn make_string_constant(&mut self, s: &str) -> String {
         let label = format!("__string_const_{}", self.string_counter);
         self.string_counter += 1;

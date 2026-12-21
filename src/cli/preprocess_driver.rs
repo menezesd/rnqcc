@@ -5800,6 +5800,8 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
             define_builtin_macro(macros, "__MACH__", "1");
             define_builtin_macro(macros, "__APPLE_CC__", "6000");
             define_builtin_macro(macros, "__APPLE_CPP__", "1");
+            // CFSTR() uses __builtin___CFStringMakeConstantString when set.
+            define_builtin_macro(macros, "__CONSTANT_CFSTRINGS__", "1");
             for name in [
                 "__OSX_AVAILABLE",
                 "__IOS_AVAILABLE",

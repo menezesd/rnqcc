@@ -385,6 +385,20 @@ impl TackyGen {
             }
             return Ok((TackyVal::Constant(0), CType::Void));
         }
+        if name == "__builtin___CFStringMakeConstantString" {
+            let [Exp::StringLiteral(text)] = args.as_slice() else {
+                return Err(
+                    "__builtin___CFStringMakeConstantString needs a string literal".to_string(),
+                );
+            };
+            let label = self.make_cfstring_constant(text);
+            let dst = self.fresh_tmp_full(&Self::void_pointer_type());
+            self.emit(TackyInstr::GetAddress {
+                src: TackyVal::Var(label),
+                dst: dst.clone(),
+            });
+            return Ok((dst, CType::Pointer));
+        }
         if let Some(width) = match name.as_str() {
             "__builtin_bitreverse8" => Some(8u32),
             "__builtin_bitreverse16" => Some(16),

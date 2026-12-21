@@ -26763,6 +26763,25 @@ fn array_designators_accept_general_constant_expressions() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn cfstr_constant_strings_work_statically_and_in_expressions() {
+    let source = "#include <CoreFoundation/CoreFoundation.h>\n\
+        static CFStringRef const key = CFSTR(\"/System/Library\");\n\
+        int main(void) {\n\
+            char buf[64];\n\
+            if (!CFStringGetCString(key, buf, sizeof buf, kCFStringEncodingUTF8)) return 1;\n\
+            if (CFStringGetLength(CFSTR(\"abc\")) != 3) return 2;\n\
+            return CFStringCompare(CFSTR(\"x\"), CFSTR(\"x\"), 0) == kCFCompareEqualTo ? 0 : 3;\n\
+        }\n";
+    for args in [
+        &["-framework", "CoreFoundation"][..],
+        &["--internal-cpp", "-framework", "CoreFoundation"][..],
+    ] {
+        assert_eq!(compile_and_run("cfstr", source, args), Some(0), "{args:?}");
+    }
+}
+
 #[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();

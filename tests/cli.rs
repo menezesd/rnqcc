@@ -26783,6 +26783,15 @@ fn cfstr_constant_strings_work_statically_and_in_expressions() {
 }
 
 #[test]
+fn generic_selection_result_can_be_called() {
+    let source = "static int one(int x) { return x + 1; }\n\
+        static int two(double x) { return (int)x * 2; }\n\
+        #define CALL(x) _Generic((x), double: two, default: one)(x)\n\
+        int main(void) { return CALL(3) == 4 && CALL(2.0) == 4 ? 0 : 1; }\n";
+    assert_eq!(compile_and_run("generic-call", source, &[]), Some(0));
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

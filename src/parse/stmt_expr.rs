@@ -2961,7 +2961,19 @@ impl Parser {
                 let label = self.parse_identifier()?;
                 Ok(Exp::LabelAddress(label))
             }
-            Some(Token::KWGeneric) => self.parse_generic_selection(),
+            Some(Token::KWGeneric) => {
+                let selected = self.parse_generic_selection()?;
+                // `_Generic(x, A: f, default: g)(args)` calls the selected
+                // function (Tcl's Tcl_CreateObjCommand dispatch).
+                if let (Exp::Var(name), true) = (&selected, self.at(&Token::OpenParen)) {
+                    let name = name.clone();
+                    self.advance()?;
+                    let args = self.parse_arg_list()?;
+                    self.expect_token(Token::CloseParen)?;
+                    return Ok(Exp::FunctionCall(name, args));
+                }
+                Ok(selected)
+            }
             Some(Token::IntLiteral(val)) => {
                 self.advance()?;
                 if val >= i32::MIN as i64 && val <= i32::MAX as i64 {

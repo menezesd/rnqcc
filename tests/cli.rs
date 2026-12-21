@@ -26460,6 +26460,23 @@ fn storage_class_after_tag_body_and_positional_after_designator() {
 }
 
 #[test]
+fn bitreverse_builtins_match_clang() {
+    let source = "int main(void) {\n\
+            volatile unsigned x = 0x1234abcd;\n\
+            if (__builtin_bitreverse8((unsigned char)x) != 0xb3) return 1;\n\
+            if (__builtin_bitreverse16((unsigned short)x) != 0xb3d5) return 2;\n\
+            if (__builtin_bitreverse32(x) != 0xb3d52c48u) return 3;\n\
+            if (__builtin_bitreverse64(0x0123456789abcdefULL) != 0xf7b3d591e6a2c480ULL) return 4;\n\
+            return 0;\n\
+        }\n";
+    assert_eq!(compile_and_run("bitreverse", source, &[]), Some(0));
+    assert_eq!(
+        compile_and_run("bitreverse-opt", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

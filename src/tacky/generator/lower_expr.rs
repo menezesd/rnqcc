@@ -385,6 +385,85 @@ impl TackyGen {
             }
             return Ok((TackyVal::Constant(0), CType::Void));
         }
+        if let Some(width) = match name.as_str() {
+            "__builtin_bitreverse8" => Some(8u32),
+            "__builtin_bitreverse16" => Some(16),
+            "__builtin_bitreverse32" => Some(32),
+            "__builtin_bitreverse64" => Some(64),
+            _ => None,
+        } {
+            let [arg] = args.as_slice() else {
+                return Err(format!("{name} requires one argument"));
+            };
+            let (value, value_ty) = self.emit_exp(arg.clone())?;
+            let mut value = self.convert_to(value, value_ty, CType::ULong);
+            // Swap ever larger bit groups across the 64-bit word, then shift the
+            // reversed low `width` bits back down.
+            const STEPS: [(i64, u64); 6] = [
+                (1, 0x5555_5555_5555_5555),
+                (2, 0x3333_3333_3333_3333),
+                (4, 0x0f0f_0f0f_0f0f_0f0f),
+                (8, 0x00ff_00ff_00ff_00ff),
+                (16, 0x0000_ffff_0000_ffff),
+                (32, 0x0000_0000_ffff_ffff),
+            ];
+            for (shift, mask) in STEPS {
+                let mask = TackyVal::Constant(mask as i64);
+                let high = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::ShiftRight,
+                    left: value.clone(),
+                    right: TackyVal::Constant(shift),
+                    dst: high.clone(),
+                });
+                let high_masked = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::BitwiseAnd,
+                    left: high,
+                    right: mask.clone(),
+                    dst: high_masked.clone(),
+                });
+                let low = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::BitwiseAnd,
+                    left: value,
+                    right: mask,
+                    dst: low.clone(),
+                });
+                let low_shifted = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::ShiftLeft,
+                    left: low,
+                    right: TackyVal::Constant(shift),
+                    dst: low_shifted.clone(),
+                });
+                let combined = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::BitwiseOr,
+                    left: high_masked,
+                    right: low_shifted,
+                    dst: combined.clone(),
+                });
+                value = combined;
+            }
+            if width < 64 {
+                let shifted = self.fresh_tmp(CType::ULong);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::ShiftRight,
+                    left: value,
+                    right: TackyVal::Constant(i64::from(64 - width)),
+                    dst: shifted.clone(),
+                });
+                value = shifted;
+            }
+            let result_ty = match width {
+                8 => CType::UChar,
+                16 => CType::UShort,
+                32 => CType::UInt,
+                _ => CType::ULong,
+            };
+            return Ok((self.convert_to(value, CType::ULong, result_ty), result_ty));
+        }
         if name == "__builtin_bswap16" && args.len() == 1 {
             let (value, value_ty) = self.emit_exp(args[0].clone())?;
             let value = self.convert_to(value, value_ty, CType::UInt);

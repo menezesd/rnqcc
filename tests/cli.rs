@@ -26749,6 +26749,21 @@ fn array_compound_literals_initialize_static_pointers() {
 }
 
 #[test]
+fn array_designators_accept_general_constant_expressions() {
+    let source = "enum tok { T_A, T_B, T_MAX };\n\
+        static const unsigned masks[] = {\n\
+            [(int)T_A] = 1u << T_B,\n\
+            [sizeof(int) - 2] = 7,\n\
+            [T_MAX > 1 ? T_MAX : 0] = 9,\n\
+        };\n\
+        int main(void) { return masks[0] == 2 && masks[2] == 9 && sizeof masks == 3 * sizeof(unsigned) ? 0 : 1; }\n";
+    assert_eq!(
+        compile_and_run("designator-const-expr", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

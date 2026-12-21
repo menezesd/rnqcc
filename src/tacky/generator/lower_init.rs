@@ -960,6 +960,14 @@ impl TackyGen {
     }
 
     pub(super) fn eval_designator_index(exp: &Exp) -> Option<i64> {
+        Self::eval_designator_index_simple(exp).or_else(|| {
+            // Casts, sizeof, conditionals, ... (prism's
+            // `[PM_TOKEN_MAXIMUM] = ...` style tables).
+            eval_static_integer_constant_exp(exp).and_then(|value| i64::try_from(value.value).ok())
+        })
+    }
+
+    fn eval_designator_index_simple(exp: &Exp) -> Option<i64> {
         match exp {
             Exp::Constant(c)
             | Exp::LongConstant(c)

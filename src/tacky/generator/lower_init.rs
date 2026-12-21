@@ -143,11 +143,31 @@ impl TackyGen {
                     .cloned()
                     .ok_or_else(|| format!("Undefined struct: {}", tag))?;
                 let max_members = if def.is_union { 1 } else { def.members.len() };
-                for mem in def.members.iter().take(max_members) {
+                let mut member_index = 0usize;
+                while member_index < max_members.min(def.members.len()) {
                     if *index >= elems.len() {
                         break;
                     }
+                    let mem = &def.members[member_index];
+                    member_index += 1;
                     let elem_init = &elems[*index];
+                    if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
+                        (elem_init, self.anonymous_member_at(tag, member_index - 1))
+                    {
+                        // A braced initializer for an anonymous struct/union member.
+                        let offset = base_offset
+                            .checked_add(anon_offset)
+                            .ok_or_else(|| "anonymous member offset is too large".to_string())?;
+                        self.emit_initializer_value_at(
+                            arr_name,
+                            &FullType::Struct(anon_tag),
+                            elem_init,
+                            offset,
+                        )?;
+                        *index += 1;
+                        member_index += count - 1;
+                        continue;
+                    }
                     if mem.bit_width.is_some() {
                         let (val, val_type) = self.emit_exp(elem_init.clone())?;
                         let val_conv = self.convert_to(val, val_type, mem.member_type);
@@ -314,6 +334,21 @@ impl TackyGen {
                 }
                 if positional_index >= max_members {
                     break;
+                }
+                if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
+                    (elem, self.anonymous_member_at(tag, positional_index))
+                {
+                    let offset = base_offset
+                        .checked_add(anon_offset)
+                        .ok_or_else(|| "anonymous member offset is too large".to_string())?;
+                    self.emit_initializer_value_at(
+                        arr_name,
+                        &FullType::Struct(anon_tag),
+                        elem,
+                        offset,
+                    )?;
+                    positional_index += count;
+                    continue;
                 }
                 let mem = &def.members[positional_index];
                 positional_index += 1;
@@ -1728,6 +1763,25 @@ impl TackyGen {
                         if positional_index >= max_members {
                             break;
                         }
+                        if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
+                            (elem_init, self.anonymous_member_at(tag, positional_index))
+                        {
+                            let offset = i64::try_from(base_offset)
+                                .ok()
+                                .and_then(|base| base.checked_add(anon_offset))
+                                .and_then(|offset| usize::try_from(offset).ok())
+                                .ok_or_else(|| {
+                                    "static initializer offset is too large".to_string()
+                                })?;
+                            self.put_static_initializer(
+                                builder,
+                                &FullType::Struct(anon_tag),
+                                elem_init,
+                                offset,
+                            )?;
+                            positional_index += count;
+                            continue;
+                        }
                         let member = def.members[positional_index].clone();
                         positional_index += 1;
                         (member, elem_init.clone())
@@ -2143,11 +2197,33 @@ impl TackyGen {
                     .cloned()
                     .ok_or_else(|| format!("Undefined struct: {}", tag))?;
                 let max_members = if def.is_union { 1 } else { def.members.len() };
-                for mem in def.members.iter().take(max_members) {
+                let mut member_index = 0usize;
+                while member_index < max_members.min(def.members.len()) {
                     if *index >= elems.len() {
                         break;
                     }
+                    let mem = &def.members[member_index];
+                    member_index += 1;
                     let elem_init = &elems[*index];
+                    if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
+                        (elem_init, self.anonymous_member_at(tag, member_index - 1))
+                    {
+                        // A braced initializer for an anonymous struct/union member.
+                        let offset = i64::try_from(base_offset)
+                            .ok()
+                            .and_then(|base| base.checked_add(anon_offset))
+                            .and_then(|offset| usize::try_from(offset).ok())
+                            .ok_or_else(|| "static initializer offset is too large".to_string())?;
+                        self.put_static_initializer(
+                            builder,
+                            &FullType::Struct(anon_tag),
+                            elem_init,
+                            offset,
+                        )?;
+                        *index += 1;
+                        member_index += count - 1;
+                        continue;
+                    }
                     if let Some(width) = mem.bit_width {
                         let value = self.eval_static_scalar_init_for_type(
                             &Some(elem_init.clone()),
@@ -2412,6 +2488,7 @@ impl TackyGen {
                                     | Exp::Utf32StringLiteral(_)
                             )
                         }))
+                    || self.anonymous_member_groups.contains_key(&tag)
                     || (!def.is_union
                         && elems.iter().zip(&def.members).any(|(elem, member)| {
                             // Brace elision into an aggregate member needs the
@@ -3066,6 +3143,7 @@ impl TackyGen {
                     }
                     let def = StructDef::from_declaration(&sd, &self.struct_defs)?;
                     self.struct_defs.insert(sd.tag.clone(), def);
+                    self.record_anonymous_member_groups(&sd);
                 }
                 BlockItem::Declaration(Declaration::TypedefDecl) => {}
                 BlockItem::Statement(stmt) => self.emit_statement(stmt)?,
@@ -4854,5 +4932,51 @@ impl TackyGen {
                 .get(tag)
                 .is_some_and(|inner| self.member_index_for_field(inner, field).is_some())
         })
+    }
+
+    pub(super) fn record_anonymous_member_groups(&mut self, declaration: &StructDeclaration) {
+        let mut groups = Vec::new();
+        let mut index = 0usize;
+        for member in &declaration.members {
+            if member.name.is_empty() {
+                match (&member.member_full_type, member.bit_width) {
+                    (FullType::Struct(tag), None) => {
+                        let count = self.struct_defs.get(tag).map_or(0, |def| def.members.len());
+                        groups.push((index, count, tag.clone()));
+                        index += count;
+                    }
+                    // Unnamed bit-fields occupy no member slot in the layout.
+                    _ => {}
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if groups.is_empty() {
+            self.anonymous_member_groups.remove(&declaration.tag);
+        } else {
+            self.anonymous_member_groups
+                .insert(declaration.tag.clone(), groups);
+        }
+    }
+
+    /// The anonymous member starting at flattened member `index` of `tag`:
+    /// (flattened member count, anonymous tag, byte offset within `tag`).
+    pub(super) fn anonymous_member_at(
+        &self,
+        tag: &str,
+        index: usize,
+    ) -> Option<(usize, String, i64)> {
+        let (_, count, anon_tag) = self
+            .anonymous_member_groups
+            .get(tag)?
+            .iter()
+            .find(|(start, count, _)| *start == index && *count > 0)?
+            .clone();
+        let parent = self.struct_defs.get(tag)?;
+        let anon = self.struct_defs.get(&anon_tag)?;
+        let first_in_parent = parent.members.get(index)?.offset as i64;
+        let first_in_anon = anon.members.first()?.offset as i64;
+        Some((count, anon_tag, first_in_parent - first_in_anon))
     }
 }

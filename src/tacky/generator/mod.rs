@@ -319,6 +319,11 @@ pub struct TackyGen {
     /// Hidden local heading the list of heap blocks behind this function's
     /// non-constant `alloca` calls; freed on every return.
     dynamic_alloca_head: Option<String>,
+    /// Per struct tag: anonymous struct/union members as (first flattened
+    /// member index, flattened member count, anonymous tag). Layouts splice
+    /// anonymous members' fields into the parent; positional initializers
+    /// still address the anonymous member as a whole.
+    anonymous_member_groups: HashMap<String, Vec<(usize, usize, String)>>,
     current_function_params: Vec<String>,
     current_function_locals: HashSet<String>,
     label_address_function: Option<String>,
@@ -393,6 +398,7 @@ impl TackyGen {
             instructions: Vec::new(),
             current_function: String::new(),
             dynamic_alloca_head: None,
+            anonymous_member_groups: HashMap::new(),
             current_function_params: Vec::new(),
             current_function_locals: HashSet::new(),
             label_address_function: None,
@@ -5774,6 +5780,7 @@ pub fn generate_with_target_options_and_warnings(
                 }
                 let def = StructDef::from_declaration(sd, &gen.struct_defs)?;
                 gen.struct_defs.insert(sd.tag.clone(), def);
+                gen.record_anonymous_member_groups(sd);
             }
             Declaration::TypedefDecl => {}
         }

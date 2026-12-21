@@ -26477,6 +26477,37 @@ fn bitreverse_builtins_match_clang() {
 }
 
 #[test]
+fn positional_initializers_address_anonymous_members_as_a_whole() {
+    let source = "typedef struct { union { char *long_data; char short_data[24]; }; unsigned length; } State;\n\
+        static const State empty = {{.short_data = {0}}, .length = 0};\n\
+        static const State filled = {{.short_data = {'h', 'i'}}, 2};\n\
+        typedef struct {\n\
+          int ref; int kind; _Bool kw : 1;\n\
+          union {\n\
+            struct { unsigned vis; unsigned short prod; struct { unsigned short symbol, parse_state; } first_leaf; };\n\
+            char ext[24];\n\
+          };\n\
+        } Heap;\n\
+        typedef struct { int ref; struct { unsigned a, b; }; int tail; } Flat;\n\
+        int main(void) {\n\
+            Heap h = { .ref = 1, .kind = 2, .kw = 1, {{.first_leaf = {.symbol = 3, .parse_state = 4}}} };\n\
+            Heap *p = &h;\n\
+            Flat f = { 1, { 2, 3 }, 4 };\n\
+            Flat g = { 1, 2, 3, 4 };\n\
+            if (empty.length != 0 || filled.short_data[1] != 'i' || filled.length != 2) return 1;\n\
+            if (h.first_leaf.symbol != 3 || h.first_leaf.parse_state != 4) return 2;\n\
+            *p = (Heap){ .ref = 5, .kind = 6, .kw = 0, {{.vis = 7, .first_leaf = {.symbol = 8}}} };\n\
+            if (h.ref != 5 || h.vis != 7 || h.first_leaf.symbol != 8 || h.first_leaf.parse_state != 0) return 3;\n\
+            if (f.a != 2 || f.b != 3 || f.tail != 4 || g.a != 2 || g.b != 3 || g.tail != 4) return 4;\n\
+            return 0;\n\
+        }\n";
+    assert_eq!(
+        compile_and_run("anonymous-member-init", source, &[]),
+        Some(0)
+    );
+}
+
+#[test]
 fn answers_gcc_driver_information_queries() {
     let version = Command::new(rnqcc()).arg("-dumpversion").output().unwrap();
     assert!(version.status.success());

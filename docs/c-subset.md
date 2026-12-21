@@ -258,9 +258,6 @@ assembly/linking.
   preprocessors and reports the first token difference; `--external-as-gnu`
   and `--ignore-attributes` filter out compiler-identity and availability
   noise.
-- Positional initializers aimed at an anonymous struct/union member (rather
-  than at one of its fields) are not supported: anonymous members are flattened
-  into the enclosing layout.
 - NEON/SVE intrinsics (`<arm_neon.h>`) and x86 SIMD intrinsics are not
   supported; their feature macros are left undefined so portable fallbacks are
   chosen, but projects that include `<arm_neon.h>` unconditionally on AArch64

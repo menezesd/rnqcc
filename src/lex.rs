@@ -1,6 +1,6 @@
 use crate::types::{
     universal_character_escape_error, universal_character_name_error,
-    validate_universal_character_value, Token,
+    validate_universal_character_value, SymbolAttribute, Token,
 };
 use std::collections::VecDeque;
 
@@ -366,52 +366,54 @@ impl Lexer {
         None
     }
 
-    /// Detects GNU `constructor`/`destructor`; returns `Some(true)` for destructors.
-    fn parse_init_function_attribute(text: &str) -> Option<bool> {
+    /// Names of the attributes in a parenthesized `__attribute__` or `__declspec`
+    /// list, without surrounding underscores. Arguments are not searched, so
+    /// `deprecated("weak")` only yields `deprecated`.
+    fn attribute_names(text: &str) -> Vec<String> {
         let chars: Vec<char> = text.chars().collect();
+        let list_depth = if text.starts_with("((") { 2 } else { 1 };
+        let mut names = Vec::new();
+        let mut depth = 0;
         let mut pos = 0;
         while pos < chars.len() {
-            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
-                match name.as_str() {
-                    "constructor" | "__constructor__" => return Some(false),
-                    "destructor" | "__destructor__" => return Some(true),
-                    _ => {}
+            match chars[pos] {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '"' => {
+                    pos += 1;
+                    while pos < chars.len() && chars[pos] != '"' {
+                        pos += if chars[pos] == '\\' { 2 } else { 1 };
+                    }
                 }
-            } else {
-                pos += 1;
+                _ if depth == list_depth => {
+                    if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
+                        let bare = name
+                            .strip_prefix("__")
+                            .and_then(|name| name.strip_suffix("__"));
+                        names.push(bare.unwrap_or(&name).to_string());
+                        continue;
+                    }
+                }
+                _ => {}
             }
+            pos += 1;
         }
-        None
+        names
     }
 
-    fn contains_gnu_inline_attribute(text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let mut pos = 0;
-        while pos < chars.len() {
-            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
-                if matches!(name.as_str(), "gnu_inline" | "__gnu_inline__") {
-                    return true;
-                }
-            } else {
-                pos += 1;
-            }
-        }
-        false
-    }
-
-    fn contains_weak_attribute(text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let mut pos = 0;
-        while pos < chars.len() {
-            if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
-                if matches!(name.as_str(), "weak" | "__weak__") {
-                    return true;
-                }
-            } else {
-                pos += 1;
-            }
-        }
-        false
+    /// Tokens for attributes that simply mark the declared symbol. Any number
+    /// may share a list with each other and with other attributes.
+    fn symbol_attribute_tokens(text: &str) -> Vec<Token> {
+        let names = Self::attribute_names(text);
+        let tokens = names.iter().filter_map(|name| match name.as_str() {
+            "constructor" => Some(Token::AttributeInitFunction(false)),
+            "destructor" => Some(Token::AttributeInitFunction(true)),
+            "weak" => Some(Token::AttributeSymbol(SymbolAttribute::Weak)),
+            "used" | "retain" => Some(Token::AttributeSymbol(SymbolAttribute::Used)),
+            "gnu_inline" => Some(Token::AttributeGnuInline),
+            _ => None,
+        });
+        tokens.collect()
     }
 
     fn parse_cleanup_attribute(text: &str) -> Option<String> {
@@ -1501,9 +1503,9 @@ impl Lexer {
                     }
                 }
                 let text: String = self.chars[attr_start..self.pos].iter().collect();
-                if let Some(is_destructor) = Self::parse_init_function_attribute(&text) {
-                    return Ok(Token::AttributeInitFunction(is_destructor));
-                }
+                // Queued behind whichever token is returned below.
+                self.pending_tokens
+                    .extend(Self::symbol_attribute_tokens(&text));
                 if let Some(cleanup) = Self::parse_cleanup_attribute(&text) {
                     return Ok(Token::AttributeCleanup(cleanup));
                 }
@@ -1512,12 +1514,6 @@ impl Lexer {
                 }
                 if let Some(mode) = Self::parse_mode_attribute(&text) {
                     return Ok(Token::AttributeMode(mode));
-                }
-                if Self::contains_weak_attribute(&text) {
-                    return Ok(Token::AttributeWeak);
-                }
-                if Self::contains_gnu_inline_attribute(&text) {
-                    return Ok(Token::AttributeGnuInline);
                 }
                 let vector_size = Self::parse_vector_size_attribute(&text);
                 let deprecated = Self::parse_deprecated_attribute(&text);

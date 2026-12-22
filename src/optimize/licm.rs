@@ -1,5 +1,7 @@
+use crate::bitset::BitSet;
+use crate::cfg::{Cfg, NodeId};
 use crate::types::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 
@@ -7,21 +9,12 @@ use super::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 // Loop-Invariant Code Motion
 // ============================================================
 
+/// Moves invariant computations out of loops, innermost loops first.
+///
+/// Hoisting moves instructions between existing blocks, so the dominators and
+/// the loops themselves are only computed once.
 pub(super) fn loop_invariant_code_motion(
-    cfg: &mut crate::cfg::Cfg,
-    types: &indexmap::IndexMap<String, CType>,
-    aliased_vars: &HashSet<String>,
-    static_vars: &HashSet<String>,
-) -> bool {
-    let mut changed = false;
-    while licm_once(cfg, types, aliased_vars, static_vars) {
-        changed = true;
-    }
-    changed
-}
-
-fn licm_once(
-    cfg: &mut crate::cfg::Cfg,
+    cfg: &mut Cfg,
     types: &indexmap::IndexMap<String, CType>,
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
@@ -33,281 +26,361 @@ fn licm_once(
         block
             .successors
             .iter()
-            .any(|successor| matches!(successor, crate::cfg::NodeId::Block(id) if *id <= block.id))
+            .any(|successor| matches!(successor, NodeId::Block(id) if *id <= block.id))
     });
     if !has_backward_edge {
         return false;
     }
-    let dominators = compute_dominators(cfg);
-    let mut backedges = Vec::with_capacity(cfg.blocks.len());
 
+    let loops = find_loops(cfg);
+    let mut licm = Licm {
+        def_sites: collect_def_sites(cfg),
+        types,
+        aliased_vars,
+        static_vars,
+    };
+
+    // Loops that may still contain something to hoist, by position in `loops`.
+    let mut pending: BTreeSet<usize> = (0..loops.len()).collect();
+    let mut changed = false;
+    while let Some(index) = pending.pop_first() {
+        let current = &loops[index];
+        if licm.hoist_from(current, cfg) {
+            changed = true;
+            // Only loops containing one of the two edited blocks can now give
+            // a different answer.
+            let affected = loops.iter().enumerate().filter(|(_, other)| {
+                other.contains(current.header) || other.contains(current.preheader)
+            });
+            pending.extend(affected.map(|(index, _)| index));
+        }
+    }
+    changed
+}
+
+/// A natural loop that invariant code can be moved out of.
+struct Loop {
+    header: usize,
+    /// The only way into the loop; ends by falling or jumping into the header.
+    preheader: usize,
+    blocks: BitSet,
+    writes_memory: bool,
+}
+
+impl Loop {
+    fn contains(&self, block: usize) -> bool {
+        self.blocks.contains(block as u32)
+    }
+}
+
+/// Hoistable loops from smallest to largest.
+fn find_loops(cfg: &Cfg) -> Vec<Loop> {
+    let dominators = Dominators::new(cfg);
+    let mut loops = Vec::new();
     for block in &cfg.blocks {
         for successor in &block.successors {
-            let crate::cfg::NodeId::Block(header) = successor else {
+            let NodeId::Block(header) = *successor else {
                 continue;
             };
-            if dominators
-                .get(block.id)
-                .is_some_and(|doms| doms.contains(header))
-            {
-                let loop_blocks = natural_loop_blocks(cfg, *header, block.id);
-                backedges.push((*header, block.id, loop_blocks));
+            if dominators.dominates(header, block.id) {
+                let blocks = natural_loop_blocks(cfg, header, block.id);
+                loops.push((header, blocks.len(), blocks));
             }
         }
     }
+    loops.sort_unstable_by_key(|&(_, len, _)| len);
 
-    backedges.sort_unstable_by_key(|(_, _, loop_blocks)| loop_blocks.len());
-
-    for (header, _, loop_blocks) in backedges {
-        let Some(preheader) = loop_preheader(cfg, header, &loop_blocks) else {
-            continue;
-        };
-        let def_counts = collect_loop_def_counts(cfg, &loop_blocks);
-        let loop_writes_memory = loop_blocks.iter().any(|block_id| {
-            cfg.blocks[*block_id]
-                .instructions
-                .iter()
-                .any(is_memory_write)
+    let hoistable = loops.into_iter().filter_map(|(header, _, blocks)| {
+        let preheader = loop_preheader(cfg, header, &blocks)?;
+        // Hoisting executes an instruction once before the loop, so the
+        // instruction must have executed on every path through the loop
+        // originally.  Without this dominance check, an invariant load or
+        // conversion in a conditional loop block could be evaluated on
+        // iterations that never reached that block.  Only the header can
+        // dominate the whole loop, so it is the only block hoisted from.
+        let mut header_dominates = true;
+        let mut writes_memory = false;
+        blocks.for_each(|id| {
+            let id = id as usize;
+            header_dominates &= dominators.dominates(header, id);
+            writes_memory |= cfg.blocks[id].instructions.iter().any(is_memory_write);
         });
-        let hoisted_capacity: usize = loop_blocks
-            .iter()
-            .map(|block_id| cfg.blocks[*block_id].instructions.len())
-            .sum();
-        let mut hoisted_defs = HashSet::with_capacity(def_counts.len());
-        let mut hoisted_instrs = Vec::with_capacity(hoisted_capacity);
+        header_dominates.then_some(Loop {
+            header,
+            preheader,
+            blocks,
+            writes_memory,
+        })
+    });
+    hoistable.collect()
+}
 
-        for block_id in 0..cfg.blocks.len() {
-            if !loop_blocks.contains(&block_id) {
-                continue;
-            }
-            // Hoisting executes an instruction once before the loop, so the
-            // instruction must have executed on every path through the loop
-            // originally.  Without this dominance check, an invariant load
-            // or conversion in a conditional loop block could be evaluated on
-            // iterations that never reached that block.
-            if !loop_blocks
-                .iter()
-                .all(|loop_block| dominators[*loop_block].contains(&block_id))
-            {
-                continue;
-            }
-            let mut kept = Vec::with_capacity(cfg.blocks[block_id].instructions.len());
-            for instr in std::mem::take(&mut cfg.blocks[block_id].instructions) {
-                if is_loop_invariant_candidate(
-                    &instr,
-                    &def_counts,
-                    &hoisted_defs,
-                    types,
-                    aliased_vars,
-                    static_vars,
-                    loop_writes_memory,
-                ) {
-                    if let Some(dst) = licm_candidate_dst(&instr) {
-                        hoisted_defs.insert(dst.to_string());
-                    }
-                    hoisted_instrs.push(instr);
-                } else {
-                    kept.push(instr);
+/// By variable: the block of every instruction defining it.
+fn collect_def_sites(cfg: &Cfg) -> HashMap<String, Vec<usize>> {
+    let mut sites: HashMap<String, Vec<usize>> = HashMap::new();
+    for block in &cfg.blocks {
+        for instr in &block.instructions {
+            for_each_instr_defined_var(instr, |name| match sites.get_mut(name) {
+                Some(blocks) => blocks.push(block.id),
+                None => {
+                    sites.insert(name.to_string(), vec![block.id]);
                 }
-            }
-            cfg.blocks[block_id].instructions = kept;
-        }
-
-        if hoisted_instrs.is_empty() {
-            continue;
-        }
-
-        let preheader_instrs = &mut cfg.blocks[preheader].instructions;
-        if let Some(TackyInstr::Jump(_)) = preheader_instrs.last() {
-            let Some(jump) = preheader_instrs.pop() else {
-                unreachable!("preheader jump disappeared while inserting loop-invariant code");
-            };
-            preheader_instrs.extend(hoisted_instrs);
-            preheader_instrs.push(jump);
-        } else {
-            preheader_instrs.extend(hoisted_instrs);
-        }
-        return true;
-    }
-
-    false
-}
-
-fn compute_dominators(cfg: &crate::cfg::Cfg) -> Vec<HashSet<usize>> {
-    let num_blocks = cfg.blocks.len();
-    let mut all_blocks = HashSet::with_capacity(num_blocks);
-    all_blocks.extend(0..num_blocks);
-    let mut dominators = vec![all_blocks; num_blocks];
-    if num_blocks == 0 {
-        return dominators;
-    }
-    dominators[0] = HashSet::from([0]);
-
-    loop {
-        let mut changed = false;
-
-        for block_id in 1..num_blocks {
-            let mut best_pred: Option<(usize, usize)> = None;
-            for pred in &cfg.blocks[block_id].predecessors {
-                let crate::cfg::NodeId::Block(pred_id) = pred else {
-                    continue;
-                };
-                let len = dominators[*pred_id].len();
-                if best_pred.is_none_or(|(_, best_len)| len < best_len) {
-                    best_pred = Some((*pred_id, len));
-                }
-            }
-
-            let mut new_doms = if let Some((seed_pred, _)) = best_pred {
-                let mut intersection = dominators[seed_pred].clone();
-                for pred in &cfg.blocks[block_id].predecessors {
-                    let crate::cfg::NodeId::Block(pred_id) = pred else {
-                        continue;
-                    };
-                    if *pred_id == seed_pred {
-                        continue;
-                    }
-                    intersection.retain(|dom| dominators[*pred_id].contains(dom));
-                }
-                intersection
-            } else {
-                HashSet::new()
-            };
-            new_doms.insert(block_id);
-
-            if new_doms != dominators[block_id] {
-                dominators[block_id] = new_doms;
-                changed = true;
-            }
-        }
-
-        if !changed {
-            break;
-        }
-    }
-
-    dominators
-}
-
-fn natural_loop_blocks(cfg: &crate::cfg::Cfg, header: usize, tail: usize) -> HashSet<usize> {
-    let mut loop_blocks = HashSet::from([header, tail]);
-    let mut worklist = VecDeque::from([tail]);
-
-    while let Some(block_id) = worklist.pop_front() {
-        if block_id == header {
-            continue;
-        }
-        for pred in &cfg.blocks[block_id].predecessors {
-            let crate::cfg::NodeId::Block(pred_id) = pred else {
-                continue;
-            };
-            if loop_blocks.insert(*pred_id) {
-                worklist.push_back(*pred_id);
-            }
-        }
-    }
-
-    loop_blocks
-}
-
-fn loop_preheader(
-    cfg: &crate::cfg::Cfg,
-    header: usize,
-    loop_blocks: &HashSet<usize>,
-) -> Option<usize> {
-    let mut preheader = None;
-    for pred in &cfg.blocks[header].predecessors {
-        if *pred == crate::cfg::NodeId::Entry {
-            // Function entry reaches this header without passing through any
-            // block, so no existing predecessor can serve as its preheader.
-            return None;
-        }
-        let crate::cfg::NodeId::Block(id) = pred else {
-            continue;
-        };
-        if loop_blocks.contains(id) {
-            continue;
-        }
-        if preheader.replace(*id).is_some() {
-            return None;
-        }
-    }
-    let preheader = preheader?;
-    if cfg.blocks[preheader].successors.as_slice() == [crate::cfg::NodeId::Block(header)] {
-        Some(preheader)
-    } else {
-        None
-    }
-}
-
-fn collect_loop_def_counts(
-    cfg: &crate::cfg::Cfg,
-    loop_blocks: &HashSet<usize>,
-) -> HashMap<String, usize> {
-    let mut counts = HashMap::with_capacity(loop_blocks.len());
-    for block_id in loop_blocks {
-        for instr in &cfg.blocks[*block_id].instructions {
-            for_each_instr_defined_var(instr, |name| {
-                *counts.entry(name.to_string()).or_insert(0) += 1;
             });
         }
     }
-    counts
+    sites
 }
 
-fn is_loop_invariant_candidate(
-    instr: &TackyInstr,
-    def_counts: &HashMap<String, usize>,
-    hoisted_defs: &HashSet<String>,
-    types: &indexmap::IndexMap<String, CType>,
-    aliased_vars: &HashSet<String>,
-    static_vars: &HashSet<String>,
-    loop_writes_memory: bool,
-) -> bool {
-    if !is_pure_licm_instr(instr) {
-        return false;
-    }
+struct Licm<'a> {
+    def_sites: HashMap<String, Vec<usize>>,
+    types: &'a indexmap::IndexMap<String, CType>,
+    aliased_vars: &'a HashSet<String>,
+    static_vars: &'a HashSet<String>,
+}
 
-    let Some(dst) = licm_candidate_dst(instr) else {
-        return false;
-    };
-    if !is_licm_temporary(dst) {
-        return false;
-    }
-    if def_counts.get(dst).copied().unwrap_or_default() != 1 {
-        return false;
-    }
-    if aliased_vars.contains(dst) || static_vars.contains(dst) {
-        return false;
-    }
-    if matches!(
-        types.get(dst),
-        Some(CType::Struct | CType::Void | CType::LongDouble)
-    ) {
-        return false;
-    }
-    if loop_writes_memory && matches!(instr, TackyInstr::CopyFromOffset { .. }) {
-        return false;
-    }
-
-    let mut ok = true;
-    if !matches!(
-        instr,
-        TackyInstr::GetAddress { .. }
-            | TackyInstr::LoadLabelAddress(..)
-            | TackyInstr::FrameAddress { .. }
-    ) {
-        for_each_instr_source_var(instr, |src| {
-            if aliased_vars.contains(src)
-                || static_vars.contains(src)
-                || (def_counts.get(src).copied().unwrap_or_default() != 0
-                    && !hoisted_defs.contains(src))
-            {
-                ok = false;
+impl Licm<'_> {
+    /// Moves the invariant instructions of `target`'s header to its preheader.
+    fn hoist_from(&mut self, target: &Loop, cfg: &mut Cfg) -> bool {
+        let header = std::mem::take(&mut cfg.blocks[target.header].instructions);
+        let mut kept = Vec::with_capacity(header.len());
+        let mut hoisted = Vec::new();
+        for instr in header {
+            match self.invariant_dst(&instr, target) {
+                Some(dst) => {
+                    // The definition leaves the loop with the instruction, so
+                    // later instructions using it can follow.
+                    if let Some(sites) = self.def_sites.get_mut(dst) {
+                        for site in sites.iter_mut().filter(|site| **site == target.header) {
+                            *site = target.preheader;
+                        }
+                    }
+                    hoisted.push(instr);
+                }
+                None => kept.push(instr),
             }
-        });
+        }
+        cfg.blocks[target.header].instructions = kept;
+        if hoisted.is_empty() {
+            return false;
+        }
+
+        let preheader = &mut cfg.blocks[target.preheader].instructions;
+        let end = match preheader.last() {
+            Some(TackyInstr::Jump(_)) => preheader.len() - 1,
+            _ => preheader.len(),
+        };
+        preheader.splice(end..end, hoisted);
+        true
     }
-    ok
+
+    fn defs_in_loop(&self, name: &str, target: &Loop) -> usize {
+        self.def_sites.get(name).map_or(0, |sites| {
+            sites.iter().filter(|&&site| target.contains(site)).count()
+        })
+    }
+
+    fn may_change_unseen(&self, name: &str) -> bool {
+        self.aliased_vars.contains(name) || self.static_vars.contains(name)
+    }
+
+    /// The temporary `instr` defines, if it computes the same value on every
+    /// iteration of `target`.
+    fn invariant_dst<'i>(&self, instr: &'i TackyInstr, target: &Loop) -> Option<&'i str> {
+        if !is_pure_licm_instr(instr) {
+            return None;
+        }
+        let dst = licm_candidate_dst(instr).filter(|dst| is_licm_temporary(dst))?;
+        if self.may_change_unseen(dst)
+            || matches!(
+                self.types.get(dst),
+                Some(CType::Struct | CType::Void | CType::LongDouble)
+            )
+            || (target.writes_memory && matches!(instr, TackyInstr::CopyFromOffset { .. }))
+            || self.defs_in_loop(dst, target) != 1
+        {
+            return None;
+        }
+
+        // These depend on where a variable lives, not on what it holds.
+        let ignores_sources = matches!(
+            instr,
+            TackyInstr::GetAddress { .. }
+                | TackyInstr::LoadLabelAddress(..)
+                | TackyInstr::FrameAddress { .. }
+        );
+        let mut invariant = true;
+        if !ignores_sources {
+            for_each_instr_source_var(instr, |src| {
+                invariant &= !self.may_change_unseen(src) && self.defs_in_loop(src, target) == 0;
+            });
+        }
+        invariant.then_some(dst)
+    }
+}
+
+/// Dominator tree, built with the Cooper-Harvey-Kennedy iteration.
+///
+/// Blocks without predecessors are treated as extra entry points. A block that
+/// no entry point reaches is vacuously dominated by every block.
+struct Dominators {
+    /// Preorder interval of each block in the tree; None if unreachable.
+    intervals: Vec<Option<(usize, usize)>>,
+}
+
+impl Dominators {
+    fn new(cfg: &Cfg) -> Self {
+        let block_count = cfg.blocks.len();
+        // A virtual root leads to every entry point.
+        let root = block_count;
+        let block_of = |node: &NodeId| match *node {
+            NodeId::Block(id) => Some(id),
+            NodeId::Entry | NodeId::Exit => None,
+        };
+        let is_entry = |id: usize| {
+            id == 0
+                || !cfg.blocks[id]
+                    .predecessors
+                    .iter()
+                    .any(|p| block_of(p).is_some())
+        };
+
+        let successors: Vec<Vec<usize>> = cfg
+            .blocks
+            .iter()
+            .map(|block| block.successors.iter().filter_map(block_of).collect())
+            .chain([(0..block_count).filter(|&id| is_entry(id)).collect()])
+            .collect();
+        let mut postorder = Vec::with_capacity(block_count + 1);
+        let mut position = vec![None; block_count + 1];
+        walk_tree(
+            root,
+            &successors,
+            |_| {},
+            |node| {
+                position[node] = Some(postorder.len());
+                postorder.push(node);
+            },
+        );
+
+        let mut idom: Vec<Option<usize>> = vec![None; block_count + 1];
+        idom[root] = Some(root);
+        let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
+            while a != b {
+                while position[a] < position[b] {
+                    a = idom[a].unwrap_or(root);
+                }
+                while position[b] < position[a] {
+                    b = idom[b].unwrap_or(root);
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &id in postorder.iter().rev().filter(|&&id| id != root) {
+                let new_idom = if is_entry(id) {
+                    Some(root)
+                } else {
+                    let preds = cfg.blocks[id].predecessors.iter().filter_map(block_of);
+                    preds
+                        .filter(|&pred| idom[pred].is_some())
+                        .reduce(|a, b| intersect(&idom, a, b))
+                };
+                if idom[id] != new_idom {
+                    idom[id] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        let mut children = vec![Vec::new(); block_count + 1];
+        for (id, parent) in idom[..block_count].iter().enumerate() {
+            if let Some(parent) = parent {
+                children[*parent].push(id);
+            }
+        }
+        let clock = std::cell::Cell::new(0);
+        let mut entered = vec![0; block_count + 1];
+        let mut intervals = vec![None; block_count + 1];
+        walk_tree(
+            root,
+            &children,
+            |node| {
+                entered[node] = clock.get();
+                clock.set(clock.get() + 1);
+            },
+            |node| intervals[node] = Some((node, clock.get())),
+        );
+        for interval in intervals.iter_mut().flatten() {
+            interval.0 = entered[interval.0];
+        }
+        Self { intervals }
+    }
+
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        match (self.intervals[a], self.intervals[b]) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some((a_start, a_end)), Some((b_start, _))) => a_start <= b_start && b_start < a_end,
+        }
+    }
+}
+
+/// Depth-first walk calling `enter` before and `leave` after a node's subtree.
+fn walk_tree(
+    root: usize,
+    children: &[Vec<usize>],
+    mut enter: impl FnMut(usize),
+    mut leave: impl FnMut(usize),
+) {
+    let mut visited = vec![false; children.len()];
+    visited[root] = true;
+    enter(root);
+    let mut stack = vec![(root, 0)];
+    while let Some((node, next)) = stack.last_mut() {
+        if let Some(&child) = children[*node].get(*next) {
+            *next += 1;
+            if !std::mem::replace(&mut visited[child], true) {
+                enter(child);
+                stack.push((child, 0));
+            }
+        } else {
+            leave(*node);
+            stack.pop();
+        }
+    }
+}
+
+fn natural_loop_blocks(cfg: &Cfg, header: usize, tail: usize) -> BitSet {
+    let mut blocks: BitSet = [header as u32, tail as u32].into_iter().collect();
+    let mut worklist = vec![tail];
+    while let Some(block) = worklist.pop() {
+        if block == header {
+            continue;
+        }
+        for pred in &cfg.blocks[block].predecessors {
+            if let NodeId::Block(pred) = *pred {
+                if blocks.insert(pred as u32) {
+                    worklist.push(pred);
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn loop_preheader(cfg: &Cfg, header: usize, loop_blocks: &BitSet) -> Option<usize> {
+    let mut outside = cfg.blocks[header]
+        .predecessors
+        .iter()
+        .filter(|pred| !matches!(pred, NodeId::Block(id) if loop_blocks.contains(*id as u32)));
+    // Function entry reaches a header without passing through any block, so it
+    // cannot serve as a preheader; nor can one of several outside blocks.
+    let (Some(&NodeId::Block(preheader)), None) = (outside.next(), outside.next()) else {
+        return None;
+    };
+    Some(preheader).filter(|&id| cfg.blocks[id].successors == [NodeId::Block(header)])
 }
 
 fn is_licm_temporary(name: &str) -> bool {
@@ -440,4 +513,87 @@ fn is_memory_write(instr: &TackyInstr) -> bool {
             | TackyInstr::BuiltinLongjmp { .. }
             | TackyInstr::VaStart { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jump_if(target: &str) -> TackyInstr {
+        TackyInstr::JumpIfZero(TackyVal::Var("c".to_string()), target.to_string())
+    }
+
+    fn label(name: &str) -> TackyInstr {
+        TackyInstr::Label(name.to_string())
+    }
+
+    /// Dominator sets by definition: `a` dominates `b` if removing `a` cuts
+    /// `b` off from every entry point.
+    fn dominates_by_reachability(cfg: &Cfg, a: usize, b: usize) -> bool {
+        let entries = cfg.blocks.iter().filter(|block| {
+            block.id == 0
+                || !block
+                    .predecessors
+                    .iter()
+                    .any(|p| matches!(p, NodeId::Block(_)))
+        });
+        let mut stack: Vec<usize> = entries.map(|b| b.id).filter(|&id| id != a).collect();
+        let mut seen: HashSet<usize> = stack.iter().copied().collect();
+        while let Some(id) = stack.pop() {
+            for successor in &cfg.blocks[id].successors {
+                if let NodeId::Block(next) = *successor {
+                    if next != a && seen.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        !seen.contains(&b)
+    }
+
+    #[test]
+    fn dominators_match_their_definition() {
+        let programs = [
+            // Nested loops with an early exit and a diamond.
+            vec![
+                label("outer"),
+                jump_if("exit"),
+                label("inner"),
+                jump_if("else"),
+                TackyInstr::Jump("join".to_string()),
+                label("else"),
+                jump_if("exit"),
+                label("join"),
+                jump_if("inner"),
+                TackyInstr::Jump("outer".to_string()),
+                label("exit"),
+                TackyInstr::Return(TackyVal::Constant(0)),
+            ],
+            // Two-entry (irreducible) cycle plus an unreachable cycle.
+            vec![
+                jump_if("b"),
+                label("a"),
+                jump_if("b"),
+                TackyInstr::Return(TackyVal::Constant(0)),
+                label("b"),
+                jump_if("a"),
+                TackyInstr::Return(TackyVal::Constant(1)),
+                label("dead"),
+                TackyInstr::Jump("dead".to_string()),
+            ],
+        ];
+        for program in programs {
+            let cfg = Cfg::build(program);
+            let dominators = Dominators::new(&cfg);
+            for a in 0..cfg.blocks.len() {
+                for b in 0..cfg.blocks.len() {
+                    assert_eq!(
+                        dominators.dominates(a, b),
+                        dominates_by_reachability(&cfg, a, b),
+                        "does {a} dominate {b}?"
+                    );
+                }
+            }
+        }
+    }
 }

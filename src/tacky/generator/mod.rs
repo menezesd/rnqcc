@@ -353,8 +353,6 @@ pub struct TackyGen {
     func_param_full_types: IndexMap<String, Vec<FullType>>,
     old_style_functions: HashSet<String>,
     zero_fixed_variadic_functions: HashSet<String>,
-    vla_param_bounds: IndexMap<String, Exp>,
-    dynamic_sizes: IndexMap<String, Exp>,
     /// Scalar type cache for variables and temporaries.
     var_types: IndexMap<String, CType>,
     symbol_alignments: IndexMap<String, usize>,
@@ -430,8 +428,6 @@ impl TackyGen {
             func_param_full_types: IndexMap::new(),
             old_style_functions: HashSet::new(),
             zero_fixed_variadic_functions: HashSet::new(),
-            vla_param_bounds: IndexMap::new(),
-            dynamic_sizes: IndexMap::new(),
             var_types: IndexMap::new(),
             symbol_alignments: IndexMap::new(),
             ptr_info: IndexMap::new(),
@@ -1373,21 +1369,71 @@ impl TackyGen {
         }
     }
 
-    fn register_dynamic_size(&mut self, name: &str, size: Option<Box<Exp>>) {
-        if let Some(size) = size {
-            self.dynamic_sizes.insert(name.to_string(), *size);
-        }
-    }
-
-    fn copy_dynamic_size(&mut self, src: &str, dst: &TackyVal) {
-        if let (Some(size), TackyVal::Var(dst_name)) = (self.dynamic_sizes.get(src).cloned(), dst) {
-            self.dynamic_sizes.insert(dst_name.clone(), size);
-        }
-    }
-
-    fn emit_dynamic_size(&mut self, size: Exp) -> TackyResult<TackyVal> {
+    /// Byte size of an object whose type depends on a run-time bound.
+    fn emit_runtime_size(&mut self, ft: &FullType) -> TackyResult<Option<TackyVal>> {
+        let Some(size) = ft.runtime_size(&self.struct_defs) else {
+            return Ok(None);
+        };
+        // A nested function reaches its parent's bounds through the chain.
+        let size = match self.nested_capture_slots.get(&self.current_function) {
+            Some(slots) => {
+                let chain = slots
+                    .iter()
+                    .map(|slot| (slot.capture.clone(), slot.slot.clone()))
+                    .collect();
+                Self::rewrite_capture_exp(size, &chain)
+            }
+            None => size,
+        };
         let (val, ty) = self.emit_exp(size)?;
-        Ok(self.convert_to(val, ty, CType::Long))
+        Ok(Some(self.convert_to(val, ty, CType::Long)))
+    }
+
+    /// How many bytes one step of a pointer to `pointee` covers.
+    fn emit_stride(&mut self, pointee: &FullType) -> TackyResult<TackyVal> {
+        if let Some(size) = self.emit_runtime_size(pointee)? {
+            return Ok(size);
+        }
+        pointee
+            .checked_byte_size_with(&self.struct_defs)
+            .and_then(|size| i64::try_from(size).ok())
+            .map(TackyVal::Constant)
+            .ok_or_else(|| "pointer element size is too large".to_string())
+    }
+
+    /// [`Self::emit_stride`] for a pointer type; other types step by one.
+    fn emit_pointer_stride(&mut self, pointer: &FullType) -> TackyResult<TackyVal> {
+        match pointer {
+            FullType::Pointer(pointee) => self.emit_stride(pointee),
+            _ => Ok(TackyVal::Constant(1)),
+        }
+    }
+
+    /// [`Self::emit_stride`] for a pointer value, whose pointee may only be
+    /// known by its scalar type.
+    fn emit_value_stride(&mut self, pointer: &TackyVal) -> TackyResult<TackyVal> {
+        let TackyVal::Var(name) = pointer else {
+            return Ok(TackyVal::Constant(1));
+        };
+        match self.full_types.get(name).cloned() {
+            Some(FullType::Pointer(pointee)) => self.emit_stride(&pointee),
+            _ => Ok(TackyVal::Constant(self.deref_type(name).size() as i64)),
+        }
+    }
+
+    /// Turns a pointer offset counted in elements into one counted in bytes.
+    fn emit_scaled_index(&mut self, index: TackyVal, stride: TackyVal) -> TackyVal {
+        if matches!(stride, TackyVal::Constant(..=1)) {
+            return index;
+        }
+        let scaled = self.fresh_tmp(CType::Long);
+        self.emit(TackyInstr::Binary {
+            op: TackyBinaryOp::Mul,
+            left: index,
+            right: stride,
+            dst: scaled.clone(),
+        });
+        scaled
     }
 
     fn emit_memcpy(&mut self, dst: TackyVal, src: TackyVal, size: TackyVal) -> TackyVal {
@@ -2262,21 +2308,6 @@ impl TackyGen {
         }
     }
 
-    /// Get the byte size of the element a pointer points to (using FullType)
-    fn ptr_elem_size(&self, name: &str) -> TackyResult<i64> {
-        if let Some(ft) = self.full_types.get(name) {
-            match ft {
-                FullType::Pointer(inner) => inner
-                    .checked_byte_size_with(&self.struct_defs)
-                    .and_then(|size| i64::try_from(size).ok())
-                    .ok_or_else(|| "pointer element size is too large".to_string()),
-                _ => Ok(self.deref_type(name).size() as i64),
-            }
-        } else {
-            Ok(self.deref_type(name).size() as i64)
-        }
-    }
-
     /// Get the FullType of a TackyVal expression result
     fn val_full_type(&self, val: &TackyVal) -> FullType {
         match val {
@@ -2321,26 +2352,9 @@ impl TackyGen {
         rhs_type: CType,
         ptr: TackyVal,
     ) -> TackyResult<(TackyVal, CType)> {
-        let elem_size = match lhs_ft {
-            FullType::Pointer(inner) => inner
-                .checked_byte_size_with(&self.struct_defs)
-                .and_then(|size| i64::try_from(size).ok())
-                .ok_or_else(|| "pointer element size is too large".to_string())?,
-            _ => 1,
-        };
+        let stride = self.emit_pointer_stride(lhs_ft)?;
         let rhs_long = self.convert_to(rhs, rhs_type, CType::Long);
-        let scaled = if elem_size > 1 {
-            let s = self.fresh_tmp(CType::Long);
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::Mul,
-                left: rhs_long,
-                right: TackyVal::Constant(elem_size),
-                dst: s.clone(),
-            });
-            s
-        } else {
-            rhs_long
-        };
+        let scaled = self.emit_scaled_index(rhs_long, stride);
         let result = self.fresh_tmp_full(lhs_ft);
         let tacky_op = Self::convert_binop(op)?;
         self.emit(TackyInstr::Binary {
@@ -3432,6 +3446,12 @@ impl TackyGen {
                 Ok((dst, CType::Double))
             }
             Exp::SizeOfType(_ct, ft) => {
+                if let Some(size) = self.emit_runtime_size(&ft)? {
+                    return Ok((
+                        self.convert_to(size, CType::Long, CType::ULong),
+                        CType::ULong,
+                    ));
+                }
                 let size = ft
                     .checked_byte_size_with(&self.struct_defs)
                     .and_then(|size| i64::try_from(size).ok())
@@ -3455,6 +3475,13 @@ impl TackyGen {
             }
             Exp::SizeOf(inner) => {
                 self.validate_unevaluated_members(&inner)?;
+                let operand_type = self.typeof_exp(&inner);
+                if let Some(size) = self.emit_runtime_size(&operand_type)? {
+                    return Ok((
+                        self.convert_to(size, CType::Long, CType::ULong),
+                        CType::ULong,
+                    ));
+                }
                 let size = i64::try_from(self.sizeof_exp(&inner))
                     .map_err(|_| "sizeof operand is too large".to_string())?;
                 let dst = self.fresh_tmp(CType::ULong);
@@ -3588,12 +3615,9 @@ impl TackyGen {
                     } else {
                         self.get_struct_addr(rhs.clone())
                     };
-                    if let TackyVal::Var(ref ptr_name) = ptr {
-                        if let Some(size_exp) = self.dynamic_sizes.get(ptr_name).cloned() {
-                            let size = self.emit_dynamic_size(size_exp)?;
-                            self.emit_memcpy(ptr.clone(), src_addr, size);
-                            return Ok((rhs, rhs_type));
-                        }
+                    if let Some(size) = self.emit_runtime_size(&elem_ft)? {
+                        self.emit_memcpy(ptr, src_addr, size);
+                        return Ok((rhs, rhs_type));
                     }
                     self.emit_struct_copy_ptr_to_ptr(src_addr, ptr.clone(), struct_size);
                     return Ok((rhs, rhs_type));
@@ -3995,16 +4019,14 @@ impl TackyGen {
                         None
                     };
                     if let Some(src_addr) = src_addr {
-                        if let Some(size_exp) = self.dynamic_sizes.get(&lhs_name).cloned() {
-                            let size = self.emit_dynamic_size(size_exp)?;
+                        if let Some(size) = self.emit_runtime_size(&lhs_ft)? {
                             let dst_addr = self.get_struct_addr(TackyVal::Var(lhs_name.clone()));
                             self.emit_memcpy(dst_addr, src_addr, size);
                         } else {
                             self.emit_struct_copy_to(src_addr, &lhs_name, struct_size);
                         }
                     } else if let Some(src_name) = rhs_struct_name {
-                        if let Some(size_exp) = self.dynamic_sizes.get(&lhs_name).cloned() {
-                            let size = self.emit_dynamic_size(size_exp)?;
+                        if let Some(size) = self.emit_runtime_size(&lhs_ft)? {
                             let src_addr = self.get_struct_addr(TackyVal::Var(src_name));
                             let dst_addr = self.get_struct_addr(TackyVal::Var(lhs_name.clone()));
                             self.emit_memcpy(dst_addr, src_addr, size);
@@ -4096,26 +4118,9 @@ impl TackyGen {
                     dst: cur_val.clone(),
                 });
                 if elem_type == CType::Pointer && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-                    let elem_size = match &elem_full {
-                        FullType::Pointer(inner) => inner
-                            .checked_byte_size_with(&self.struct_defs)
-                            .and_then(|size| i64::try_from(size).ok())
-                            .ok_or_else(|| "pointer element size is too large".to_string())?,
-                        _ => 1,
-                    };
+                    let stride = self.emit_pointer_stride(&elem_full)?;
                     let rhs_long = self.convert_to(rhs, rhs_type, CType::Long);
-                    let scaled = if elem_size > 1 {
-                        let s = self.fresh_tmp(CType::Long);
-                        self.emit(TackyInstr::Binary {
-                            op: TackyBinaryOp::Mul,
-                            left: rhs_long,
-                            right: TackyVal::Constant(elem_size),
-                            dst: s.clone(),
-                        });
-                        s
-                    } else {
-                        rhs_long
-                    };
+                    let scaled = self.emit_scaled_index(rhs_long, stride);
                     let result = self.fresh_tmp_full(&elem_full);
                     let tacky_op = Self::convert_binop(op)?;
                     self.emit(TackyInstr::Binary {
@@ -4265,26 +4270,9 @@ impl TackyGen {
                     dst: cur_val.clone(),
                 });
                 if lhs_type == CType::Pointer && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-                    let elem_size = match &lhs_ft {
-                        FullType::Pointer(inner) => inner
-                            .checked_byte_size_with(&self.struct_defs)
-                            .and_then(|size| i64::try_from(size).ok())
-                            .ok_or_else(|| "pointer element size is too large".to_string())?,
-                        _ => 1,
-                    };
+                    let stride = self.emit_pointer_stride(&lhs_ft)?;
                     let rhs_long = self.convert_to(rhs, rhs_type, CType::Long);
-                    let scaled = if elem_size > 1 {
-                        let s = self.fresh_tmp(CType::Long);
-                        self.emit(TackyInstr::Binary {
-                            op: TackyBinaryOp::Mul,
-                            left: rhs_long,
-                            right: TackyVal::Constant(elem_size),
-                            dst: s.clone(),
-                        });
-                        s
-                    } else {
-                        rhs_long
-                    };
+                    let scaled = self.emit_scaled_index(rhs_long, stride);
                     let result = self.fresh_tmp_full(&lhs_ft);
                     let tacky_op = Self::convert_binop(op)?;
                     self.emit(TackyInstr::Binary {
@@ -4340,24 +4328,9 @@ impl TackyGen {
                 let (rhs, rhs_type) = self.emit_exp(*right)?;
 
                 if lhs_type == CType::Pointer && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-                    let elem_size = if let TackyVal::Var(ref n) = lhs {
-                        self.ptr_elem_size(n)?
-                    } else {
-                        1
-                    };
+                    let stride = self.emit_value_stride(&lhs)?;
                     let rhs_long = self.convert_to(rhs, rhs_type, CType::Long);
-                    let scaled = if elem_size > 1 {
-                        let s = self.fresh_tmp(CType::Long);
-                        self.emit(TackyInstr::Binary {
-                            op: TackyBinaryOp::Mul,
-                            left: rhs_long,
-                            right: TackyVal::Constant(elem_size),
-                            dst: s.clone(),
-                        });
-                        s
-                    } else {
-                        rhs_long
-                    };
+                    let scaled = self.emit_scaled_index(rhs_long, stride);
                     let lhs_ft = self.val_full_type(&lhs);
                     let dst = self.fresh_tmp_full(&lhs_ft);
                     let tacky_op = Self::convert_binop(op)?;
@@ -4675,7 +4648,6 @@ impl TackyGen {
                 src: TackyVal::Var(name.clone()),
                 dst: ptr.clone(),
             });
-            self.copy_dynamic_size(&name, &ptr);
             return Ok((ptr, decayed.to_ctype()));
         }
         if matches!(ft, FullType::Function { .. }) {
@@ -5747,7 +5719,6 @@ fn merge_tentative_definitions(program: &mut Program) {
                         earlier.init = later.init.clone();
                         earlier.array_dims = later.array_dims.clone();
                         earlier.decl_full_type = later.decl_full_type.clone();
-                        earlier.dynamic_size = later.dynamic_size.clone();
                         earlier.alignment = earlier.alignment.or(later.alignment);
                     }
                     first_tentative.insert(name, usize::MAX);
@@ -6987,7 +6958,6 @@ mod tests {
                 ptr_info: None,
                 array_dims: None,
                 decl_full_type: Some(FullType::Struct("box".to_string())),
-                dynamic_size: None,
                 init: Some(Exp::ArrayInit(vec![Exp::Binary(
                     BinaryOp::Add,
                     Box::new(Exp::ArrayInit(vec![Exp::Constant(1)])),

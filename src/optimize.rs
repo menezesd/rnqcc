@@ -271,17 +271,8 @@ fn run_dead_store_elimination(
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
 ) -> bool {
-    let mut changed = false;
     let mut cfg = crate::cfg::Cfg::build(std::mem::take(&mut func.body));
-    loop {
-        let did_change = crate::cfg::dead_store_elimination(&mut cfg, aliased_vars, static_vars);
-        if did_change {
-            changed = true;
-        }
-        if !did_change || cfg.blocks.is_empty() {
-            break;
-        }
-    }
+    let changed = crate::cfg::dead_store_elimination(&mut cfg, aliased_vars, static_vars);
     func.body = cfg.into_instructions();
     changed
 }

@@ -5,16 +5,48 @@ pub use crate::target::*;
 
 use indexmap::IndexMap;
 
-/// Internal placeholder used for a nonconstant array bound.
-///
-/// This value is deliberately outside the small range used by normal object
-/// layouts.  It must not overlap a valid fixed dimension such as `[16]`.
-pub const VLA_STATIC_SCALE_FALLBACK: usize = usize::MAX - 1;
+/// Array lengths from here up stand for bounds only known at run time. No
+/// object can have this many elements, so they never collide with real lengths.
+const VLA_LENGTH_BASE: usize = usize::MAX - usize::MAX / 4;
 
+/// The length of a variable-length array whose bound is not recorded.
+pub const VLA_UNSPECIFIED_LENGTH: usize = VLA_LENGTH_BASE;
+
+const VLA_BOUND_VARIABLE: &str = "__rnqcc_vla_bound_";
+
+/// The array length that refers to the bound captured in variable `id`.
+pub fn vla_length(id: usize) -> usize {
+    VLA_LENGTH_BASE + 1 + id
+}
+
+pub fn is_vla_length(size: usize) -> bool {
+    size >= VLA_LENGTH_BASE && size != usize::MAX
+}
+
+/// The bound a run-time array length refers to, if it was recorded.
+fn vla_bound_id(size: usize) -> Option<usize> {
+    if is_vla_length(size) {
+        size.checked_sub(VLA_LENGTH_BASE + 1)
+    } else {
+        None
+    }
+}
+
+/// Name of the variable the parser captures bound `id` in. The bound is
+/// evaluated once, where the type is declared (C17 6.7.6.2p5).
+pub fn vla_bound_variable(id: usize) -> String {
+    format!("{VLA_BOUND_VARIABLE}{id}")
+}
+
+pub fn is_vla_bound_variable(name: &str) -> bool {
+    name.starts_with(VLA_BOUND_VARIABLE)
+}
+
+/// Stands in for run-time lengths where a static layout is still computed.
 const VLA_SIZE_ESTIMATE: usize = 16;
 
 fn array_size_for_layout(size: usize) -> usize {
-    if size == VLA_STATIC_SCALE_FALLBACK {
+    if is_vla_length(size) {
         VLA_SIZE_ESTIMATE
     } else {
         size
@@ -282,7 +314,11 @@ pub struct DeprecatedParam {
 
 /// Rich type that tracks array dimensions and pointer targets.
 /// Used in TACKY generation for type checking. CType remains for codegen.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// A run-time array length equals every other length: such arrays are
+/// compatible, and it is up to the program that the sizes agree
+/// (C17 6.7.6.2p6).
+#[derive(Debug, Clone)]
 pub enum FullType {
     Scalar(CType),
     Pointer(Box<FullType>),
@@ -303,7 +339,101 @@ pub enum FullType {
     Struct(String), // struct tag name (resolved to unique identifier)
 }
 
+impl PartialEq for FullType {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => a == b,
+            (Self::Pointer(a), Self::Pointer(b)) => a == b,
+            (
+                Self::Function {
+                    return_type: a_return,
+                    params: a_params,
+                    variadic: a_variadic,
+                },
+                Self::Function {
+                    return_type: b_return,
+                    params: b_params,
+                    variadic: b_variadic,
+                },
+            ) => a_return == b_return && a_params == b_params && a_variadic == b_variadic,
+            (Self::Array { elem: a, size: m }, Self::Array { elem: b, size: n }) => {
+                (m == n || is_vla_length(*m) || is_vla_length(*n)) && a == b
+            }
+            (
+                Self::Vector {
+                    elem: a,
+                    lanes: a_lanes,
+                    complex: a_complex,
+                },
+                Self::Vector {
+                    elem: b,
+                    lanes: b_lanes,
+                    complex: b_complex,
+                },
+            ) => a == b && a_lanes == b_lanes && a_complex == b_complex,
+            (Self::Struct(a), Self::Struct(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl FullType {
+    /// The expression that computes this type's size, if it depends on a
+    /// run-time bound.
+    pub fn runtime_size(&self, struct_defs: &IndexMap<String, StructDef>) -> Option<Exp> {
+        match self {
+            FullType::Array { elem, size } => {
+                if !self.contains_vla_placeholder_with(struct_defs) {
+                    return None;
+                }
+                let count = if !is_vla_length(*size) {
+                    Exp::ULongConstant(i64::try_from(*size).ok()?)
+                } else {
+                    Exp::Var(vla_bound_variable(vla_bound_id(*size)?))
+                };
+                let elem_size = match elem.runtime_size(struct_defs) {
+                    Some(size) => size,
+                    None => Exp::SizeOfType(elem.to_ctype(), elem.as_ref().clone()),
+                };
+                Some(Exp::Binary(
+                    BinaryOp::Mul,
+                    Box::new(count),
+                    Box::new(elem_size),
+                ))
+            }
+            // GNU C allows a variable-length member; its size ends the struct.
+            FullType::Struct(tag) => struct_defs.get(tag)?.members.iter().find_map(|member| {
+                let size = member.member_full_type.runtime_size(struct_defs)?;
+                let offset = i64::try_from(member.offset).ok()?;
+                Some(if offset == 0 {
+                    size
+                } else {
+                    Exp::Binary(
+                        BinaryOp::Add,
+                        Box::new(Exp::ULongConstant(offset)),
+                        Box::new(size),
+                    )
+                })
+            }),
+            _ => None,
+        }
+    }
+
+    /// Adds the variables holding the run-time bounds this type mentions,
+    /// including those behind pointers.
+    pub fn collect_vla_bounds(&self, bounds: &mut Vec<String>) {
+        match self {
+            FullType::Array { elem, size } => {
+                if let Some(id) = vla_bound_id(*size) {
+                    bounds.push(vla_bound_variable(id));
+                }
+                elem.collect_vla_bounds(bounds);
+            }
+            FullType::Pointer(inner) => inner.collect_vla_bounds(bounds),
+            _ => {}
+        }
+    }
+
     /// Convert to CType for codegen (arrays become ByteArray info, pointers become Pointer)
     pub fn to_ctype(&self) -> CType {
         match self {
@@ -376,7 +506,7 @@ impl FullType {
     pub fn contains_vla_placeholder(&self) -> bool {
         match self {
             FullType::Array { elem, size } => {
-                *size == VLA_STATIC_SCALE_FALLBACK || elem.contains_vla_placeholder()
+                is_vla_length(*size) || elem.contains_vla_placeholder()
             }
             FullType::Vector { elem, .. } => elem.contains_vla_placeholder(),
             FullType::Pointer(_)
@@ -399,8 +529,7 @@ impl FullType {
                 })
             }),
             FullType::Array { elem, size } => {
-                *size == VLA_STATIC_SCALE_FALLBACK
-                    || elem.contains_vla_placeholder_with(struct_defs)
+                is_vla_length(*size) || elem.contains_vla_placeholder_with(struct_defs)
             }
             FullType::Vector { elem, .. } => elem.contains_vla_placeholder_with(struct_defs),
             FullType::Pointer(_) | FullType::Function { .. } | FullType::Scalar(_) => false,
@@ -1312,6 +1441,32 @@ pub enum StaticInit {
 // Tokens
 // ============================================================
 
+/// GNU attributes that change how a symbol is linked, not how it is compiled.
+/// They reach the backends as marker statics named after the symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymbolAttribute {
+    Weak,
+    /// Must be kept even if nothing seems to reference it.
+    Used,
+}
+
+impl SymbolAttribute {
+    pub fn marker_prefix(self) -> &'static str {
+        match self {
+            Self::Weak => "__rnqcc_weak_",
+            Self::Used => "__rnqcc_used_",
+        }
+    }
+
+    /// Splits a marker static's name into its attribute and symbol.
+    pub fn from_marker(name: &str) -> Option<(Self, &str)> {
+        [Self::Weak, Self::Used].into_iter().find_map(|attribute| {
+            let symbol = name.strip_prefix(attribute.marker_prefix())?;
+            Some((attribute, symbol))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     /// Start of a GNU `asm [volatile|goto|inline] (...)` statement. The
@@ -1404,8 +1559,8 @@ pub enum Token {
     AttributeCleanup(String),
     /// GNU `constructor` (false) or `destructor` (true) function attribute.
     AttributeInitFunction(bool),
-    /// GNU `weak` symbol attribute.
-    AttributeWeak,
+    /// GNU attribute that only marks the declared symbol.
+    AttributeSymbol(SymbolAttribute),
     /// GNU `gnu_inline` function attribute.
     AttributeGnuInline,
     AttributeMode(String),
@@ -1747,9 +1902,6 @@ pub struct VarDeclaration {
     pub array_dims: Option<Vec<usize>>,
     /// Full derived type from declarator (includes pointer-to-array info)
     pub decl_full_type: Option<FullType>,
-    /// Runtime byte size for VLA-derived objects, or pointer element size for
-    /// pointers to VLA-derived aggregate types.
-    pub dynamic_size: Option<Box<Exp>>,
     pub init: Option<Exp>,
     pub storage_class: Option<StorageClass>,
     pub alignment: Option<std::num::NonZeroUsize>,
@@ -1769,7 +1921,6 @@ pub struct FunctionDeclaration {
     /// Full types for each parameter (for proper multi-dim array tracking)
     pub param_full_types: Vec<FullType>,
     /// Runtime VLA bounds captured while parsing parameter declarators.
-    pub param_vla_bounds: Vec<Exp>,
     /// Parameters annotated with deprecated and their optional message.
     pub deprecated_params: Vec<DeprecatedParam>,
     /// True if the prototype ends in `...`.
@@ -2197,14 +2348,14 @@ pub use crate::backend::common::{
     AsmBinaryOp, AsmInstr, AsmOperand, AsmType, AsmUnaryOp, AsmX87BinaryOp, CondCode, Reg, XmmReg,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AsmFunction {
     pub name: String,
     pub global: bool,
     pub instructions: Vec<AsmInstr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AsmStaticVar {
     pub name: String,
     pub global: bool,

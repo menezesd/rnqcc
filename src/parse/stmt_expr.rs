@@ -196,7 +196,6 @@ impl Parser {
     pub(super) fn parse_struct_members(&mut self) -> ParseResult<Vec<MemberDeclaration>> {
         self.expect_token(Token::OpenBrace)?;
         let mut members = Vec::new();
-        let mut vla_elem_sizes = Vec::new();
         while !self.at(&Token::CloseBrace) {
             if self.peek().is_none() {
                 return Err(self.format_error("expected CloseBrace but found end of input"));
@@ -216,7 +215,6 @@ impl Parser {
                 None
             };
             let base_typedef_full_type = self.last_typedef_full_type.clone();
-            let base_typedef_vla_size = self.last_typedef_vla_size.clone();
             loop {
                 self.last_typedef_full_type = base_typedef_full_type.clone();
                 self.pending_flexible_array_bound = false;
@@ -248,7 +246,6 @@ impl Parser {
                 } else {
                     full_type
                 };
-                let direct_vla_bound = self.pending_vla_bound.clone();
                 let bit_width = if self.eat(&Token::Colon) {
                     let width_exp = self.parse_assignment()?;
                     let width = self
@@ -296,36 +293,6 @@ impl Parser {
                         }
                     }
                 }
-                if !name.is_empty()
-                    && base_typedef_vla_size.is_some()
-                    && matches!(member_full_type, FullType::Array { .. })
-                {
-                    if let Some(base_size) = base_typedef_vla_size.clone() {
-                        vla_elem_sizes.push(StructMemberVlaElemSize {
-                            member: name.clone(),
-                            elem_size: base_size,
-                        });
-                    }
-                } else if !name.is_empty()
-                    && matches!(
-                        member_full_type,
-                        FullType::Array {
-                            size: VLA_STATIC_SCALE_FALLBACK,
-                            ..
-                        }
-                    )
-                {
-                    if let Some(bound) = direct_vla_bound {
-                        if let Some(size) =
-                            Self::vla_size_expr_from_bound(bound, &member_full_type, 0)
-                        {
-                            vla_elem_sizes.push(StructMemberVlaElemSize {
-                                member: name.clone(),
-                                elem_size: size,
-                            });
-                        }
-                    }
-                }
                 members.push(MemberDeclaration {
                     name,
                     member_type,
@@ -346,10 +313,7 @@ impl Parser {
             }
             self.last_typedef_full_type = None;
         }
-        self.pending_vla_bound = None;
         self.expect_token(Token::CloseBrace)?;
-        self.pending_struct_member_vla_elem_sizes
-            .push(vla_elem_sizes);
         Ok(members)
     }
 
@@ -372,10 +336,6 @@ impl Parser {
         // If followed by { members }, parse the struct body and record a pending definition
         if self.at(&Token::OpenBrace) {
             let members = self.parse_struct_members()?;
-            let member_vla_sizes = self
-                .pending_struct_member_vla_elem_sizes
-                .pop()
-                .unwrap_or_default();
             let suffix_attrs = self.consume_aggregate_attributes()?;
             self.validate_flexible_array_members(&members, is_union)?;
             let attrs = Self::merge_aggregate_attributes(prefix_attrs, suffix_attrs);
@@ -389,7 +349,6 @@ impl Parser {
                 reverse_storage_order: attrs.reverse_storage_order,
             };
             self.record_struct_definition(&declaration)?;
-            self.record_struct_member_vla_elem_sizes(&tag, member_vla_sizes);
             self.pending_struct_decls.push(declaration);
         }
         self.last_struct_tag = Some(tag.clone());
@@ -510,10 +469,6 @@ impl Parser {
                 let tag = self.parse_identifier()?;
                 if self.at(&Token::OpenBrace) {
                     let members = self.parse_struct_members()?;
-                    let member_vla_sizes = self
-                        .pending_struct_member_vla_elem_sizes
-                        .pop()
-                        .unwrap_or_default();
                     let suffix_attrs = self.consume_aggregate_attributes()?;
                     self.validate_flexible_array_members(&members, is_union)?;
                     if self.at(&Token::Semicolon) {
@@ -529,7 +484,6 @@ impl Parser {
                             reverse_storage_order: attrs.reverse_storage_order,
                         };
                         self.record_struct_definition(&declaration)?;
-                        self.record_struct_member_vla_elem_sizes(&tag, member_vla_sizes);
                         return Ok(Declaration::StructDecl(declaration));
                     }
                 } else if self.at(&Token::Semicolon) {
@@ -605,7 +559,6 @@ impl Parser {
                     body,
                     storage_class: None,
                     param_full_types: func_info.param_full_types,
-                    param_vla_bounds: func_info.param_vla_bounds,
                     deprecated_params: func_info.deprecated_params,
                     variadic: func_info.variadic,
                     zero_fixed_variadic: func_info.zero_fixed_variadic,
@@ -696,7 +649,6 @@ impl Parser {
                 .as_ref()
                 .map(|info| Self::function_full_type(full_type.clone(), info))
                 .unwrap_or(full_type);
-            let vla_size = self.typedef_vla_size_expr(&full_type);
             self.add_typedef(
                 name,
                 TypedefInfo {
@@ -704,7 +656,6 @@ impl Parser {
                     full_type: full_type.clone(),
                     struct_tag: saved_struct_tag.clone(),
                     is_enum: self.last_type_was_enum,
-                    vla_size,
                     alignment: first_alignment,
                 },
             )?;
@@ -729,7 +680,6 @@ impl Parser {
                     .as_ref()
                     .map(|info| Self::function_full_type(full_type2.clone(), info))
                     .unwrap_or(full_type2);
-                let vla_size = self.typedef_vla_size_expr(&full_type2);
                 self.add_typedef(
                     name2,
                     TypedefInfo {
@@ -737,7 +687,6 @@ impl Parser {
                         full_type: full_type2,
                         struct_tag: saved_struct_tag.clone(),
                         is_enum: self.last_type_was_enum,
-                        vla_size,
                         alignment: decl_alignment.max(attrs.alignment),
                     },
                 )?;
@@ -820,7 +769,6 @@ impl Parser {
                                 body: None,
                                 storage_class: sc.clone(),
                                 param_full_types: func_info2.param_full_types,
-                                param_vla_bounds: func_info2.param_vla_bounds,
                                 deprecated_params: func_info2.deprecated_params,
                                 variadic: func_info2.variadic,
                                 zero_fixed_variadic: func_info2.zero_fixed_variadic,
@@ -859,11 +807,14 @@ impl Parser {
                 self.function_alignments
                     .insert(name.clone(), alignment.get());
             }
-            if std::mem::take(&mut self.pending_weak)
-                && self.init_function_names.insert(format!("weak:{name}"))
-            {
-                self.pending_declarations
-                    .push(Self::weak_symbol_marker(&name));
+            for attribute in std::mem::take(&mut self.pending_symbol_attributes) {
+                if self
+                    .init_function_names
+                    .insert(format!("{attribute:?}:{name}"))
+                {
+                    self.pending_declarations
+                        .push(Self::symbol_marker(attribute, &name));
+                }
             }
             if let Some(is_destructor) = self.pending_init_function.take() {
                 if self.init_function_names.insert(name.clone()) {
@@ -880,7 +831,6 @@ impl Parser {
                 body,
                 storage_class: sc,
                 param_full_types: func_info.param_full_types,
-                param_vla_bounds: func_info.param_vla_bounds,
                 deprecated_params: func_info.deprecated_params,
                 variadic: func_info.variadic,
                 zero_fixed_variadic: func_info.zero_fixed_variadic,
@@ -972,7 +922,6 @@ impl Parser {
                                 body: None,
                                 storage_class: sc.clone(),
                                 param_full_types: func_info2.param_full_types,
-                                param_vla_bounds: func_info2.param_vla_bounds,
                                 deprecated_params: func_info2.deprecated_params,
                                 variadic: func_info2.variadic,
                                 zero_fixed_variadic: func_info2.zero_fixed_variadic,
@@ -1020,7 +969,6 @@ impl Parser {
                 body,
                 storage_class: sc,
                 param_full_types: func_info.param_full_types,
-                param_vla_bounds: func_info.param_vla_bounds,
                 deprecated_params: func_info.deprecated_params,
                 variadic: func_info.variadic,
                 zero_fixed_variadic: func_info.zero_fixed_variadic,
@@ -1078,7 +1026,6 @@ impl Parser {
                         body: None,
                         storage_class: sc.clone(),
                         param_full_types: func_info2.param_full_types,
-                        param_vla_bounds: func_info2.param_vla_bounds,
                         deprecated_params: func_info2.deprecated_params,
                         variadic: func_info2.variadic,
                         zero_fixed_variadic: func_info2.zero_fixed_variadic,
@@ -1179,9 +1126,6 @@ impl Parser {
             ptr_info: pi,
             array_dims,
             decl_full_type: Some(full_type.clone()),
-            dynamic_size: self
-                .dynamic_size_expr_for_decl_type(&full_type)
-                .map(Box::new),
             init,
             storage_class: sc,
             alignment: decl_alignment,
@@ -1200,7 +1144,7 @@ impl Parser {
         bool,
         bool,
         bool,
-        Vec<Exp>,
+        Vec<VarDeclaration>,
     )> {
         // "void" or empty or "int x, long y, ..."
         if self.at(&Token::KWVoid)
@@ -1269,7 +1213,7 @@ impl Parser {
         let mut param_vla_bounds = Vec::new();
         let parse_one_param = |s: &mut Self,
                                fts: &mut Vec<FullType>,
-                               vla_bounds: &mut Vec<Exp>|
+                               vla_bounds: &mut Vec<VarDeclaration>|
          -> ParseResult<(ParamDecl, Option<DeprecatedParam>)> {
             s.pending_deprecated_param = None;
             // Array parameters decay to pointers. Their empty bounds belong to
@@ -1277,6 +1221,7 @@ impl Parser {
             let enclosing_flexible_bound = s.pending_flexible_array_bound;
             s.pending_flexible_array_bound = false;
             s.param_parse_depth += 1;
+            let enclosing_bounds = std::mem::take(&mut s.pending_param_vla_bounds);
             let base = s.parse_type()?;
             // Capture the base type's typedef/tag before the declarator: a
             // function-pointer declarator's own parameter list overwrites them.
@@ -1294,9 +1239,8 @@ impl Parser {
                 .as_ref()
                 .map(|info| Self::function_full_type(full_type.clone(), info))
                 .unwrap_or(full_type);
-            if let Some(bound) = s.pending_vla_bound.take() {
-                vla_bounds.push(bound);
-            }
+            vla_bounds.append(&mut s.pending_param_vla_bounds);
+            s.pending_param_vla_bounds = enclosing_bounds;
             // Generate a dummy name for unnamed params
             let name = if name.is_empty() {
                 format!("__unnamed_{}", s.pos)
@@ -1366,6 +1310,8 @@ impl Parser {
     ) -> ParseResult<FunctionDeclaratorInfo> {
         info.old_style = true;
         info.zero_fixed_variadic = false;
+        self.param_parse_depth += 1;
+        let enclosing_bounds = std::mem::take(&mut self.pending_param_vla_bounds);
         while !self.at(&Token::OpenBrace) {
             let (_sc, base_type) = self.parse_specifiers()?;
             let td_ft = self.last_typedef_full_type.take();
@@ -1421,6 +1367,10 @@ impl Parser {
             }
             self.expect_token(Token::Semicolon)?;
         }
+        self.param_parse_depth -= 1;
+        info.param_vla_bounds
+            .append(&mut self.pending_param_vla_bounds);
+        self.pending_param_vla_bounds = enclosing_bounds;
         Ok(info)
     }
 
@@ -1524,67 +1474,30 @@ impl Parser {
         &mut self,
         function_name: &str,
         initial_values: &[(String, FullType)],
-        param_vla_bounds: &[Exp],
+        param_vla_bounds: &[VarDeclaration],
     ) -> ParseResult<Block> {
         let previous = self
             .current_function_name
             .replace(function_name.to_string());
         self.expect_token(Token::OpenBrace)?;
         self.push_typedef_scope();
-        let mut captured_bounds = Vec::new();
         for bound in param_vla_bounds {
-            let name = format!("__rnqcc_param_vla_bound_{}", self.vla_bound_counter);
-            self.vla_bound_counter += 1;
-            self.add_value_type(name.clone(), FullType::Scalar(CType::Long))?;
-            captured_bounds.push((
-                Exp::Var(name.clone()),
-                BlockItem::Declaration(Declaration::VarDecl(VarDeclaration {
-                    name,
-                    var_type: CType::Long,
-                    ptr_info: None,
-                    array_dims: None,
-                    decl_full_type: Some(FullType::Scalar(CType::Long)),
-                    dynamic_size: None,
-                    init: Some(bound.clone()),
-                    storage_class: None,
-                    alignment: None,
-                    alias: None,
-                    cleanup: None,
-                })),
-            ));
+            self.add_value_type(bound.name.clone(), FullType::Scalar(CType::Long))?;
         }
         let kr_float_params = std::mem::take(&mut self.pending_kr_float_params);
         for name in &kr_float_params {
             self.add_value_type(name.clone(), FullType::Scalar(CType::Float))?;
         }
-        let mut bounds = captured_bounds.iter().map(|(bound, _)| bound);
         for (name, full_type) in initial_values {
             self.add_value_type(name.clone(), full_type.clone())?;
-            if let FullType::Pointer(pointee) = full_type {
-                if let FullType::Array { elem, size } = pointee.as_ref() {
-                    if *size == VLA_STATIC_SCALE_FALLBACK {
-                        if let Some(bound) = bounds.next() {
-                            self.add_value_vla_elem_size(
-                                name.clone(),
-                                Exp::Binary(
-                                    BinaryOp::Mul,
-                                    Box::new(bound.clone()),
-                                    Box::new(Exp::SizeOfType(
-                                        elem.to_ctype(),
-                                        elem.as_ref().clone(),
-                                    )),
-                                ),
-                            )?;
-                        }
-                    }
-                }
-            }
         }
         let result = match self.parse_scoped_block_items() {
             Ok(mut block) => {
-                for (_, item) in captured_bounds.iter().rev() {
-                    block.insert(0, item.clone());
-                }
+                let bounds = param_vla_bounds.iter().cloned();
+                block.splice(
+                    0..0,
+                    bounds.map(|bound| BlockItem::Declaration(Declaration::VarDecl(bound))),
+                );
                 for name in kr_float_params.iter().rev() {
                     block.insert(
                         0,
@@ -1594,7 +1507,6 @@ impl Parser {
                             ptr_info: None,
                             array_dims: None,
                             decl_full_type: Some(FullType::Scalar(CType::Float)),
-                            dynamic_size: None,
                             init: Some(Exp::Cast(
                                 CType::Float,
                                 Some(FullType::Scalar(CType::Float)),
@@ -1623,7 +1535,7 @@ impl Parser {
         &mut self,
         function_name: &str,
         initial_values: &[(String, FullType)],
-        param_vla_bounds: &[Exp],
+        param_vla_bounds: &[VarDeclaration],
     ) -> ParseResult<Block> {
         let mut pending_type_decls = std::mem::take(&mut self.pending_struct_decls);
         let body =
@@ -1703,7 +1615,7 @@ impl Parser {
             | Some(Token::AttributeNoInstrumentFunction)
             | Some(Token::AttributeCleanup(_))
             | Some(Token::AttributeInitFunction(_))
-            | Some(Token::AttributeWeak)
+            | Some(Token::AttributeSymbol(_))
             | Some(Token::AttributeGnuInline)
             | Some(Token::AttributeMode(_))
             | Some(Token::AttributeVectorSize(_))
@@ -1764,10 +1676,6 @@ impl Parser {
                     let tag = self.parse_identifier()?;
                     if self.at(&Token::OpenBrace) {
                         let members = self.parse_struct_members()?;
-                        let member_vla_sizes = self
-                            .pending_struct_member_vla_elem_sizes
-                            .pop()
-                            .unwrap_or_default();
                         let suffix_attrs = self.consume_aggregate_attributes()?;
                         self.validate_flexible_array_members(&members, is_union)?;
                         if self.at(&Token::Semicolon) {
@@ -1784,7 +1692,6 @@ impl Parser {
                                 reverse_storage_order: attrs.reverse_storage_order,
                             };
                             self.record_struct_definition(&declaration)?;
-                            self.record_struct_member_vla_elem_sizes(&tag, member_vla_sizes);
                             return Ok(BlockItem::Declaration(Declaration::StructDecl(
                                 declaration,
                             )));
@@ -1878,7 +1785,6 @@ impl Parser {
                     .as_ref()
                     .map(|info| Self::function_full_type(full_type.clone(), info))
                     .unwrap_or(full_type);
-                let vla_size = self.typedef_vla_size_expr(&full_type);
                 self.add_typedef(
                     name,
                     TypedefInfo {
@@ -1886,7 +1792,6 @@ impl Parser {
                         full_type: full_type.clone(),
                         struct_tag: saved_struct_tag.clone(),
                         is_enum: self.last_type_was_enum,
-                        vla_size,
                         alignment: decl_alignment,
                     },
                 )?;
@@ -1908,7 +1813,6 @@ impl Parser {
                         .as_ref()
                         .map(|info| Self::function_full_type(full_type.clone(), info))
                         .unwrap_or(full_type);
-                    let vla_size = self.typedef_vla_size_expr(&full_type);
                     self.add_typedef(
                         name,
                         TypedefInfo {
@@ -1916,7 +1820,6 @@ impl Parser {
                             full_type,
                             struct_tag: saved_struct_tag.clone(),
                             is_enum: self.last_type_was_enum,
-                            vla_size,
                             alignment: decl_alignment.max(attrs.alignment),
                         },
                     )?;
@@ -2018,7 +1921,6 @@ impl Parser {
                                         body: None,
                                         storage_class: sc.clone(),
                                         param_full_types: func_info2.param_full_types,
-                                        param_vla_bounds: func_info2.param_vla_bounds,
                                         deprecated_params: func_info2.deprecated_params,
                                         variadic: func_info2.variadic,
                                         zero_fixed_variadic: func_info2.zero_fixed_variadic,
@@ -2065,7 +1967,6 @@ impl Parser {
                         body,
                         storage_class: sc,
                         param_full_types: func_info.param_full_types,
-                        param_vla_bounds: func_info.param_vla_bounds,
                         deprecated_params: func_info.deprecated_params,
                         variadic: func_info.variadic,
                         zero_fixed_variadic: func_info.zero_fixed_variadic,
@@ -2119,7 +2020,6 @@ impl Parser {
                                     body: None,
                                     storage_class: sc.clone(),
                                     param_full_types: func_info2.param_full_types,
-                                    param_vla_bounds: func_info2.param_vla_bounds,
                                     deprecated_params: func_info2.deprecated_params,
                                     variadic: func_info2.variadic,
                                     zero_fixed_variadic: func_info2.zero_fixed_variadic,
@@ -2248,7 +2148,20 @@ impl Parser {
         Ok(text)
     }
 
+    /// Parses a statement. Array bounds captured while doing so are evaluated
+    /// right before it, so that a loop body recomputes them every time.
     pub(super) fn parse_statement(&mut self) -> ParseResult<Statement> {
+        let enclosing = std::mem::take(&mut self.pending_pre_block_items);
+        let statement = self.parse_unscoped_statement()?;
+        let mut items = std::mem::replace(&mut self.pending_pre_block_items, enclosing);
+        if items.is_empty() {
+            return Ok(statement);
+        }
+        items.push(BlockItem::Statement(statement));
+        Ok(Statement::Block(items))
+    }
+
+    fn parse_unscoped_statement(&mut self) -> ParseResult<Statement> {
         match self.peek() {
             Some(Token::AsmStatement { .. }) => self.parse_asm_statement(),
             Some(Token::KWReturn) => {
@@ -2740,7 +2653,13 @@ impl Parser {
             }
             Some(Token::Ampersand) => {
                 self.advance()?;
-                Ok(Exp::Unary(UnaryOp::AddrOf, Box::new(self.parse_unary()?)))
+                let operand = self.parse_unary()?;
+                if let Some(array) = self.lookup_vla(&operand) {
+                    // The variable already holds the array's address.
+                    let pointer = FullType::Pointer(Box::new(array.clone()));
+                    return Ok(Exp::Cast(CType::Pointer, Some(pointer), Box::new(operand)));
+                }
+                Ok(Exp::Unary(UnaryOp::AddrOf, Box::new(operand)))
             }
             Some(Token::Identifier(name))
                 if matches!(name.as_str(), "__real__" | "__imag__" | "__real" | "__imag") =>
@@ -2763,11 +2682,7 @@ impl Parser {
                 {
                     self.advance()?; // consume '('
                     let full_type = self.parse_type_name_full()?;
-                    let vla_size = self
-                        .last_type_name_vla_size
-                        .take()
-                        .or_else(|| self.pending_vla_size_expr_for_type(&full_type))
-                        .or_else(|| self.dynamic_size_expr_for_full_type(&full_type));
+                    let vla_size = full_type.runtime_size(&self.struct_defs);
                     self.expect_token(Token::CloseParen)?;
                     if let Some(size) = vla_size {
                         return Ok(size);
@@ -2782,17 +2697,11 @@ impl Parser {
                 } else {
                     // sizeof <unary-exp> (not a cast expression)
                     let operand = self.parse_unary()?;
-                    if let Exp::Var(name) = &operand {
-                        if let Some(size) = self.lookup_value_vla_size(name) {
-                            return Ok(size);
-                        }
-                    }
-                    if let Exp::Subscript(arr, _) = &operand {
-                        if let Exp::Var(name) = arr.as_ref() {
-                            if let Some(size) = self.lookup_value_vla_elem_size(name) {
-                                return Ok(size);
-                            }
-                        }
+                    let size = self
+                        .lookup_vla(&operand)
+                        .and_then(|array| array.runtime_size(&self.struct_defs));
+                    if let Some(size) = size {
+                        return Ok(size);
                     }
                     Ok(Exp::SizeOf(Box::new(operand)))
                 }

@@ -38664,3 +38664,333 @@ fn aarch64_darwin_complex_stack_arguments_interoperate_with_host() {
         assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
     }
 }
+
+/// Compiles `source` to assembly for `target`.
+fn assembly_for(name: &str, source: &str, target: &str) -> String {
+    let src = TempPath::new(name, "c");
+    let asm = TempPath::new(name, "s");
+    std::fs::write(src.path(), source).unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--target", target, "-S"])
+        .arg(src.path())
+        .arg("-o")
+        .arg(asm.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    std::fs::read_to_string(asm.path()).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dead_strip_drops_unused_functions_and_keeps_used_ones() {
+    let src = TempPath::new("dead-strip", "c");
+    let obj = TempPath::new("dead-strip", "o");
+    let exe = TempPath::new("dead-strip", "bin");
+    // The loop and the computed goto check that branch targets do not split a
+    // function into separately strippable pieces.
+    std::fs::write(
+        src.path(),
+        r#"
+        extern int missing(void);
+        int unused_caller(void) { return missing(); }
+        __attribute__((used)) static int kept_function(void) { return 3; }
+        static const char kept_data[] __attribute__((used)) = "kept";
+        __attribute__((weak)) int weak_seven(void) { return 7; }
+        static int ran;
+        __attribute__((constructor, used)) static void setup(void) { ran = 1; }
+        static int dispatch(int op) {
+            static void *table[] = { &&a, &&b, &&c };
+            goto *table[op];
+            a: return 10;
+            b: return 20;
+            c: return 30;
+        }
+        static int sum(int n) {
+            int s = 0;
+            for (int i = 0; i < n; i++) { if (i & 1) s += i; else s -= 1; }
+            return s;
+        }
+        int main(void) {
+            return !(ran && dispatch(1) + dispatch(2) == 50 && sum(6) == 6 && weak_seven() == 7);
+        }
+        "#,
+    )
+    .unwrap();
+    for flags in [&[][..], &["--optimize"][..]] {
+        let output = Command::new(rnqcc())
+            .args(flags)
+            .arg("-c")
+            .arg(src.path())
+            .arg("-o")
+            .arg(obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        let output = Command::new("cc")
+            .arg("-Wl,-dead_strip")
+            .arg(obj.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
+        let symbols = stdout(Command::new("nm").arg(exe.path()).output().unwrap());
+        assert!(symbols.contains("_kept_function"), "{symbols}");
+        assert!(symbols.contains("_kept_data"), "{symbols}");
+        assert!(!symbols.contains("_unused_caller"), "{symbols}");
+    }
+}
+
+#[test]
+fn branch_labels_stay_out_of_the_symbol_table_on_every_target() {
+    let source = "int f(int n) { int s = 0; while (n--) s += n; return s; }\n";
+    for target in ["x86_64-macos", "aarch64-macos"] {
+        let asm = assembly_for("local-labels-macho", source, target);
+        assert!(!asm.contains(".L"), "{target}\n{asm}");
+        assert!(asm.contains("\nLbreak_loop"), "{target}\n{asm}");
+        assert!(
+            asm.contains("\t.subsections_via_symbols"),
+            "{target}\n{asm}"
+        );
+    }
+    for target in ["x86_64-linux", "aarch64-linux"] {
+        let asm = assembly_for("local-labels-elf", source, target);
+        assert!(asm.contains("\n.Lbreak_loop"), "{target}\n{asm}");
+        assert!(!asm.contains("subsections"), "{target}\n{asm}");
+    }
+}
+
+#[test]
+fn symbol_attributes_combine_and_ignore_other_attributes_arguments() {
+    let source = r#"
+        int real_impl(int x) { return x + 1; }
+        int aliased(int) __attribute__((weak, alias("real_impl")));
+        __attribute__((deprecated("weak entropy"))) int strong(void) { return 5; }
+        __attribute__((weak)) int weak_function(void) { return 1; }
+        __attribute__((weak)) int weak_data = 4;
+    "#;
+    for target in ["x86_64-linux", "aarch64-linux"] {
+        let asm = assembly_for("symbol-attributes", source, target);
+        for symbol in ["aliased", "weak_function", "weak_data"] {
+            assert!(asm.contains(&format!("\t.weak {symbol}\n")), "{asm}");
+            assert!(!asm.contains(&format!("\t.globl {symbol}\n")), "{asm}");
+        }
+        assert!(asm.contains("\t.globl strong\n"), "{asm}");
+        assert!(!asm.contains("\t.weak strong\n"), "{asm}");
+    }
+}
+
+#[test]
+fn variable_length_arrays_lay_out_every_dimension() {
+    let source = r#"
+        #include <stdlib.h>
+        #include <string.h>
+        #define BYTES(a, b) ((int)((char *)(b) - (char *)(a)))
+        static double sum(int a, int b, int c, double m[a][b][c]) {
+            double s = 0;
+            for (int i = 0; i < a; i++)
+                for (int j = 0; j < b; j++)
+                    for (int k = 0; k < c; k++) s += m[i][j][k] * (i * 100 + j * 10 + k);
+            return s;
+        }
+        static void matmul(int n, int m, int p, const double a[n][m], const double b[m][p],
+                           double c[restrict n][p]) {
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < p; j++) {
+                    c[i][j] = 0;
+                    for (int k = 0; k < m; k++) c[i][j] += a[i][k] * b[k][j];
+                }
+        }
+        static int prototyped(int n, int m[*][*]);
+        static int prototyped(int n, int m[n][n + 1]) { return (int)sizeof m[0] + m[1][0]; }
+        static int old_style(n, m) int n; int m[n][n]; { return m[1][0] + (int)sizeof m[0]; }
+        static int walk(int n, int (*p)[n], int (*end)[n]) {
+            int (*r)[n] = p;
+            r += 2; r -= 1; ++r; r--;
+            return (int)(end - p) * 100 + (int)(r - p) * 10 + (*(p + 1))[1];
+        }
+        static int calls;
+        static int bound(void) { return ++calls + 2; }
+        int main(void) {
+            int n = 3;
+            const int k = 4;
+            int a[n][n], b[n][5], c[3][n], d[n][k][2];
+            if (sizeof a != 36 || sizeof a[0] != 12 || BYTES(&a[0], &a[1]) != 12) return 1;
+            if (sizeof b != 60 || BYTES(&b[0], &b[1]) != 20) return 2;
+            if (sizeof c != 36 || BYTES(&c[0], &c[1]) != 12) return 3;
+            if (sizeof d != 96 || BYTES(&d[0], &d[1]) != 32 || BYTES(&d[0][0], &d[0][1]) != 8)
+                return 4;
+            for (int i = 0; i < n * n; i++) a[i / n][i % n] = i;
+            if (walk(n, a, a + n) != 314) return 5;
+            n = 7;
+            if (sizeof a != 36 || a[2][1] != 7) return 6;
+
+            double fixed_a[2][3] = {{1, 2, 3}, {4, 5, 6}}, fixed_b[3][2] = {{1, 2}, {3, 4}, {5, 6}};
+            double product[2][2];
+            matmul(2, 3, 2, fixed_a, fixed_b, product);
+            if (product[0][0] != 22 || product[1][1] != 64) return 7;
+
+            int x = 2, y = 3, z = 4;
+            double (*heap)[y][z] = malloc(sizeof(double[x][y][z]));
+            for (int i = 0; i < x * y * z; i++) heap[i / 12][i / 4 % 3][i % 4] = i;
+            if (sum(x, y, z, heap) != 24844) return 8;
+            free(heap);
+
+            int counted[bound()][2];
+            if (calls != 1 || sizeof counted != 24 || calls != 1) return 9;
+            int small[2][3] = {{1, 2, 3}, {4, 5, 6}}, square[2][2] = {{1, 2}, {3, 4}};
+            if (prototyped(2, small) != 16 || old_style(2, square) != 11) return 10;
+
+            int flat[12], total = 0;
+            for (int i = 0; i < 12; i++) flat[i] = i;
+            for (int w = 2; w < 5; w++) total = total * 10 + ((int (*)[w])flat)[1][1];
+            if (total != 345) return 11;
+
+            typedef int Row[x + 1];
+            Row rows[2];
+            rows[1][2] = 42;
+            if (sizeof(Row) != 12 || sizeof rows != 24 || ((int *)rows)[5] != 42) return 12;
+            {
+                int a[2];
+                if (sizeof a != 8) return 13;
+            }
+            int cleared[x][y], (*whole)[x][y] = &cleared, guard = 5;
+            memset(&cleared, 0, sizeof cleared);
+            cleared[1][2] = 6;
+            if ((*whole)[1][2] != 6 || cleared[0][0] != 0 || guard != 5) return 15;
+            __typeof__(cleared) copy;
+            __auto_type first_row = cleared;
+            copy[1][2] = first_row[1][2];
+            if (sizeof copy != sizeof cleared || copy[1][2] != 6) return 16;
+            for (int i = 1; i < 3; i++)
+                if (sizeof(char[i][n]) != i * 7u) return 17;
+            for (int i = 0; i < 20; i++) {
+                int grow[i + 1][i + 2];
+                memset(grow, 0, sizeof grow);
+                grow[i][i + 1] = i;
+                if (sizeof grow != 4u * (i + 1) * (i + 2) || grow[i][i + 1] != i) return 14;
+            }
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("vla-dimensions", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn nested_function_indexes_captured_multidimensional_vla() {
+    let source = r#"
+        static int outer(int n) {
+            int a[n][n + 1];
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j <= n; j++) a[i][j] = i * 10 + j;
+            int get(int i, int j) { return a[i][j]; }
+            int row(void) { return sizeof a[0]; }
+            return get(2, 1) + row();
+        }
+        int main(void) { return outer(3); }
+    "#;
+    assert_eq!(compile_and_run("nested-vla", source, &[]), Some(37));
+}
+
+#[test]
+fn values_survive_the_second_return_from_setjmp() {
+    let source = r#"
+        #include <string.h>
+        static void *buf[5];
+        __attribute__((noinline)) static void jump(void) { __builtin_longjmp(buf, 1); }
+        int main(void) {
+            char text[8];
+            char *volatile source = text;
+            char *p = source;
+            strcpy(p, "test");
+            if (__builtin_setjmp(buf)) return strcmp(p, "test") != 0;
+            char *q = p + 2;
+            int sum = 0;
+            while (*q) sum += *q++;
+            if (sum) jump();
+            return 2;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("setjmp-values", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn label_addresses_work_in_functions_that_call_setjmp() {
+    let source = r#"
+        #include <setjmp.h>
+        static jmp_buf env;
+        static void leave(int value) { longjmp(env, value); }
+        static int run(int op) {
+            void *targets[2] = {&&first, &&second};
+            if (setjmp(env) == 2) return 100 + op;
+            goto *targets[op];
+        first:
+            leave(2);
+        second: {
+            void *next = &&third;
+            double d = op * 1.5;
+            unsigned long u = (unsigned long)op << 3;
+            goto *next;
+        third:
+            return (int)(d * 2) + (int)u;
+        }
+        }
+        int main(void) { return run(0) == 100 && run(1) == 11 ? 0 : 1; }
+    "#;
+    // x86-64 can only compute an address into a register.
+    let assembly = assembly_for("label-address-setjmp", source, "x86_64-linux");
+    let mut addresses = assembly
+        .lines()
+        .filter(|line| line.contains("leaq") && line.contains("label.run."))
+        .peekable();
+    assert!(addresses.peek().is_some());
+    assert!(addresses.all(|line| !line.trim_end().ends_with(')')));
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("label-address-setjmp", source, flags),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn x86_64_loads_wide_constants_into_x87_through_a_register() {
+    let source = r#"
+        long double largest(void) { long long value = 9223372036854775807LL; return value; }
+        long double smallest(void) { return (long double)(-9223372036854775807LL - 1); }
+    "#;
+    for target in ["x86_64-linux", "x86_64-macos"] {
+        let assembly = assembly_for("x87-wide-constant", source, target);
+        assert!(assembly.contains("fildll"), "{assembly}");
+        for line in assembly
+            .lines()
+            .filter(|line| line.contains("922337203685477580"))
+        {
+            assert!(line.contains(", %r"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn unsigned_constants_convert_to_long_double_as_unsigned() {
+    let source = r#"
+        static long double from_int(void) { unsigned u = ~0u; return u; }
+        static long double from_long(void) { unsigned long long u = ~0ULL; return u; }
+        int main(void) {
+            if (from_int() != 4294967295.0L) return 1;
+            return from_long() < 18446744073709550000.0L ? 2 : 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("unsigned-long-double", source, flags),
+            Some(0)
+        );
+    }
+}

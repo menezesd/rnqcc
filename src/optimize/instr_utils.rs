@@ -5,7 +5,7 @@ pub(super) fn referenced_static_vars(
     instructions: &[TackyInstr],
     static_var_names: &HashSet<String>,
 ) -> HashSet<String> {
-    let mut referenced = HashSet::with_capacity(static_var_names.len());
+    let mut referenced = HashSet::new();
     for instr in instructions {
         collect_static_refs(instr, static_var_names, &mut referenced);
     }

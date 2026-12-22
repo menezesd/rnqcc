@@ -2401,7 +2401,6 @@ impl TackyGen {
             };
             let align = vd.alignment.map_or(align, |a| a.get().max(align));
             self.register_var(&vd.name, full_type.clone());
-            self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
             let init_values = if let Some(ref init_exp) = vd.init {
                 self.build_static_initializer(&full_type, init_exp)?
             } else {
@@ -2427,7 +2426,6 @@ impl TackyGen {
                 .unwrap_or_else(|| FullType::from_decl(base_type, vd.ptr_info, &vd.array_dims));
             let total_bytes = full_type.byte_size_with(&self.struct_defs);
             self.register_var(&vd.name, full_type.clone());
-            self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
             self.array_sizes.insert(vd.name.clone(), total_bytes);
             let scalar_type = {
                 let mut t = &full_type;
@@ -2502,7 +2500,6 @@ impl TackyGen {
                 .is_some_and(StorageClass::is_static)
             {
                 self.register_var(&vd.name, ft.clone());
-                self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
                 self.array_sizes.insert(vd.name.clone(), struct_size);
                 let init_values = if let Some(ref init) = vd.init {
                     self.build_static_initializer(&ft, init)?
@@ -2528,12 +2525,10 @@ impl TackyGen {
                 .is_some_and(StorageClass::is_extern)
             {
                 self.register_var(&vd.name, ft);
-                self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
                 self.extern_vars.push(vd.name);
                 return Ok(());
             }
             self.register_var(&vd.name, ft);
-            self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
             self.array_sizes.insert(vd.name.clone(), struct_size);
             // Aggregate initializers zero-fill omitted members; uninitialized automatic structs do not.
             if vd.init.is_some() {
@@ -2917,7 +2912,6 @@ impl TackyGen {
             self.ptr_info.insert(vd.name.clone(), pi);
         }
         self.full_types.insert(vd.name.clone(), ft.clone());
-        self.register_dynamic_size(&vd.name, vd.dynamic_size.clone());
         if ft.is_vector() {
             self.array_sizes
                 .insert(vd.name.clone(), ft.byte_size_with(&self.struct_defs));
@@ -3358,6 +3352,16 @@ impl TackyGen {
         for env in parent_label_envs.values() {
             if !captures.iter().any(|capture| capture == env) {
                 captures.push(env.clone());
+            }
+        }
+        // Indexing a captured array needs the bounds in its type as well.
+        let mut bounds = Vec::new();
+        for ft in captures.iter().filter_map(|name| self.full_types.get(name)) {
+            ft.collect_vla_bounds(&mut bounds);
+        }
+        for bound in bounds {
+            if !captures.contains(&bound) {
+                captures.push(bound);
             }
         }
         let mut capture_map = HashMap::new();
@@ -4675,33 +4679,12 @@ impl TackyGen {
             tacky_params.push(ret_ptr.clone());
         }
         let mut struct_param_fixups: Vec<(String, String, StructDef)> = Vec::new(); // (original_name, tag, def)
-        let mut param_vla_bounds = func.param_vla_bounds.iter();
         for (i, (name, ptype, pi)) in func.params.iter().enumerate() {
             let ft = if i < func.param_full_types.len() {
                 func.param_full_types[i].clone()
             } else {
                 FullType::from_decl(*ptype, *pi, &None)
             };
-            if let FullType::Pointer(pointee) = &ft {
-                if let FullType::Array { elem, size } = pointee.as_ref() {
-                    if *size == VLA_STATIC_SCALE_FALLBACK {
-                        if let Some(bound) = param_vla_bounds.next() {
-                            self.vla_param_bounds.insert(
-                                name.clone(),
-                                Exp::Binary(
-                                    BinaryOp::Mul,
-                                    Box::new(bound.clone()),
-                                    Box::new(Exp::SizeOfType(
-                                        elem.to_ctype(),
-                                        elem.as_ref().clone(),
-                                    )),
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-
             if let FullType::Struct(ref tag) = ft {
                 if let Some(def) = self.struct_defs.get(tag).cloned() {
                     let classes = self.classify_struct_abi(&def);

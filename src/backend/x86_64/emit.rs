@@ -11,7 +11,7 @@ fn fits_sign_extended_i32(value: i64) -> bool {
 
 fn static_label_name(platform: &Target, label: &str) -> String {
     if label.starts_with("label.") {
-        format!(".L{}", label)
+        platform.local_label(label)
     } else {
         platform.show_symbol(label)
     }
@@ -1364,19 +1364,21 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
         }
         AsmInstr::AtomicFence => writeln!(w, "\tmfence"),
         AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm),
-        AsmInstr::Jmp(label) => writeln!(w, "\tjmp .L{}", label),
+        AsmInstr::Jmp(label) => writeln!(w, "\tjmp {}", platform.local_label(label)),
         AsmInstr::NonlocalJmp(label) => {
             writeln!(w, "\tmovq %rbp, %rsp")?;
             writeln!(w, "\tpopq %rbp")?;
             writeln!(w, "\taddq $8, %rsp")?;
-            writeln!(w, "\tjmp .L{}", label)
+            writeln!(w, "\tjmp {}", platform.local_label(label))
         }
         AsmInstr::JmpIndirect(target) => writeln!(
             w,
             "\tjmp *{}",
             show_operand(target, AsmType::Quadword, platform)?
         ),
-        AsmInstr::JmpCC(cc, label) => writeln!(w, "\tj{} .L{}", show_cc(cc), label),
+        AsmInstr::JmpCC(cc, label) => {
+            writeln!(w, "\tj{} {}", show_cc(cc), platform.local_label(label))
+        }
         AsmInstr::SetCC(cc, operand) => {
             writeln!(
                 w,
@@ -1385,11 +1387,11 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
                 show_operand_byte(operand, platform)?
             )
         }
-        AsmInstr::Label(label) => writeln!(w, ".L{}:", label),
+        AsmInstr::Label(label) => writeln!(w, "{}:", platform.local_label(label)),
         AsmInstr::LoadLabelAddress(label, dst) => writeln!(
             w,
-            "\tleaq .L{}(%rip), {}",
-            label,
+            "\tleaq {}(%rip), {}",
+            platform.local_label(label),
             show_operand(dst, AsmType::Quadword, platform)?
         ),
         AsmInstr::BuiltinSetjmp {
@@ -1403,7 +1405,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
                 "\tmovq {}, %r11",
                 show_operand(buf, AsmType::Quadword, platform)?
             )?;
-            writeln!(w, "\tleaq .L{}(%rip), %r10", label)?;
+            writeln!(w, "\tleaq {}(%rip), %r10", platform.local_label(label))?;
             writeln!(w, "\tmovq %r10, (%r11)")?;
             writeln!(w, "\tmovq %rsp, 8(%r11)")?;
             writeln!(w, "\tmovq %rbp, 16(%r11)")?;
@@ -1412,14 +1414,14 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
                 "\tmovl $0, {}",
                 show_operand(dst, AsmType::Longword, platform)?
             )?;
-            writeln!(w, "\tjmp .L{}", end_label)?;
-            writeln!(w, ".L{}:", label)?;
+            writeln!(w, "\tjmp {}", platform.local_label(end_label))?;
+            writeln!(w, "{}:", platform.local_label(label))?;
             writeln!(
                 w,
                 "\tmovl $1, {}",
                 show_operand(dst, AsmType::Longword, platform)?
             )?;
-            writeln!(w, ".L{}:", end_label)
+            writeln!(w, "{}:", platform.local_label(end_label))
         }
         AsmInstr::BuiltinLongjmp { buf, value: _ } => {
             writeln!(
@@ -2094,13 +2096,16 @@ fn emit_alias(
     name: &str,
     alias_target: &str,
     platform: &Target,
+    weak: bool,
 ) -> std::io::Result<()> {
     if alias_target.is_empty() {
         return Ok(());
     }
     let name = platform.show_symbol(name);
     let alias_target = platform.show_symbol(alias_target);
-    writeln!(w, "\t.globl {}", name)?;
+    if !weak {
+        writeln!(w, "\t.globl {}", name)?;
+    }
     writeln!(w, "\t.set {}, {}", name, alias_target)
 }
 
@@ -2115,35 +2120,46 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std
     let file = std::fs::File::create(assembly_file)?;
     let mut w = std::io::BufWriter::new(file);
     let defined = crate::backend::common::defined_symbols(program);
-    let mut weak_definition_on_macho = false;
+    let elf_weak = crate::backend::common::elf_weak_symbols(program, platform);
     for item in &program.top_level {
         if let AsmTopLevel::StaticVar(sv) = item {
             if let Some(directive) =
-                crate::backend::common::weak_symbol_directive(&sv.name, &defined, platform)
+                crate::backend::common::symbol_marker_directive(&sv.name, &defined, platform)
             {
                 w.write_all(directive.as_bytes())?;
-                weak_definition_on_macho |= directive.starts_with("\t.weak_definition");
             }
         }
     }
     for tl in &program.top_level {
         match tl {
+            AsmTopLevel::Function(func) if elf_weak.contains(&func.name) => {
+                let mut func = func.clone();
+                func.global = false;
+                emit_function(&mut w, &func, platform)?;
+            }
             AsmTopLevel::Function(func) => emit_function(&mut w, func, platform)?,
             AsmTopLevel::StaticVar(sv) => {
-                // Weak markers were emitted ahead of the definitions.
+                // Symbol markers were emitted ahead of the definitions.
                 if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
                     w.write_all(text.as_bytes())?;
-                } else if !sv.name.starts_with("__rnqcc_weak_") {
+                } else if elf_weak.contains(&sv.name) {
+                    let mut sv = sv.clone();
+                    sv.global = false;
+                    emit_static_var(&mut w, &sv, platform)?;
+                } else if SymbolAttribute::from_marker(&sv.name).is_none() {
                     emit_static_var(&mut w, sv, platform)?;
                 }
             }
             AsmTopLevel::StaticConstant(sc) => emit_static_constant(&mut w, sc, platform)?,
-            AsmTopLevel::Alias { name, target } => emit_alias(&mut w, name, target, platform)?,
+            AsmTopLevel::Alias { name, target } => {
+                emit_alias(&mut w, name, target, platform, elf_weak.contains(name))?
+            }
         }
     }
     emit_stack_note(&mut w, platform)?;
-    if weak_definition_on_macho {
-        // Lets ld64 coalesce or drop an individual weak definition.
+    if platform.os == TargetOs::MacOs {
+        // Every non-local symbol starts its own atom, so ld64 can coalesce weak
+        // definitions and `-dead_strip` can drop unreferenced ones.
         writeln!(w, "\t.subsections_via_symbols")?;
     }
     w.flush()

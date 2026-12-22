@@ -60,7 +60,19 @@ pub(super) fn prune_unreferenced_inline_functions(
     if removable.is_empty() {
         return;
     }
+    let used: HashSet<String> = top_level
+        .iter()
+        .filter_map(
+            |item| match SymbolAttribute::from_marker(item_name(item))? {
+                (SymbolAttribute::Used, symbol) => Some(symbol.to_string()),
+                _ => None,
+            },
+        )
+        .collect();
     let prunable = |name: &str| {
+        if used.contains(name) {
+            return false;
+        }
         removable.contains(name) || owner.get(name).is_some_and(|f| removable.contains(f))
     };
     let mut index: HashMap<&str, Vec<usize>> = HashMap::new();

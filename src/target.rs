@@ -79,6 +79,16 @@ impl Target {
         }
     }
 
+    /// Spells a label that must not reach the object file's symbol table. The
+    /// prefix is format-specific: Mach-O treats `.L` names as real symbols,
+    /// which would let the linker split a function at its branch targets.
+    pub fn local_label(&self, label: &str) -> String {
+        match self.os {
+            TargetOs::MacOs => format!("L{label}"),
+            TargetOs::Linux => format!(".L{label}"),
+        }
+    }
+
     pub fn show_symbol_with_offset(&self, name: &str, offset: i64) -> String {
         let mut name = self.show_symbol(name);
         name.push_str(&assembly_offset_suffix(offset));

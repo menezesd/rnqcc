@@ -7,7 +7,7 @@ fn invalid_input<T>(message: impl Into<String>) -> io::Result<T> {
 
 fn static_label_name(target: &Target, label: &str) -> String {
     if label.starts_with("label.") {
-        format!(".L{}", label)
+        target.local_label(label)
     } else {
         target.show_symbol(label)
     }
@@ -2758,15 +2758,15 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             dst,
             size,
         } => emit_copy_from_stack_arg(w, target, *src_offset, dst, *size),
-        AsmInstr::Jmp(label) => writeln!(w, "\tb .L{}", label),
-        AsmInstr::NonlocalJmp(label) => writeln!(w, "\tb .L{}", label),
+        AsmInstr::Jmp(label) => writeln!(w, "\tb {}", target.local_label(label)),
+        AsmInstr::NonlocalJmp(label) => writeln!(w, "\tb {}", target.local_label(label)),
         AsmInstr::JmpIndirect(target_op) => {
             let reg = load_operand(w, target, AsmType::Quadword, target_op, Reg::R10)?;
             writeln!(w, "\tbr {}", reg)
         }
         AsmInstr::JmpCC(cc, label) => {
             writeln!(w, "\tb.{} 1f", inverse_condition_name(cc))?;
-            writeln!(w, "\tb .L{}", label)?;
+            writeln!(w, "\tb {}", target.local_label(label))?;
             writeln!(w, "1:")
         }
         AsmInstr::SetCC(cc, dst) => {
@@ -2782,14 +2782,20 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
                 store_operand(w, target, AsmType::Longword, "w9", dst)
             }
         }
-        AsmInstr::Label(label) => writeln!(w, ".L{}:", label),
+        AsmInstr::Label(label) => writeln!(w, "{}:", target.local_label(label)),
         AsmInstr::LoadLabelAddress(label, dst) => {
             let dst_reg = match dst {
                 AsmOperand::Reg(reg) => reg_name(*reg, AsmType::Quadword)?,
                 _ => "x9",
             };
-            writeln!(w, "\tadrp {}, .L{}@PAGE", dst_reg, label)?;
-            writeln!(w, "\tadd {}, {}, .L{}@PAGEOFF", dst_reg, dst_reg, label)?;
+            writeln!(w, "\tadrp {}, {}@PAGE", dst_reg, target.local_label(label))?;
+            writeln!(
+                w,
+                "\tadd {}, {}, {}@PAGEOFF",
+                dst_reg,
+                dst_reg,
+                target.local_label(label)
+            )?;
             store_operand(w, target, AsmType::Quadword, dst_reg, dst)
         }
         AsmInstr::BuiltinSetjmp {
@@ -2799,8 +2805,8 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             end_label,
         } => {
             let buf_reg = load_operand(w, target, AsmType::Quadword, buf, Reg::R11)?;
-            writeln!(w, "\tadrp x9, .L{}@PAGE", label)?;
-            writeln!(w, "\tadd x9, x9, .L{}@PAGEOFF", label)?;
+            writeln!(w, "\tadrp x9, {}@PAGE", target.local_label(label))?;
+            writeln!(w, "\tadd x9, x9, {}@PAGEOFF", target.local_label(label))?;
             writeln!(w, "\tstr x9, [{}]", buf_reg)?;
             writeln!(w, "\tadd x10, {}, #8", buf_reg)?;
             writeln!(w, "\tmov x9, sp")?;
@@ -2808,11 +2814,11 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             writeln!(w, "\tadd x10, {}, #16", buf_reg)?;
             writeln!(w, "\tstr x30, [x10]")?;
             store_operand(w, target, AsmType::Longword, "wzr", dst)?;
-            writeln!(w, "\tb .L{}", end_label)?;
-            writeln!(w, ".L{}:", label)?;
+            writeln!(w, "\tb {}", target.local_label(end_label))?;
+            writeln!(w, "{}:", target.local_label(label))?;
             writeln!(w, "\tmov w9, #1")?;
             store_operand(w, target, AsmType::Longword, "w9", dst)?;
-            writeln!(w, ".L{}:", end_label)
+            writeln!(w, "{}:", target.local_label(end_label))
         }
         AsmInstr::BuiltinLongjmp { buf, value: _ } => {
             let buf_reg = load_operand(w, target, AsmType::Quadword, buf, Reg::R10)?;
@@ -2910,7 +2916,7 @@ fn emit_function(
                 };
                 let value_reg = load_operand(w, target, *ty, value, Reg::R10)?;
                 writeln!(w, "\t{} {}, 1f", mnemonic, value_reg)?;
-                writeln!(w, "\tb .L{}", label)?;
+                writeln!(w, "\tb {}", target.local_label(label))?;
                 writeln!(w, "1:")?;
                 index += 2;
                 continue;
@@ -3260,13 +3266,16 @@ fn emit_alias(
     name: &str,
     alias_target: &str,
     target: &Target,
+    weak: bool,
 ) -> std::io::Result<()> {
     if alias_target.is_empty() {
         return Ok(());
     }
     let name = target.show_symbol(name);
     let alias_target = target.show_symbol(alias_target);
-    writeln!(w, "\t.globl {}", name)?;
+    if !weak {
+        writeln!(w, "\t.globl {}", name)?;
+    }
     writeln!(w, "\t.set {}, {}", name, alias_target)
 }
 
@@ -3281,25 +3290,33 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::
     let file = std::fs::File::create(assembly_file)?;
     let mut file = std::io::BufWriter::new(file);
     let defined = crate::backend::common::defined_symbols(program);
-    let mut weak_definition_on_macho = false;
+    let elf_weak = crate::backend::common::elf_weak_symbols(program, target);
     for item in &program.top_level {
         if let AsmTopLevel::StaticVar(sv) = item {
             if let Some(directive) =
-                crate::backend::common::weak_symbol_directive(&sv.name, &defined, target)
+                crate::backend::common::symbol_marker_directive(&sv.name, &defined, target)
             {
                 file.write_all(directive.as_bytes())?;
-                weak_definition_on_macho |= directive.starts_with("\t.weak_definition");
             }
         }
     }
     for item in &program.top_level {
         match item {
-            AsmTopLevel::Function(function) => emit_function(&mut file, function, target)?,
+            AsmTopLevel::Function(func) if elf_weak.contains(&func.name) => {
+                let mut func = func.clone();
+                func.global = false;
+                emit_function(&mut file, &func, target)?;
+            }
+            AsmTopLevel::Function(func) => emit_function(&mut file, func, target)?,
             AsmTopLevel::StaticVar(sv) => {
-                // Weak markers were emitted ahead of the definitions.
+                // Symbol markers were emitted ahead of the definitions.
                 if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
                     file.write_all(text.as_bytes())?;
-                } else if !sv.name.starts_with("__rnqcc_weak_") {
+                } else if elf_weak.contains(&sv.name) {
+                    let mut sv = sv.clone();
+                    sv.global = false;
+                    emit_static_var(&mut file, &sv, target)?;
+                } else if SymbolAttribute::from_marker(&sv.name).is_none() {
                     emit_static_var(&mut file, sv, target)?;
                 }
             }
@@ -3307,12 +3324,19 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::
             AsmTopLevel::Alias {
                 name,
                 target: alias_target,
-            } => emit_alias(&mut file, name, alias_target, target)?,
+            } => emit_alias(
+                &mut file,
+                name,
+                alias_target,
+                target,
+                elf_weak.contains(name),
+            )?,
         }
     }
     emit_stack_note(&mut file, target)?;
-    if weak_definition_on_macho {
-        // Lets ld64 coalesce or drop an individual weak definition.
+    if target.os == TargetOs::MacOs {
+        // Every non-local symbol starts its own atom, so ld64 can coalesce weak
+        // definitions and `-dead_strip` can drop unreferenced ones.
         writeln!(file, "\t.subsections_via_symbols")?;
     }
     file.flush()

@@ -5711,6 +5711,30 @@ fn fixup_instructions(
                     dst.clone(),
                 ));
             }
+            // An x87 load of an immediate stores it on the stack first, and only
+            // a register can hold a full 64-bit immediate.
+            AsmInstr::X87Load(t @ AsmType::Quadword, AsmOperand::Imm(value))
+                if i32::try_from(value).is_err() =>
+            {
+                new_instructions.push(AsmInstr::Mov(
+                    t,
+                    AsmOperand::Imm(value),
+                    AsmOperand::Reg(Reg::R10),
+                ));
+                new_instructions.push(AsmInstr::X87Load(t, AsmOperand::Reg(Reg::R10)));
+            }
+            // The address of a label is computed with lea, too
+            AsmInstr::LoadLabelAddress(ref label, ref dst) if is_memory(dst) => {
+                new_instructions.push(AsmInstr::LoadLabelAddress(
+                    label.clone(),
+                    AsmOperand::Reg(Reg::R10),
+                ));
+                new_instructions.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    AsmOperand::Reg(Reg::R10),
+                    dst.clone(),
+                ));
+            }
             // LoadIndirect with memory dst
             AsmInstr::LoadIndirect(t, ref reg, ref dst) if is_memory(dst) => {
                 if matches!(t, AsmType::Float | AsmType::Double) {
@@ -5893,8 +5917,8 @@ fn compute_ret_regs(
     types: &IndexMap<String, CType>,
     var_struct_tags: &HashMap<String, String>,
     struct_defs: &IndexMap<String, StructDef>,
-) -> Vec<super::regalloc::RegId> {
-    use super::regalloc::RegId;
+) -> Vec<crate::backend::regalloc::RegId> {
+    use crate::backend::regalloc::RegId;
     for instr in &func.body {
         match instr {
             TackyInstr::Return(TackyVal::DoubleConstant(_)) => {
@@ -6003,19 +6027,20 @@ pub fn gen(
                 fuse_setcc_branches(&mut asm_func);
 
                 // Compute aliased variables (address-taken + static)
-                let aliased = crate::backend::common::compute_aliased(&tf.body, static_vars);
+                let aliased = crate::backend::common::AliasedVars::new(&tf.body, static_vars);
 
                 // Compute return value registers for EXIT node liveness
                 let ret_regs =
                     compute_ret_regs(tf, types, &program.var_struct_tags, &program.struct_defs);
 
                 // Register allocation
-                let allocation = super::regalloc::allocate_registers(
+                let allocation = crate::backend::regalloc::allocate_registers(
                     &mut asm_func,
-                    &aliased,
+                    |name| aliased.contains(name),
                     types,
                     array_sizes,
                     &ret_regs,
+                    &crate::backend::regalloc::X86_64_REG_ALLOC_PROFILE,
                     no_coalescing,
                 );
 
@@ -6091,8 +6116,8 @@ pub fn gen(
 
 #[cfg(test)]
 mod tests {
-    use super::super::regalloc::RegId;
     use super::*;
+    use crate::backend::regalloc::RegId;
     use std::collections::HashSet;
 
     #[test]

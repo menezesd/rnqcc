@@ -15,6 +15,9 @@ single target.
   their respective precisions
 - `_Bool`, pointers, arrays, inferred first dimensions for initialized arrays,
   string literals with common C byte escapes, and pointer arithmetic
+- variable-length arrays with any number of run-time dimensions, pointers to
+  them, `[*]` and variably modified parameters, and run-time `sizeof`; each bound
+  is evaluated once, where the type is declared
 - ordinary, wide, UTF-8, UTF-16, and UTF-32 character literals, including
   target-specific wide-character signedness and typed UTF character constants
 - `_Alignas` / `alignas` on objects and struct members; `_Alignof` / `alignof`
@@ -101,7 +104,10 @@ assembly/linking.
   scope with `goto` does not run cleanups.
 - GNU `__attribute__((constructor))` / `__attribute__((destructor))` register
   functions in the init/fini sections (Mach-O destructors register through
-  `atexit`); priorities are ignored and `weak` is accepted but has no effect.
+  `atexit`); priorities are ignored.
+- GNU `__attribute__((weak))` makes a function, object, or alias weak.
+  `__attribute__((used))` keeps an otherwise unreferenced symbol, including
+  under the macOS linker's `-dead_strip`.
 - GNU `__attribute__((aligned(n)))` and MSVC `__declspec(align(n))` alignment
   annotations are honored for object declarations and struct/union members when
   `n` is an integer constant expression.
@@ -208,9 +214,9 @@ assembly/linking.
   `__has_warning` probes for
   common GNU/Clang compatibility attributes and warnings, including supported
   type/codegen attributes such as `alias`, `mode`, `vector_size`,
-  `transparent_union`, `no_instrument_function`, and `scalar_storage_order`,
-  common no-op compatibility attributes such as `weak`, `used`, `section`,
-  `gnu_inline`, `alloc_size`, `alloc_align`, `format_arg`, and `unavailable`,
+  `transparent_union`, `no_instrument_function`, `scalar_storage_order`,
+  `weak`, `used`, and `gnu_inline`,
+  common no-op compatibility attributes such as `section`, `alloc_size`, `alloc_align`, `format_arg`, and `unavailable`,
   accepted double-underscore aliases such as `align`, `__align__`, and
   `__deprecated__`,
   standard C attribute probes such as `__has_c_attribute(nodiscard)`,

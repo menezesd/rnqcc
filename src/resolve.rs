@@ -1,4 +1,5 @@
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Warning, WarningKind};
+use crate::fallthrough::{can_fall_off_end, ExpressionFacts};
 use crate::types::*;
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -408,7 +409,6 @@ impl Resolver {
                     return_full_type: signature.return_full_type.clone(),
                     params: Vec::new(),
                     param_full_types: signature.param_full_types.clone(),
-                    param_vla_bounds: Vec::new(),
                     deprecated_params: Vec::new(),
                     variadic: signature.variadic,
                     zero_fixed_variadic: false,
@@ -845,9 +845,7 @@ impl Resolver {
                 ..vd
             });
         }
-        let unique_name = if vd.name.starts_with("__rnqcc_vla_bound_")
-            || vd.name.starts_with("__rnqcc_param_vla_bound_")
-        {
+        let unique_name = if is_vla_bound_variable(&vd.name) {
             self.current_scope_mut()?
                 .insert(vd.name.clone(), vd.name.clone());
             vd.name.clone()
@@ -862,10 +860,6 @@ impl Resolver {
             },
             None => None,
         };
-        let dynamic_size = vd
-            .dynamic_size
-            .map(|e| self.resolve_exp(*e).map(Box::new))
-            .transpose()?;
         let resolved_dft = vd
             .decl_full_type
             .map(|ft| self.resolve_struct_tags_in_ft(ft));
@@ -878,7 +872,6 @@ impl Resolver {
             ptr_info: vd.ptr_info,
             array_dims: vd.array_dims,
             decl_full_type: resolved_dft,
-            dynamic_size,
             init,
             storage_class: vd.storage_class,
             alignment: vd.alignment,
@@ -1096,7 +1089,7 @@ impl Resolver {
                 let resolved_body = self.resolve_block(body)?;
                 if func.name != "main"
                     && func.return_type != CType::Void
-                    && !block_guarantees_return(&resolved_body, &self.functions)
+                    && can_fall_off_end(&resolved_body, &self.functions)
                 {
                     self.warn_missing_return(&func.name);
                 }
@@ -1120,7 +1113,6 @@ impl Resolver {
                     body: Some(resolved_body),
                     storage_class: func.storage_class,
                     param_full_types: resolved_pfts,
-                    param_vla_bounds: func.param_vla_bounds,
                     deprecated_params,
                     variadic: func.variadic,
                     zero_fixed_variadic: func.zero_fixed_variadic,
@@ -1216,167 +1208,13 @@ fn collect_cases(
     Ok(())
 }
 
-fn block_guarantees_return(
-    block: &[BlockItem],
-    functions: &HashMap<String, FunctionSignature>,
-) -> bool {
-    block.iter().rev().any(|item| match item {
-        BlockItem::Statement(stmt) => statement_guarantees_return(stmt, functions),
-        _ => false,
-    })
-}
-
-fn statement_guarantees_return(
-    stmt: &Statement,
-    functions: &HashMap<String, FunctionSignature>,
-) -> bool {
-    match stmt {
-        Statement::Return(_) => true,
-        Statement::Expression(Exp::Unreachable) => true,
-        Statement::Expression(Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _)) => {
-            functions.get(name).is_some_and(|sig| sig.noreturn)
-        }
-        Statement::Block(block) => block_guarantees_return(block, functions),
-        Statement::If(_, then_stmt, Some(else_stmt)) => {
-            statement_guarantees_return(then_stmt, functions)
-                && statement_guarantees_return(else_stmt, functions)
-        }
-        Statement::Label(_, body)
-        | Statement::Case { body, .. }
-        | Statement::Default { body, .. } => statement_guarantees_return(body, functions),
-        // A loop with no condition (or a constant true one) that is never
-        // broken out of can only be left through a return.
-        Statement::While {
-            condition,
-            body,
-            label,
-        } => {
-            eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
-                && !statement_breaks_to(body, label)
-        }
-        Statement::For {
-            condition,
-            body,
-            label,
-            ..
-        } => {
-            condition.as_ref().is_none_or(|condition| {
-                eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
-            }) && !statement_breaks_to(body, label)
-        }
-        // The body runs at least once: if it always returns (the
-        // `do { ...; return x; } while (0)` macro idiom) the loop cannot
-        // complete.
-        Statement::DoWhile {
-            body,
-            condition,
-            label,
-        } => {
-            !statement_breaks_to(body, label)
-                && (eval_integer_constant_exp(condition).is_some_and(|value| value != 0)
-                    || statement_guarantees_return(body, functions))
-        }
-        // A switch with a default whose final statement returns, and that is
-        // never broken out of, cannot fall off its end.
-        Statement::Switch {
-            body, label, cases, ..
-        } => {
-            cases.iter().any(|case| case.value.is_none())
-                && match body.as_ref() {
-                    Statement::Block(block) => {
-                        switch_block_guarantees_return(block, label, functions)
-                    }
-                    other => {
-                        !statement_breaks_to(other, label)
-                            && statement_guarantees_return(other, functions)
-                    }
-                }
-        }
-        _ => false,
+impl ExpressionFacts for HashMap<String, FunctionSignature> {
+    fn constant_value(&self, exp: &Exp) -> Option<i64> {
+        eval_integer_constant_exp(exp)
     }
-}
 
-/// Track reachable top-level case bodies, ignoring statements after a return
-/// until another label provides an entry point. Nested labels make this simple
-/// analysis inconclusive, so retain the warning in that case.
-fn switch_block_guarantees_return(
-    block: &[BlockItem],
-    label: &str,
-    functions: &HashMap<String, FunctionSignature>,
-) -> bool {
-    fn has_nested_label(stmt: &Statement) -> bool {
-        match stmt {
-            Statement::Label(_, _) | Statement::Case { .. } | Statement::Default { .. } => true,
-            Statement::Block(items) => items.iter().any(|item| match item {
-                BlockItem::Statement(stmt) => has_nested_label(stmt),
-                _ => false,
-            }),
-            Statement::If(_, then_stmt, else_stmt) => {
-                has_nested_label(then_stmt)
-                    || else_stmt
-                        .as_ref()
-                        .is_some_and(|stmt| has_nested_label(stmt))
-            }
-            Statement::While { body, .. }
-            | Statement::DoWhile { body, .. }
-            | Statement::For { body, .. } => has_nested_label(body),
-            // Cases in a nested switch belong to that switch.
-            Statement::Switch { .. } => false,
-            _ => false,
-        }
-    }
-    let mut terminated = false;
-    for item in block {
-        let BlockItem::Statement(stmt) = item else {
-            continue;
-        };
-        let inner = match stmt {
-            Statement::Case { body, .. }
-            | Statement::Default { body, .. }
-            | Statement::Label(_, body) => body.as_ref(),
-            other => other,
-        };
-        if has_nested_label(inner) {
-            return false;
-        }
-        if matches!(
-            stmt,
-            Statement::Case { .. } | Statement::Default { .. } | Statement::Label(_, _)
-        ) {
-            terminated = false;
-        }
-        if !terminated {
-            if statement_breaks_to(stmt, label) {
-                return false;
-            }
-            terminated = statement_guarantees_return(stmt, functions);
-        }
-    }
-    terminated
-}
-
-/// True when `stmt` contains a `break` that targets the statement named `label`.
-fn statement_breaks_to(stmt: &Statement, label: &str) -> bool {
-    match stmt {
-        Statement::Break(target) => target == label,
-        Statement::If(_, then_stmt, else_stmt) => {
-            statement_breaks_to(then_stmt, label)
-                || else_stmt
-                    .as_ref()
-                    .is_some_and(|else_stmt| statement_breaks_to(else_stmt, label))
-        }
-        Statement::Block(block) => block.iter().any(|item| match item {
-            BlockItem::Statement(stmt) => statement_breaks_to(stmt, label),
-            _ => false,
-        }),
-        Statement::While { body, .. }
-        | Statement::DoWhile { body, .. }
-        | Statement::For { body, .. }
-        | Statement::Switch { body, .. }
-        | Statement::Label(_, body)
-        | Statement::Case { body, .. }
-        | Statement::Default { body, .. } => statement_breaks_to(body, label),
-        _ => false,
+    fn is_noreturn(&self, function: &str) -> bool {
+        self.get(function).is_some_and(|sig| sig.noreturn)
     }
 }
 
@@ -1504,7 +1342,7 @@ fn integer_constant_expression_type(exp: &Exp) -> Option<CType> {
 fn constant_type_size(ft: &FullType) -> Option<usize> {
     match ft {
         FullType::Struct(_) => None,
-        FullType::Array { size, .. } if *size == VLA_STATIC_SCALE_FALLBACK => None,
+        FullType::Array { size, .. } if is_vla_length(*size) => None,
         FullType::Array { elem, size } => constant_type_size(elem)?.checked_mul(*size),
         FullType::Vector { elem, lanes, .. } => constant_type_size(elem)?.checked_mul(*lanes),
         _ => Some(ft.byte_size()),
@@ -1927,10 +1765,6 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                 Declaration::FunDecl(fd) => Declaration::FunDecl(resolver.resolve_function(fd)?),
                 Declaration::VarDecl(vd) => {
                     let init = vd.init.map(|e| resolver.resolve_exp(e)).transpose()?;
-                    let dynamic_size = vd
-                        .dynamic_size
-                        .map(|e| resolver.resolve_exp(*e).map(Box::new))
-                        .transpose()?;
                     let resolved_dft = vd
                         .decl_full_type
                         .map(|ft| resolver.resolve_struct_tags_in_ft(ft));
@@ -1943,7 +1777,6 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                         ptr_info: vd.ptr_info,
                         array_dims: vd.array_dims,
                         decl_full_type: resolved_dft,
-                        dynamic_size,
                         init,
                         storage_class: vd.storage_class,
                         alignment: vd.alignment,
@@ -2096,12 +1929,12 @@ mod tests {
 
         let vla = FullType::Array {
             elem: Box::new(FullType::Scalar(CType::Int)),
-            size: VLA_STATIC_SCALE_FALLBACK,
+            size: VLA_UNSPECIFIED_LENGTH,
         };
         assert!(eval_integer_constant_value(&Exp::SizeOfType(CType::ULong, vla)).is_none());
         let pointer_to_vla = FullType::Pointer(Box::new(FullType::Array {
             elem: Box::new(FullType::Scalar(CType::Int)),
-            size: VLA_STATIC_SCALE_FALLBACK,
+            size: VLA_UNSPECIFIED_LENGTH,
         }));
         assert!(!pointer_to_vla.contains_vla_placeholder());
         assert_eq!(
@@ -2259,6 +2092,31 @@ mod tests {
             2,
             "{warnings:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_return_analysis_follows_gotos_and_nested_labels() -> Result<(), String> {
+        let warnings = warnings_for(
+            "_Noreturn void die(void);\n\
+             int retry(int x) { again: switch (x) { case 1: return 1; default: x = 1; goto again; } }\n\
+             int cleanup(int x) { if (x) goto out; return 1; out: return 2; }\n\
+             int nested(int x) { switch (x) { case 1: { case 2: return 1; } default: { return 3; } } }\n\
+             int computed(int x) { static void *t[] = { &&a, &&b }; goto *t[x]; a: return 1; b: return 2; }\n\
+             int checked(int x) { if (x) return 1; (void)(0 ? 0 : (die(), 0)); }\n\
+             void fail(void);\n\
+             int asserted(int x) { if (x) return 1;\n\
+                 (__builtin_expect(!!(0 && \"why\"), 1) ? (void)0 : (fail(), __builtin_unreachable())); }\n",
+        )?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let warnings = warnings_for(
+            "int jumps_to_end(int x) { if (x) goto out; return 1; out: x++; }\n\
+             int jumps_back(int x) { goto test; body: x++; if (x) goto done; test: if (x) goto body; return 1; done:; }\n\
+             int breaks_retry(int x) { again: switch (x) { case 1: break; default: x = 1; goto again; } }\n\
+             int loop_ends(int x) { do { if (x) continue; return 1; } while (x); }\n",
+        )?;
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 pub mod aarch64;
 pub mod common;
+pub mod regalloc;
 pub mod x86_64;
 
 use crate::types::*;

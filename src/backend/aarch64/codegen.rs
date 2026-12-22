@@ -2713,7 +2713,7 @@ fn shareable_temp_intervals(
         valid: bool,
     }
 
-    let aliased = crate::backend::common::compute_aliased(&function.body, global_vars);
+    let aliased = crate::backend::common::AliasedVars::new(&function.body, global_vars);
     let mut spans: HashMap<String, Span> = HashMap::new();
     let mut block = 0usize;
     for (index, instr) in function.body.iter().enumerate() {
@@ -3412,7 +3412,7 @@ fn aarch64_register_allocation_mode() -> Aarch64RegAllocMode {
 fn compute_register_candidates(
     body: &[TackyInstr],
     stack_slots: &HashMap<String, i32>,
-    aliased: &HashSet<String>,
+    aliased: &crate::backend::common::AliasedVars,
     types: &IndexMap<String, CType>,
     array_sizes: &IndexMap<String, usize>,
     var_struct_tags: &HashMap<String, String>,
@@ -3506,8 +3506,8 @@ fn compute_ret_regs(
     types: &IndexMap<String, CType>,
     var_struct_tags: &HashMap<String, String>,
     struct_defs: &IndexMap<String, StructDef>,
-) -> Vec<crate::backend::x86_64::regalloc::RegId> {
-    use crate::backend::x86_64::regalloc::RegId;
+) -> Vec<crate::backend::regalloc::RegId> {
+    use crate::backend::regalloc::RegId;
 
     let struct_return_regs = |name: &str| -> Option<Vec<RegId>> {
         if types.get(name).copied() != Some(CType::Struct) {
@@ -3673,6 +3673,7 @@ fn replace_spilled_pseudos(
             | AsmInstr::SetCC(_, op)
             | AsmInstr::Push(op)
             | AsmInstr::JmpIndirect(op)
+            | AsmInstr::LoadLabelAddress(_, op)
             | AsmInstr::LoadIndirect(_, _, op)
             | AsmInstr::StoreIndirect(_, op, _) => {
                 replace_op(op, stack_slots)?;
@@ -3770,7 +3771,7 @@ fn convert_function(
         alignments,
     )?;
     let raw_stack_slots = stack_layout.slots;
-    let aliased = crate::backend::common::compute_aliased(&function.body, global_vars);
+    let aliased = crate::backend::common::AliasedVars::new(&function.body, global_vars);
     let register_vars = compute_register_candidates(
         &function.body,
         &raw_stack_slots,
@@ -6439,13 +6440,13 @@ fn convert_function(
         instructions,
     };
     let ret_regs = compute_ret_regs(function, types, var_struct_tags, struct_defs);
-    let allocation = crate::backend::x86_64::regalloc::allocate_registers_with_profile(
+    let allocation = crate::backend::regalloc::allocate_registers(
         &mut asm_function,
-        &aliased,
+        |name| aliased.contains(name),
         types,
         array_sizes,
         &ret_regs,
-        &crate::backend::x86_64::regalloc::AARCH64_REG_ALLOC_PROFILE,
+        &crate::backend::regalloc::AARCH64_REG_ALLOC_PROFILE,
         no_coalescing,
     );
     debug_assert!(allocation.callee_saved.is_empty());
@@ -6512,7 +6513,7 @@ pub fn gen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::x86_64::regalloc::RegId;
+    use crate::backend::regalloc::RegId;
     use crate::{lex, parse, resolve, tacky};
 
     #[test]

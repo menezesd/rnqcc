@@ -3203,14 +3203,7 @@ impl TackyGen {
                 dst: current.clone(),
             });
             let increment = if pt == CType::Pointer {
-                let elem_size = match &pt_ft {
-                    FullType::Pointer(inner) => inner
-                        .checked_byte_size_with(&self.struct_defs)
-                        .and_then(|size| i64::try_from(size).ok())
-                        .ok_or_else(|| "pointer increment size is too large".to_string())?,
-                    _ => 1,
-                };
-                TackyVal::Constant(elem_size)
+                self.emit_pointer_stride(&pt_ft)?
             } else {
                 self.convert_to(TackyVal::Constant(1), CType::Int, pt)
             };
@@ -3249,14 +3242,7 @@ impl TackyGen {
                 dst: current.clone(),
             });
             let increment = if pt == CType::Pointer {
-                let elem_size = match &elem_ft {
-                    FullType::Pointer(inner) => inner
-                        .checked_byte_size_with(&self.struct_defs)
-                        .and_then(|size| i64::try_from(size).ok())
-                        .ok_or_else(|| "pointer increment size is too large".to_string())?,
-                    _ => 1,
-                };
-                TackyVal::Constant(elem_size)
+                self.emit_pointer_stride(&elem_ft)?
             } else {
                 self.convert_to(TackyVal::Constant(1), CType::Int, pt)
             };
@@ -3285,14 +3271,7 @@ impl TackyGen {
                 dst: current.clone(),
             });
             let increment = if var_type == CType::Pointer {
-                let elem_size = match &var_ft {
-                    FullType::Pointer(inner) => inner
-                        .checked_byte_size_with(&self.struct_defs)
-                        .and_then(|size| i64::try_from(size).ok())
-                        .ok_or_else(|| "pointer increment size is too large".to_string())?,
-                    _ => 1,
-                };
-                TackyVal::Constant(elem_size)
+                self.emit_pointer_stride(&var_ft)?
             } else {
                 self.convert_to(TackyVal::Constant(1), CType::Int, var_type)
             };
@@ -3316,12 +3295,7 @@ impl TackyGen {
 
         if is_pre {
             let increment = if var_type == CType::Pointer {
-                let elem_size = if let TackyVal::Var(ref n) = var {
-                    self.ptr_elem_size(n)?
-                } else {
-                    1
-                };
-                TackyVal::Constant(elem_size)
+                self.emit_value_stride(&var)?
             } else {
                 self.convert_to(TackyVal::Constant(1), CType::Int, var_type)
             };
@@ -3362,12 +3336,7 @@ impl TackyGen {
             dst: old_val.clone(),
         });
         let increment = if var_type == CType::Pointer {
-            let elem_size = if let TackyVal::Var(ref n) = var {
-                self.ptr_elem_size(n)?
-            } else {
-                1
-            };
-            TackyVal::Constant(elem_size)
+            self.emit_value_stride(&var)?
         } else {
             self.convert_to(TackyVal::Constant(1), CType::Int, var_type)
         };
@@ -4399,15 +4368,8 @@ impl TackyGen {
                 let second_full = self.val_full_type(&second_val);
                 (second_val, first_val, first_type, second_full)
             };
-        let (elem_full, scale) = match &arr_full {
-            FullType::Pointer(inner) => {
-                let elem_full = inner.as_ref().clone();
-                let scale = elem_full
-                    .checked_byte_size_with(&self.struct_defs)
-                    .and_then(|size| i64::try_from(size).ok())
-                    .ok_or_else(|| "pointer subscript element size is too large".to_string())?;
-                (elem_full, scale)
-            }
+        let (elem_full, stride) = match &arr_full {
+            FullType::Pointer(inner) => (inner.as_ref().clone(), self.emit_stride(inner)?),
             _ => {
                 // Fallback to old approach
                 let elem_type = if let TackyVal::Var(ref name) = arr_val {
@@ -4415,60 +4377,25 @@ impl TackyGen {
                 } else {
                     CType::Int
                 };
-                (FullType::Scalar(elem_type), elem_type.size() as i64)
+                (
+                    FullType::Scalar(elem_type),
+                    TackyVal::Constant(elem_type.size() as i64),
+                )
             }
         };
         let elem_type = elem_full.to_ctype();
 
         let idx_long = self.convert_to(idx_val, idx_type, CType::Long);
-        if let TackyVal::Var(ref arr_name) = arr_val {
-            if let Some(scale_exp) = self
-                .dynamic_sizes
-                .get(arr_name)
-                .cloned()
-                .or_else(|| self.vla_param_bounds.get(arr_name).cloned())
-                .filter(|_| elem_full.is_array() || elem_full.is_struct())
-            {
-                let (scale_val, scale_type) = self.emit_exp(scale_exp)?;
-                let scale_long = self.convert_to(scale_val, scale_type, CType::Long);
-                let byte_offset = self.fresh_tmp(CType::Long);
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::Mul,
-                    left: idx_long,
-                    right: scale_long,
-                    dst: byte_offset.clone(),
-                });
-                let result_ptr_type = FullType::Pointer(Box::new(elem_full.clone()));
-                let ptr = self.fresh_tmp_full(&result_ptr_type);
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::Add,
-                    left: arr_val.clone(),
-                    right: byte_offset,
-                    dst: ptr.clone(),
-                });
-                if let TackyVal::Var(ref pname) = ptr {
-                    if let Some(info) = self.deref_info(arr_name) {
-                        self.ptr_info.insert(pname.clone(), info);
-                    } else {
-                        self.ptr_info.insert(pname.clone(), (elem_type, 1));
-                    }
-                    if let Some(size) = self
-                        .dynamic_sizes
-                        .get(arr_name)
-                        .cloned()
-                        .filter(|_| elem_full.is_array() || elem_full.is_struct())
-                    {
-                        self.dynamic_sizes.insert(pname.clone(), size);
-                    }
-                }
-                return Ok((ptr, elem_type, elem_full));
-            }
-        }
+        // A stride only known at run time cannot be part of an addressing mode.
+        let (index, scale) = match stride {
+            TackyVal::Constant(scale) => (idx_long, scale),
+            stride => (self.emit_scaled_index(idx_long, stride), 1),
+        };
         let result_ptr_type = FullType::Pointer(Box::new(elem_full.clone()));
         let ptr = self.fresh_tmp_full(&result_ptr_type);
         self.emit(TackyInstr::AddPtr {
             ptr: arr_val.clone(),
-            index: idx_long,
+            index,
             scale,
             dst: ptr.clone(),
         });
@@ -4975,37 +4902,23 @@ impl TackyGen {
         }
 
         if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-            let (is_ptr_arith, ptr_val, int_val, elem_size, int_type) =
+            let (is_ptr_arith, ptr_val, int_val, stride, int_type) =
                 if l_type == CType::Pointer && !r_type.is_pointer() {
-                    let es = if let TackyVal::Var(ref n) = l {
-                        self.ptr_elem_size(n)?
-                    } else {
-                        1
-                    };
+                    let es = self.emit_value_stride(&l)?;
                     (true, l.clone(), r.clone(), es, r_type)
                 } else if r_type == CType::Pointer
                     && !l_type.is_pointer()
                     && matches!(op, BinaryOp::Add)
                 {
-                    let es = if let TackyVal::Var(ref n) = r {
-                        self.ptr_elem_size(n)?
-                    } else {
-                        1
-                    };
+                    let es = self.emit_value_stride(&r)?;
                     (true, r.clone(), l.clone(), es, l_type)
                 } else {
-                    (false, l.clone(), r.clone(), 1, r_type)
+                    (false, l.clone(), r.clone(), TackyVal::Constant(1), r_type)
                 };
 
-            if is_ptr_arith && elem_size > 1 {
+            if is_ptr_arith && !matches!(stride, TackyVal::Constant(..=1)) {
                 let int_long = self.convert_to(int_val, int_type, CType::Long);
-                let scaled = self.fresh_tmp(CType::Long);
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::Mul,
-                    left: int_long,
-                    right: TackyVal::Constant(elem_size),
-                    dst: scaled.clone(),
-                });
+                let scaled = self.emit_scaled_index(int_long, stride);
                 let ptr_ft = self.val_full_type(&ptr_val);
                 let dst = self.fresh_tmp_full(&ptr_ft);
                 let tacky_op = Self::convert_binop(op.clone())?;
@@ -5052,17 +4965,13 @@ impl TackyGen {
                     right: r,
                     dst: raw_diff.clone(),
                 });
-                let es = if let TackyVal::Var(ref n) = ptr_val {
-                    self.ptr_elem_size(n)?
-                } else {
-                    1
-                };
-                if es > 1 {
+                let es = self.emit_value_stride(&ptr_val)?;
+                if !matches!(es, TackyVal::Constant(..=1)) {
                     let result = self.fresh_tmp(CType::Long);
                     self.emit(TackyInstr::Binary {
                         op: TackyBinaryOp::Div,
                         left: raw_diff,
-                        right: TackyVal::Constant(es),
+                        right: es,
                         dst: result.clone(),
                     });
                     return Ok((result, CType::Long));

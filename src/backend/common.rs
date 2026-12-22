@@ -3,6 +3,9 @@
 // ============================================================
 // These types are shared between x86_64 and AArch64 backends.
 
+use crate::types::{AsmProgram, AsmTopLevel, SymbolAttribute, TackyInstr, TackyVal};
+use std::collections::HashSet;
+
 /// Split a signed 128-bit integer into low and high 64-bit halves.
 pub fn i128_parts_signed(value: i128) -> (i64, i64) {
     (value as i64, (value >> 64) as i64)
@@ -16,22 +19,32 @@ pub fn i128_parts_unsigned(value: u128) -> (i64, i64) {
 /// Variables that may be accessed indirectly and so cannot live purely in a
 /// register: every static/global var plus any local whose address is taken.
 /// ABI-independent, shared by both backends.
-pub fn compute_aliased(
-    body: &[crate::types::TackyInstr],
-    static_vars: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<String> {
-    use crate::types::{TackyInstr, TackyVal};
-    let mut aliased = static_vars.clone();
-    for instr in body {
-        if let TackyInstr::GetAddress {
-            src: TackyVal::Var(name),
-            ..
-        } = instr
-        {
-            aliased.insert(name.clone());
+///
+/// The globals are borrowed: a program can have thousands, and this is built
+/// for every function.
+pub struct AliasedVars<'a> {
+    address_taken: HashSet<&'a str>,
+    globals: &'a HashSet<String>,
+}
+
+impl<'a> AliasedVars<'a> {
+    pub fn new(body: &'a [TackyInstr], globals: &'a HashSet<String>) -> Self {
+        let address_taken = body.iter().filter_map(|instr| match instr {
+            TackyInstr::GetAddress {
+                src: TackyVal::Var(name),
+                ..
+            } => Some(name.as_str()),
+            _ => None,
+        });
+        Self {
+            address_taken: address_taken.collect(),
+            globals,
         }
     }
-    aliased
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.address_taken.contains(name) || self.globals.contains(name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -386,21 +399,41 @@ pub fn toplevel_asm_text(sv: &crate::types::AsmStaticVar) -> Option<String> {
     Some(format!("\t.text\n{text}\n"))
 }
 
-/// Directive for a weak-symbol marker object (`__rnqcc_weak_<symbol>`), if
-/// `name` is one.
-pub fn weak_symbol_directive(
+/// The assembler directive a symbol marker stands for, if `name` is a marker
+/// that needs one on this target.
+pub fn symbol_marker_directive(
     name: &str,
-    defined: &std::collections::HashSet<String>,
+    defined: &HashSet<String>,
     target: &crate::target::Target,
 ) -> Option<String> {
     use crate::target::TargetOs;
-    let symbol = name.strip_prefix("__rnqcc_weak_")?;
+    let (attribute, symbol) = SymbolAttribute::from_marker(name)?;
     let label = target.show_symbol(symbol);
-    Some(match (target.os, defined.contains(symbol)) {
-        (TargetOs::Linux, _) => format!("\t.weak {label}\n"),
-        (TargetOs::MacOs, true) => format!("\t.weak_definition {label}\n"),
-        (TargetOs::MacOs, false) => format!("\t.weak_reference {label}\n"),
-    })
+    let directive = match (attribute, target.os, defined.contains(symbol)) {
+        (SymbolAttribute::Weak, TargetOs::Linux, _) => ".weak",
+        (SymbolAttribute::Weak, TargetOs::MacOs, true) => ".weak_definition",
+        (SymbolAttribute::Weak, TargetOs::MacOs, false) => ".weak_reference",
+        (SymbolAttribute::Used, TargetOs::MacOs, true) => ".no_dead_strip",
+        // ELF linkers only discard whole sections, and `used` does not promise
+        // to survive that.
+        (SymbolAttribute::Used, ..) => return None,
+    };
+    Some(format!("\t{directive} {label}\n"))
+}
+
+/// Symbols that are declared with `.weak` on ELF. They must not be `.globl`
+/// too: assemblers disagree about which of the two directives wins.
+pub fn elf_weak_symbols(program: &AsmProgram, target: &crate::target::Target) -> HashSet<String> {
+    let markers = program.top_level.iter().filter_map(|item| match item {
+        AsmTopLevel::StaticVar(sv) => SymbolAttribute::from_marker(&sv.name),
+        _ => None,
+    });
+    markers
+        .filter(|(attribute, _)| {
+            *attribute == SymbolAttribute::Weak && target.os == crate::target::TargetOs::Linux
+        })
+        .map(|(_, symbol)| symbol.to_string())
+        .collect()
 }
 
 /// Next number substituted for `%=` in an inline asm template.

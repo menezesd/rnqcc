@@ -1,7 +1,9 @@
 pub mod backend;
+mod bitset;
 pub mod cfg;
 pub mod compile;
 pub mod diagnostic;
+mod fallthrough;
 pub mod lex;
 pub mod optimize;
 pub mod parse;

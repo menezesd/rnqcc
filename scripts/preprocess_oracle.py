@@ -62,7 +62,7 @@ def main() -> None:
         path.write_text(source, encoding="utf-8")
         commands = [
             [args.cc, "-E", "-P", str(path)],
-            [args.rnqcc, "--internal-cpp", "-nostdinc", "-E", str(path)],
+            [args.rnqcc, "--internal-cpp", "-nostdinc", "-E", "-P", str(path)],
         ]
         outputs = []
         for command in commands:

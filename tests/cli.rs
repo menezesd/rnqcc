@@ -38994,3 +38994,35 @@ fn unsigned_constants_convert_to_long_double_as_unsigned() {
         );
     }
 }
+
+#[test]
+fn gnu_inline_wrapper_of_a_library_function_does_not_call_itself() {
+    // The shape of glibc's checked string functions, which Ubuntu enables
+    // whenever __OPTIMIZE__ is defined.
+    let source = r#"
+        typedef __SIZE_TYPE__ size_t;
+        #define WRAPPER extern __inline __attribute__((__always_inline__, __gnu_inline__))
+        extern void *memset(void *, int, size_t);
+        extern char *strcpy(char *, const char *);
+        WRAPPER void *memset(void *dest, int ch, size_t len) {
+            return __builtin___memset_chk(dest, ch, len, __builtin_object_size(dest, 0));
+        }
+        WRAPPER char *strcpy(char *dest, const char *src) {
+            return __builtin___strcpy_chk(dest, src, __builtin_object_size(dest, 1));
+        }
+        WRAPPER int twice(int x) { return x * 2; }
+        static inline int factorial(int n) { return n < 2 ? 1 : n * factorial(n - 1); }
+        int main(void) {
+            char text[8], *p = text;
+            void *(*set)(void *, int, size_t) = memset;
+            strcpy(p, "test");
+            memset(p + 1, 'x', 2);
+            set(p + 3, 'y', 1);
+            if (p[0] != 't' || p[2] != 'x' || p[3] != 'y' || p[4]) return 1;
+            return twice(4) != 8 || factorial(5) != 120;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("library-wrapper", source, flags), Some(0));
+    }
+}

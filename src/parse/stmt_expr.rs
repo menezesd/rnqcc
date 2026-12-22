@@ -566,6 +566,7 @@ impl Parser {
                     noreturn: false,
                     no_instrument_function: false,
                     is_inline: false,
+                    gnu_inline: false,
                 }));
             }
         }
@@ -776,6 +777,7 @@ impl Parser {
                                 noreturn: first_noreturn,
                                 no_instrument_function: first_no_instrument,
                                 is_inline: spec_inline,
+                                gnu_inline: false,
                             }));
                         } else {
                             let decl = self.make_var_decl(
@@ -838,6 +840,7 @@ impl Parser {
                 noreturn: first_noreturn,
                 no_instrument_function: first_no_instrument,
                 is_inline: spec_inline,
+                gnu_inline: false,
             }));
         }
 
@@ -929,6 +932,7 @@ impl Parser {
                                 noreturn: first_noreturn,
                                 no_instrument_function: first_no_instrument,
                                 is_inline: spec_inline,
+                                gnu_inline: false,
                             }));
                         } else {
                             let decl = self.make_var_decl(
@@ -976,6 +980,7 @@ impl Parser {
                 noreturn: first_noreturn,
                 no_instrument_function: first_no_instrument,
                 is_inline: spec_inline,
+                gnu_inline: false,
             }));
         }
 
@@ -1033,6 +1038,7 @@ impl Parser {
                         noreturn: first_noreturn,
                         no_instrument_function: first_no_instrument,
                         is_inline: spec_inline,
+                        gnu_inline: false,
                     }));
                 } else {
                     let decl = self.make_var_decl(
@@ -1928,6 +1934,7 @@ impl Parser {
                                         noreturn: decl_noreturn,
                                         no_instrument_function: decl_no_instrument,
                                         is_inline: spec_inline,
+                                        gnu_inline: false,
                                     },
                                 )));
                             } else {
@@ -1974,6 +1981,7 @@ impl Parser {
                         noreturn: decl_noreturn,
                         no_instrument_function: decl_no_instrument,
                         is_inline: spec_inline,
+                        gnu_inline: false,
                     },
                 )))
             } else {
@@ -2027,6 +2035,7 @@ impl Parser {
                                     noreturn: decl_noreturn,
                                     no_instrument_function: decl_no_instrument,
                                     is_inline: spec_inline,
+                                    gnu_inline: false,
                                 },
                             )));
                         } else {

@@ -1920,7 +1920,6 @@ pub struct FunctionDeclaration {
     pub params: Vec<ParamDecl>,
     /// Full types for each parameter (for proper multi-dim array tracking)
     pub param_full_types: Vec<FullType>,
-    /// Runtime VLA bounds captured while parsing parameter declarators.
     /// Parameters annotated with deprecated and their optional message.
     pub deprecated_params: Vec<DeprecatedParam>,
     /// True if the prototype ends in `...`.
@@ -1935,6 +1934,9 @@ pub struct FunctionDeclaration {
     pub no_instrument_function: bool,
     /// True if the declaration used an inline spelling.
     pub is_inline: bool,
+    /// True for a GNU `extern inline` body, which only serves inlining: the
+    /// real function is defined elsewhere.
+    pub gnu_inline: bool,
     pub body: Option<Block>,
     pub storage_class: Option<StorageClass>,
 }

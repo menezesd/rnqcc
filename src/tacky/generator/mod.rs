@@ -6419,6 +6419,7 @@ pub fn generate_with_target_options_and_warnings(
                     continue;
                 }
                 let is_inline = fd.is_inline;
+                let gnu_inline = fd.gnu_inline;
                 if let Some(mut tf) = gen
                     .emit_function(fd)
                     .map_err(|err| format!("in function '{fname}': {err}"))?
@@ -6427,7 +6428,16 @@ pub fn generate_with_target_options_and_warnings(
                     if is_inline && !tf.global {
                         prunable_inline_functions.insert(fname.clone());
                     }
-                    top_level.push(TackyTopLevel::Function(tf));
+                    // glibc's checked `memset` is a GNU inline whose body calls
+                    // the library's `memset`. Emitting it under that name would
+                    // make it call itself, so leave every call to the library.
+                    let wraps_library_function = gnu_inline
+                        && tf.body.iter().any(|instr| {
+                            matches!(instr, TackyInstr::FunCall { name, .. } if *name == fname)
+                        });
+                    if !wraps_library_function {
+                        top_level.push(TackyTopLevel::Function(tf));
+                    }
                 }
                 for nested in gen.nested_functions.drain(..) {
                     static_owner.insert(nested.name.clone(), fname.clone());

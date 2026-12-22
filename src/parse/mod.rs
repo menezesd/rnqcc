@@ -2659,6 +2659,7 @@ impl Parser {
                         && fd.storage_class.as_ref().is_some_and(StorageClass::is_extern)
                     {
                         fd.storage_class = Some(StorageClass::Static);
+                        fd.gnu_inline = true;
                         gnu_inline_internal.insert(fd.name.clone());
                     }
                 }
@@ -2704,6 +2705,7 @@ impl Parser {
                             fd.body = None;
                         } else if !fd.variadic {
                             fd.storage_class = Some(StorageClass::Static);
+                            fd.gnu_inline = true;
                             gnu_inline_internal.insert(fd.name.clone());
                         }
                     }

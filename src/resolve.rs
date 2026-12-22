@@ -416,6 +416,7 @@ impl Resolver {
                     noreturn: signature.noreturn,
                     no_instrument_function: false,
                     is_inline: false,
+                    gnu_inline: false,
                     body: None,
                     storage_class: None,
                 }))
@@ -1120,6 +1121,7 @@ impl Resolver {
                     noreturn: func.noreturn,
                     no_instrument_function: func.no_instrument_function,
                     is_inline: func.is_inline,
+                    gnu_inline: func.gnu_inline,
                 })
             }
         }

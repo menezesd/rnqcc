@@ -347,12 +347,15 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
             push_operand_writes(&mut updated, dst);
             reg_effects(used, updated)
         }
-        AsmInstr::AtomicCompareExchange(_, dst) => {
-            let used = vec![
+        AsmInstr::AtomicCompareExchange(ty, dst) => {
+            let mut used = vec![
                 RegRef::Gp(Reg::R10),
                 RegRef::Gp(Reg::R11),
                 RegRef::Gp(Reg::R12),
             ];
+            if *ty == AsmType::Octword {
+                used.push(RegRef::Gp(Reg::R13));
+            }
             let mut updated = Vec::with_capacity(3);
             push_operand_writes(&mut updated, dst);
             updated.push(RegRef::Gp(Reg::AX));

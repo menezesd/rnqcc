@@ -75,11 +75,64 @@ fn classify_constraint(constraint: &str, arch: Arch) -> Result<ConstraintClass, 
     })
 }
 
+// Funnel the asm exits through a hidden integer output. This lets the normal
+// backend restore clobbered registers and commit all outputs on *every* edge.
+// The subsequent C gotos use the usual scope cleanup and CFG machinery.
+fn goto_template(
+    template: &str,
+    arch: Arch,
+    operands: &[TackyAsmOperand],
+    outputs: usize,
+    labels: &[String],
+) -> TackyResult<String> {
+    use crate::backend::common::{parse_inline_asm_template, TemplatePiece};
+    use std::fmt::Write;
+    let mut names: Vec<_> = operands.iter().map(|o| o.name.clone()).collect();
+    names.extend(labels.iter().cloned().map(Some));
+    let mut result = String::new();
+    for piece in parse_inline_asm_template(template, &names)? {
+        match piece {
+            TemplatePiece::Text(s) => result.push_str(&s.replace('%', "%%")),
+            TemplatePiece::UniqueId => result.push_str("%="),
+            TemplatePiece::Operand { modifier, index } if index >= operands.len() => {
+                if !matches!(modifier, None | Some('l')) {
+                    return Err("asm goto label requires the %l modifier".into());
+                }
+                write!(result, "Lrnqcc_exit_%=_{}", index - operands.len() + 1).unwrap();
+            }
+            TemplatePiece::Operand { modifier, index } => {
+                if modifier == Some('l') {
+                    return Err("asm goto %l must refer to a label".into());
+                }
+                result.push('%');
+                if let Some(m) = modifier {
+                    result.push(m);
+                }
+                write!(result, "{}", index + usize::from(index >= outputs)).unwrap();
+            }
+        }
+    }
+    for edge in 0..=labels.len() {
+        if edge != 0 {
+            write!(result, "\nLrnqcc_exit_%=_{edge}:").unwrap();
+        }
+        match arch {
+            Arch::AArch64 => {
+                write!(result, "\n\tmov %w{outputs}, #{edge}\n\tb Lrnqcc_done_%=").unwrap()
+            }
+            Arch::X86_64 => write!(
+                result,
+                "\n\tmovl ${edge}, %k{outputs}\n\tjmp Lrnqcc_done_%="
+            )
+            .unwrap(),
+        }
+    }
+    result.push_str("\nLrnqcc_done_%=:");
+    Ok(result)
+}
+
 impl TackyGen {
     pub(super) fn emit_inline_asm(&mut self, asm: InlineAsmStatement) -> TackyResult<()> {
-        if !asm.labels.is_empty() {
-            return Err("asm goto is not supported".to_string());
-        }
         let arch = self.target.arch;
         let num_outputs = asm.outputs.len();
         let mut operands: Vec<TackyAsmOperand> = Vec::with_capacity(num_outputs + asm.inputs.len());
@@ -124,11 +177,6 @@ impl TackyGen {
                     if !(ft.is_scalar() || ft.is_pointer()) {
                         return Err("asm output operand must have scalar type".to_string());
                     }
-                    let current = if read_write {
-                        Some(self.emit_exp(output.expr.clone())?.0)
-                    } else {
-                        None
-                    };
                     let dst = match &output.expr {
                         Exp::Var(name) if !self.array_sizes.contains_key(name) => {
                             TackyVal::Var(name.clone())
@@ -136,15 +184,23 @@ impl TackyGen {
                         _ => {
                             let address = self.emit_asm_operand_address(output.expr)?;
                             let tmp = self.fresh_tmp(ft.to_ctype());
+                            // A read-write lvalue such as a[i++] is evaluated
+                            // once, before either edge of an asm goto.
+                            if read_write {
+                                self.emit(TackyInstr::Load {
+                                    src_ptr: address.clone(),
+                                    dst: tmp.clone(),
+                                });
+                            }
                             write_backs.push((tmp.clone(), address));
                             tmp
                         }
                     };
-                    if let Some(current) = current {
+                    if read_write {
                         tied_inputs.push(TackyAsmOperand {
                             name: None,
                             kind,
-                            val: current,
+                            val: dst.clone(),
                             tied_to: Some(index),
                             early_clobber: false,
                         });
@@ -213,7 +269,32 @@ impl TackyGen {
                         _ => unreachable!(),
                     };
                     let ft = self.typeof_exp(&input.expr);
-                    let (val, _) = self.emit_exp(input.expr)?;
+                    let (mut val, ty) = self.emit_exp(input.expr)?;
+                    // A general register constraint requests the representation,
+                    // not a numeric conversion. Materialize a same-width load.
+                    if matches!(kind, TackyAsmOperandKind::Reg { .. })
+                        && matches!(ty, CType::Float | CType::Double)
+                    {
+                        let slot = self.fresh_tmp(ty);
+                        self.emit(TackyInstr::Copy {
+                            src: val,
+                            dst: slot.clone(),
+                        });
+                        let ptr = self.fresh_tmp(CType::Pointer);
+                        self.emit(TackyInstr::GetAddress {
+                            src: slot,
+                            dst: ptr.clone(),
+                        });
+                        val = self.fresh_tmp(if ty == CType::Float {
+                            CType::UInt
+                        } else {
+                            CType::ULong
+                        });
+                        self.emit(TackyInstr::Load {
+                            src_ptr: ptr,
+                            dst: val.clone(),
+                        });
+                    }
                     if !(ft.is_scalar() || ft.is_pointer()) && !matches!(ft, FullType::Array { .. })
                     {
                         return Err("asm input operand must have scalar type".to_string());
@@ -231,8 +312,28 @@ impl TackyGen {
         }
         operands.extend(tied_inputs);
 
+        let mut template = asm.template;
+        let mut num_outputs = num_outputs;
+        let selector = if asm.labels.is_empty() {
+            None
+        } else {
+            template = goto_template(&template, arch, &operands, num_outputs, &asm.labels)?;
+            let dst = self.fresh_tmp(CType::Int);
+            operands.insert(
+                num_outputs,
+                TackyAsmOperand {
+                    name: None,
+                    kind: TackyAsmOperandKind::Reg { specific: None },
+                    val: dst.clone(),
+                    tied_to: None,
+                    early_clobber: false,
+                },
+            );
+            num_outputs += 1;
+            Some(dst)
+        };
         self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
-            template: asm.template,
+            template,
             operands,
             num_outputs,
             clobbers: asm.clobbers,
@@ -243,6 +344,21 @@ impl TackyGen {
                 src: value,
                 dst_ptr: address,
             });
+        }
+        if let Some(selector) = selector {
+            for (i, label) in asm.labels.into_iter().enumerate() {
+                let next = self.fresh_label("asm_fallthrough");
+                let taken = self.fresh_tmp(CType::Int);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::Equal,
+                    left: selector.clone(),
+                    right: TackyVal::Constant(i as i64 + 1),
+                    dst: taken.clone(),
+                });
+                self.emit(TackyInstr::JumpIfZero(taken, next.clone()));
+                self.emit_statement(Statement::Goto(label))?;
+                self.emit(TackyInstr::Label(next));
+            }
         }
         Ok(())
     }

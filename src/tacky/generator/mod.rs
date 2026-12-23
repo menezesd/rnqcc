@@ -211,16 +211,6 @@ impl StaticInitBuilder {
         Ok(())
     }
 
-    fn required_bytes(&self) -> TackyResult<usize> {
-        self.pieces.iter().try_fold(0usize, |max_end, piece| {
-            piece
-                .offset
-                .checked_add(TackyGen::static_init_size(&piece.init))
-                .map(|end| max_end.max(end))
-                .ok_or_else(|| "static initializer offset is too large".to_string())
-        })
-    }
-
     fn init_to_u8(init: &StaticInit) -> Option<u8> {
         match init {
             StaticInit::CharInit(v) => Some(*v as u8),
@@ -1973,6 +1963,11 @@ impl TackyGen {
             return true;
         }
         match (dst, src) {
+            // An incomplete array is compatible with a completed array of
+            // the same element type. Two explicit bounds must still agree.
+            (FullType::Array { elem: a, size: x }, FullType::Array { elem: b, size: y }) => {
+                a == b && (*x == 0 || *y == 0 || x == y)
+            }
             (FullType::Scalar(a), FullType::Scalar(b)) => {
                 *a != CType::Struct
                     && *b != CType::Struct

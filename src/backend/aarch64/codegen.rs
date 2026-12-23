@@ -2657,17 +2657,28 @@ fn move_return_regs_to_struct(
     Ok(())
 }
 
-fn safe_comparison_branch_destinations(
+fn single_use_fusion_destinations(
     function: &TackyFunction,
     global_vars: &HashSet<String>,
 ) -> HashSet<String> {
     // Address-taking counts as a use, so a result whose address is taken
     // cannot have the single use required for fusion.  Globals are excluded
     // separately because their writes are externally observable.
-    // Only comparison results immediately followed by their branch can be
-    // fused.  Counting every temporary is costly in very large functions.
+    // Count only adjacent comparison/branch and address/load candidates.
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for pair in function.body.windows(2) {
+        if let [TackyInstr::AddPtr {
+            dst: TackyVal::Var(name),
+            ..
+        }, TackyInstr::Load {
+            src_ptr: TackyVal::Var(ptr),
+            ..
+        }] = pair
+        {
+            if name == ptr && name.starts_with("__rnqcc_tmp.") {
+                uses.insert(name.as_str(), 0);
+            }
+        }
         if let [TackyInstr::Binary {
             op,
             dst: TackyVal::Var(name),
@@ -2809,7 +2820,7 @@ fn collect_stack_slots(
         collect_name(name, &mut vars, &mut seen_vars, global_vars);
     }
 
-    let safe_fused_destinations = safe_comparison_branch_destinations(function, global_vars);
+    let safe_fused_destinations = single_use_fusion_destinations(function, global_vars);
     let mut body_iter = function.body.iter().peekable();
     while let Some(instr) = body_iter.next() {
         let next_instr = body_iter.peek().copied();
@@ -3746,6 +3757,42 @@ fn replace_spilled_pseudos(
     Ok(())
 }
 
+/// Restrict the extended register set to instructions whose scalar emission
+/// has no implicit x7, x12 or x13 clobber. After allocation the same check
+/// proves whether the speculative spill frame is entirely unused.
+fn scalar_leaf(body: &[AsmInstr], before_allocation: bool) -> bool {
+    let scalar = |ty: &AsmType| {
+        matches!(
+            ty,
+            AsmType::Byte | AsmType::Word | AsmType::Longword | AsmType::Quadword
+        )
+    };
+    let simple = |op: &AsmOperand| {
+        matches!(op, AsmOperand::Reg(_) | AsmOperand::Imm(_))
+            || before_allocation && matches!(op, AsmOperand::Pseudo(_))
+    };
+    body.iter().all(|i| match i {
+        AsmInstr::AllocateStack(_)
+        | AsmInstr::DeallocateStack(_)
+        | AsmInstr::Ret
+        | AsmInstr::Jmp(_)
+        | AsmInstr::JmpCC(..)
+        | AsmInstr::Label(_) => true,
+        AsmInstr::Mov(t, a, b) | AsmInstr::Binary(t, _, a, b) | AsmInstr::Cmp(t, a, b) => {
+            scalar(t) && simple(a) && simple(b)
+        }
+        AsmInstr::MovZeroExtend(t, u, a, b) | AsmInstr::Movsx(t, u, a, b) => {
+            scalar(t) && scalar(u) && simple(a) && simple(b)
+        }
+        AsmInstr::AArch64AddPtr(a, b, _, c) => simple(a) && simple(b) && simple(c),
+        AsmInstr::LoadIndirect(t, _, a) | AsmInstr::StoreIndirect(t, a, _) => {
+            scalar(t) && simple(a)
+        }
+        AsmInstr::SetCC(_, a) => simple(a),
+        _ => false,
+    })
+}
+
 fn convert_function(
     function: &TackyFunction,
     target: &Target,
@@ -3760,7 +3807,7 @@ fn convert_function(
     let global_vars = &program.global_vars;
     let thread_local_vars = &program.thread_local_vars;
     let alignments = &program.symbol_alignments;
-    let safe_fused_destinations = safe_comparison_branch_destinations(function, global_vars);
+    let safe_fused_destinations = single_use_fusion_destinations(function, global_vars);
     let stack_layout = collect_stack_slots(
         function,
         types,
@@ -4358,6 +4405,32 @@ fn convert_function(
             dst,
         } = instr
         {
+            // The scratch address dies at the load. Keeping it out of the
+            // allocator also lets the emitter use a scaled addressing mode.
+            if let (
+                TackyVal::Var(name),
+                Some(TackyInstr::Load {
+                    src_ptr,
+                    dst: value,
+                }),
+            ) = (dst, next_instr)
+            {
+                if src_ptr == dst && safe_fused_destinations.contains(name) {
+                    instructions.push(AsmInstr::AArch64AddPtr(
+                        val_operand(ptr, &stack_slots, global_vars)?,
+                        val_operand(index, &stack_slots, global_vars)?,
+                        *scale,
+                        AsmOperand::Reg(Reg::R11),
+                    ));
+                    instructions.push(AsmInstr::LoadIndirect(
+                        asm_type_for_val(value, types)?,
+                        Reg::R11,
+                        val_operand(value, &stack_slots, global_vars)?,
+                    ));
+                    body_iter.next();
+                    continue;
+                }
+            }
             if is_returned_local(dst, next_instr, global_vars) {
                 if let Some(ty) = scalar_computed_return_type(function.return_type, dst, types)? {
                     let ret_dst = scalar_return_operand(ty);
@@ -4997,11 +5070,25 @@ fn convert_function(
                     val_operand(expected, &stack_slots, global_vars)?,
                     AsmOperand::Reg(Reg::R12),
                 ));
-                instructions.push(AsmInstr::Mov(
-                    desired_ty,
-                    val_operand(desired, &stack_slots, global_vars)?,
-                    AsmOperand::Reg(Reg::R10),
-                ));
+                if desired_ty == AsmType::Octword {
+                    let (low, high) = i128_part_operands(desired, &stack_slots, global_vars)?;
+                    instructions.push(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        low,
+                        AsmOperand::Reg(Reg::R10),
+                    ));
+                    instructions.push(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        high,
+                        AsmOperand::Reg(Reg::R13),
+                    ));
+                } else {
+                    instructions.push(AsmInstr::Mov(
+                        desired_ty,
+                        val_operand(desired, &stack_slots, global_vars)?,
+                        AsmOperand::Reg(Reg::R10),
+                    ));
+                }
                 instructions.push(AsmInstr::AtomicCompareExchange(
                     desired_ty,
                     val_operand(dst, &stack_slots, global_vars)?,
@@ -6440,17 +6527,31 @@ fn convert_function(
         instructions,
     };
     let ret_regs = compute_ret_regs(function, types, var_struct_tags, struct_defs);
+    let leaf = scalar_leaf(&asm_function.instructions, true);
+    let profile = if leaf {
+        &crate::backend::regalloc::AARCH64_LEAF_PROFILE
+    } else {
+        &crate::backend::regalloc::AARCH64_REG_ALLOC_PROFILE
+    };
     let allocation = crate::backend::regalloc::allocate_registers(
         &mut asm_function,
         |name| aliased.contains(name),
         types,
         array_sizes,
         &ret_regs,
-        &crate::backend::regalloc::AARCH64_REG_ALLOC_PROFILE,
+        profile,
         no_coalescing,
     );
     debug_assert!(allocation.callee_saved.is_empty());
     replace_spilled_pseudos(&mut asm_function, &raw_stack_slots)?;
+    if leaf && scalar_leaf(&asm_function.instructions, false) {
+        asm_function.instructions.retain(|instr| {
+            !matches!(
+                instr,
+                AsmInstr::AllocateStack(_) | AsmInstr::DeallocateStack(_)
+            )
+        });
+    }
 
     Ok(asm_function)
 }
@@ -6934,20 +7035,17 @@ mod tests {
             },
             TackyInstr::JumpIfZero(value.clone(), "end".to_string()),
         ];
-        assert!(safe_comparison_branch_destinations(&function, &HashSet::new()).contains("result"));
+        assert!(single_use_fusion_destinations(&function, &HashSet::new()).contains("result"));
         function.body.push(TackyInstr::GetAddress {
             src: value,
             dst: TackyVal::Var("ptr".to_string()),
         });
-        assert!(
-            !safe_comparison_branch_destinations(&function, &HashSet::new()).contains("result")
-        );
+        assert!(!single_use_fusion_destinations(&function, &HashSet::new()).contains("result"));
         function.body.pop();
-        assert!(!safe_comparison_branch_destinations(
-            &function,
-            &HashSet::from(["result".to_string()])
-        )
-        .contains("result"));
+        assert!(
+            !single_use_fusion_destinations(&function, &HashSet::from(["result".to_string()]))
+                .contains("result")
+        );
     }
 
     #[test]
@@ -6970,10 +7068,18 @@ mod tests {
             .instructions
             .iter()
             .any(|instr| matches!(instr, AsmInstr::SetCC(_, _))));
-        assert!(function
-            .instructions
-            .iter()
-            .any(|instr| matches!(instr, AsmInstr::AllocateStack(16))));
+        // With register allocation the whole leaf frame disappears.
+        if aarch64_register_allocation_mode() == Aarch64RegAllocMode::All {
+            assert!(!function.instructions.iter().any(|instr| matches!(
+                instr,
+                AsmInstr::AllocateStack(_) | AsmInstr::DeallocateStack(_)
+            )));
+        } else {
+            assert!(function
+                .instructions
+                .iter()
+                .any(|instr| matches!(instr, AsmInstr::AllocateStack(16))));
+        }
         Ok(())
     }
 

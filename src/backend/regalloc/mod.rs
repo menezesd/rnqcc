@@ -171,6 +171,24 @@ pub const AARCH64_REG_ALLOC_PROFILE: RegAllocProfile = RegAllocProfile {
     caller_saved_xmm: &ARG_SSE_REGS,
 };
 
+/// Scalar leaf functions do not need the implicit atomic and aggregate
+/// scratch registers x7, x12 and x13. All three are caller-saved.
+pub const AARCH64_LEAF_PROFILE: RegAllocProfile = RegAllocProfile {
+    gp_color_order: &[
+        Reg::AX,
+        Reg::DI,
+        Reg::SI,
+        Reg::DX,
+        Reg::CX,
+        Reg::R8,
+        Reg::R9,
+        Reg::R12,
+        Reg::R14,
+        Reg::R15,
+    ],
+    ..AARCH64_REG_ALLOC_PROFILE
+};
+
 // ============================================================
 // Allocation
 // ============================================================
@@ -336,6 +354,7 @@ impl RegClass {
         let hard = self.hard.len() as u32;
         let node_count = self.node_count();
         let blocks = liveness::build_asm_cfg(instrs);
+        let weights = liveness::execution_weights(&blocks);
         let mut effects = NodeEffects::new(self, instrs, profile);
         let mut moves = self.moves(instrs);
         let mut label_dsts = self.label_address_dsts(instrs);
@@ -353,7 +372,7 @@ impl RegClass {
         let mut removed = vec![false; instrs.len()];
         let graph = loop {
             let live_out = liveness::block_live_out(&blocks, &effects, &exit_live, node_count);
-            let costs = self.spill_costs(&effects, &label_dsts);
+            let costs = self.spill_costs(&effects, &label_dsts, &weights);
             let mut graph = Graph::new(hard, costs);
             // A move whose operands can share a register need not make them
             // interfere, but only if it copies the *whole* value. A longword
@@ -431,11 +450,11 @@ impl RegClass {
     }
 
     /// How much each node is used; hard registers cannot be spilled.
-    fn spill_costs(&self, effects: &NodeEffects, label_dsts: &[u32]) -> Vec<f64> {
+    fn spill_costs(&self, effects: &NodeEffects, label_dsts: &[u32], weights: &[f64]) -> Vec<f64> {
         let mut costs = vec![0.0; self.node_count()];
-        for span in &effects.spans {
+        for (span, weight) in effects.spans.iter().zip(weights) {
             for &node in &effects.nodes[span.used.start as usize..span.updated.end as usize] {
-                costs[node as usize] += 1.0;
+                costs[node as usize] += weight;
             }
         }
         for &node in label_dsts {

@@ -16,6 +16,28 @@ pub(super) struct AsmBlock {
     pub(super) reaches_exit: bool,
 }
 
+/// Approximate execution frequency using backward branch spans. A difference
+/// array keeps nested loops linear in the number of blocks and edges. This
+/// only influences spill choices, never liveness or interference.
+pub(super) fn execution_weights(blocks: &[AsmBlock]) -> Vec<f64> {
+    let mut delta = vec![0i32; blocks.len() + 1];
+    for (tail, block) in blocks.iter().enumerate() {
+        for &head in &block.succs {
+            if head <= tail {
+                delta[head] += 1;
+                delta[tail + 1] -= 1;
+            }
+        }
+    }
+    let mut depth = 0;
+    let mut weights = Vec::new();
+    for (block, change) in blocks.iter().zip(delta) {
+        depth += change;
+        weights.resize(block.end, 8.0f64.powi(depth.min(3)));
+    }
+    weights
+}
+
 pub(super) fn build_asm_cfg(instrs: &[AsmInstr]) -> Vec<AsmBlock> {
     if instrs.is_empty() {
         return vec![];

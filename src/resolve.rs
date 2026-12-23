@@ -671,6 +671,7 @@ impl Resolver {
     fn resolve_statement(&mut self, stmt: Statement) -> ResolveResult<Statement> {
         Ok(match stmt {
             Statement::InlineAsm(mut asm) => {
+                self.goto_targets.extend(asm.labels.iter().cloned());
                 for operand in asm.outputs.iter_mut().chain(asm.inputs.iter_mut()) {
                     let expr = std::mem::replace(&mut operand.expr, Exp::Constant(0));
                     operand.expr = self.resolve_exp(expr)?;

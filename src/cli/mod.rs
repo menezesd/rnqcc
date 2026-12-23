@@ -1526,7 +1526,10 @@ fn running_nested() -> bool {
 /// rnqcc invoke itself without end, so `$CC` is ignored when it resolves to
 /// rnqcc: the same executable, or a `#!` wrapper script that runs a command named `rnqcc`.
 fn cc_refers_to_self(cc: &str) -> bool {
-    let program = cc.split_whitespace().next().unwrap_or(cc);
+    // Quiet Makefiles can export CC as a status message followed by the
+    // actual driver. Inspect the command without executing any shell text.
+    let command = cc.rsplit_once(';').map_or(cc, |(_, tail)| tail);
+    let program = command.split_whitespace().next().unwrap_or(command);
     let resolved = if program.contains('/') {
         Some(std::path::PathBuf::from(program))
     } else {
@@ -1545,18 +1548,20 @@ fn cc_refers_to_self(cc: &str) -> bool {
         }
     }
     // A wrapper script (`#!` + mention of rnqcc) forwards to this compiler.
-    std::fs::read(&resolved).is_ok_and(|bytes| {
-        let head = &bytes[..bytes.len().min(8192)];
-        head.starts_with(b"#!")
-            && String::from_utf8_lossy(head)
-                .split_whitespace()
-                .any(|token| {
-                    let token = token.trim_matches(|c| c == '"' || c == '\'' || c == ';');
-                    Path::new(token)
-                        .file_name()
-                        .is_some_and(|name| name == "rnqcc")
-                })
-    })
+    let mut head = Vec::new();
+    std::fs::File::open(&resolved)
+        .and_then(|file| file.take(8192).read_to_end(&mut head))
+        .is_ok_and(|_| {
+            head.starts_with(b"#!")
+                && String::from_utf8_lossy(&head)
+                    .split_whitespace()
+                    .any(|token| {
+                        let token = token.trim_matches(|c| c == '"' || c == '\'' || c == ';');
+                        Path::new(token)
+                            .file_name()
+                            .is_some_and(|name| name == "rnqcc")
+                    })
+        })
 }
 
 pub fn quote_make_word(value: &str) -> String {

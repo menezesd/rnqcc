@@ -149,3 +149,20 @@ python3 scripts/aarch64_linux_abi_oracle.py
 The GCC torture runner supports expected-failure and expected-skip fixtures
 under `tests/fixtures/` so compiler frontiers are ratcheted instead of silently
 drifting.
+
+### Native code generation benchmark
+
+Build with `cargo build --release`, then run the same integer loop with rnqcc
+(default and `--optimize`), Clang and GCC (`-O0`, `-O1`, `-O2`).
+
+```sh
+python3 scripts/codegen_bench.py --repeat 5 --rounds 25000
+```
+
+Use `--gcc PATH` to select GNU GCC and `--baseline PATH` to include an older
+rnqcc binary. The script checks output against Clang and reports median build
+and execution times (wall and CPU, including startup), executable size, and static
+assembly counts for `kernel`. The frame estimate counts explicit stack
+subtractions only. Run on an idle machine for timing comparisons.
+
+See the [sample measurements and project checks](docs/codegen-checks.md) for build options and limitations.

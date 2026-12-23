@@ -193,7 +193,10 @@ impl Parser {
         Ok(())
     }
 
-    pub(super) fn parse_struct_members(&mut self) -> ParseResult<Vec<MemberDeclaration>> {
+    pub(super) fn parse_struct_members(
+        &mut self,
+        owner: &str,
+    ) -> ParseResult<Vec<MemberDeclaration>> {
         self.expect_token(Token::OpenBrace)?;
         let mut members = Vec::new();
         while !self.at(&Token::CloseBrace) {
@@ -205,6 +208,7 @@ impl Parser {
                 continue;
             }
             let member_attrs = self.consume_member_attributes()?;
+            let spec_start = self.pos;
             let base_type = self.parse_type()?;
             let type_attrs = self.consume_member_attributes()?;
             let member_attrs = Self::merge_member_attributes(member_attrs, type_attrs);
@@ -233,6 +237,13 @@ impl Parser {
                     return Err(
                         self.format_error("struct or union member cannot have function type")
                     );
+                }
+                let mask = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
+                if mask != 0 {
+                    self.member_qualifiers
+                        .entry(owner.to_owned())
+                        .or_default()
+                        .insert(name.clone(), mask);
                 }
                 let flexible_array = self.pending_flexible_array_bound;
                 self.pending_flexible_array_bound = false;
@@ -335,7 +346,7 @@ impl Parser {
         };
         // If followed by { members }, parse the struct body and record a pending definition
         if self.at(&Token::OpenBrace) {
-            let members = self.parse_struct_members()?;
+            let members = self.parse_struct_members(&tag)?;
             let suffix_attrs = self.consume_aggregate_attributes()?;
             self.validate_flexible_array_members(&members, is_union)?;
             let attrs = Self::merge_aggregate_attributes(prefix_attrs, suffix_attrs);
@@ -468,7 +479,7 @@ impl Parser {
             if let Some(Token::Identifier(_)) = self.peek() {
                 let tag = self.parse_identifier()?;
                 if self.at(&Token::OpenBrace) {
-                    let members = self.parse_struct_members()?;
+                    let members = self.parse_struct_members(&tag)?;
                     let suffix_attrs = self.consume_aggregate_attributes()?;
                     self.validate_flexible_array_members(&members, is_union)?;
                     if self.at(&Token::Semicolon) {
@@ -570,13 +581,15 @@ impl Parser {
                 }));
             }
         }
+        let spec_start = self.pos;
         let (mut sc, base_type) = self.parse_specifiers()?;
+        let qualifiers = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
         let is_auto_type = std::mem::take(&mut self.pending_auto_type);
         let spec_noreturn = std::mem::take(&mut self.pending_noreturn);
         let spec_no_instrument = std::mem::take(&mut self.pending_no_instrument_function);
+        sc = self.consume_post_type_storage_class(sc)?;
         let spec_inline = std::mem::take(&mut self.pending_inline);
         let decl_alignment = self.pending_alignment.take();
-        sc = self.consume_post_type_storage_class(sc)?;
         if self.last_type_was_enum {
             // Availability annotations may follow a standalone enum body.
             // Leave attributes on declarations with a declarator for the
@@ -719,6 +732,7 @@ impl Parser {
                 name.clone(),
                 Self::function_full_type(full_type.clone(), &func_info),
             )?;
+            self.remember_base_qualifiers(&name, qualifiers);
             let param_value_types =
                 Self::param_value_types(&func_info.params, &func_info.param_full_types);
             let body = if self.at(&Token::OpenBrace) {
@@ -792,6 +806,7 @@ impl Parser {
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
                             )?;
+                            self.remember_base_qualifiers(&decl.name, qualifiers);
                             extra.push(Declaration::VarDecl(decl));
                         }
                         if !self.eat(&Token::Comma) {
@@ -878,6 +893,7 @@ impl Parser {
                 name.clone(),
                 Self::function_full_type(full_type.clone(), &func_info),
             )?;
+            self.remember_base_qualifiers(&name, qualifiers);
             let param_value_types =
                 Self::param_value_types(&func_info.params, &func_info.param_full_types);
             let body = if self.at(&Token::OpenBrace) {
@@ -947,6 +963,7 @@ impl Parser {
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
                             )?;
+                            self.remember_base_qualifiers(&decl.name, qualifiers);
                             extra.push(Declaration::VarDecl(decl));
                         }
                         if !self.eat(&Token::Comma) {
@@ -986,6 +1003,7 @@ impl Parser {
 
         let first = self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), first_alignment)?;
         self.add_value_type(first.name.clone(), self.var_decl_full_type(&first)?)?;
+        self.remember_base_qualifiers(&first.name, qualifiers);
         // Check for multiple declarators
         if self.eat(&Token::Comma) {
             let mut extra = Vec::new();
@@ -1050,6 +1068,7 @@ impl Parser {
                         declarator_alignment,
                     )?;
                     self.add_value_type(decl.name.clone(), self.var_decl_full_type(&decl)?)?;
+                    self.remember_base_qualifiers(&decl.name, qualifiers);
                     extra.push(Declaration::VarDecl(decl));
                 }
                 if !self.eat(&Token::Comma) {
@@ -1102,6 +1121,8 @@ impl Parser {
             FullType::Pointer(inner) => Some(ptr_info_from_full(inner)),
             _ => None,
         };
+        // A statement expression in the initializer can declare its own variables.
+        let cleanup = self.pending_cleanup.take();
         let init = if self.eat(&Token::Assign) {
             if self.at(&Token::OpenBrace) {
                 Some(self.parse_array_init()?)
@@ -1136,7 +1157,7 @@ impl Parser {
             storage_class: sc,
             alignment: decl_alignment,
             alias: self.pending_alias.take(),
-            cleanup: self.pending_cleanup.take(),
+            cleanup,
         })
     }
 
@@ -1152,6 +1173,9 @@ impl Parser {
         bool,
         Vec<VarDeclaration>,
     )> {
+        if self.param_parse_depth == 0 {
+            self.pending_param_qualifiers.clear();
+        }
         // "void" or empty or "int x, long y, ..."
         if self.at(&Token::KWVoid)
             && self.pos + 1 < self.tokens.len()
@@ -1228,6 +1252,7 @@ impl Parser {
             s.pending_flexible_array_bound = false;
             s.param_parse_depth += 1;
             let enclosing_bounds = std::mem::take(&mut s.pending_param_vla_bounds);
+            let start = s.pos;
             let base = s.parse_type()?;
             // Capture the base type's typedef/tag before the declarator: a
             // function-pointer declarator's own parameter list overwrites them.
@@ -1235,6 +1260,7 @@ impl Parser {
             let base_struct_tag = s.last_struct_tag.clone();
             // Use abstract declarator parsing (name optional) for params
             let tree = s.parse_declarator_tree_inner(true)?;
+            let qualifiers = Self::qualifier_mask(&s.tokens[start..s.pos]);
             s.consume_declarator_qualifiers()?;
             s.param_parse_depth -= 1;
             s.pending_flexible_array_bound = enclosing_flexible_bound;
@@ -1273,6 +1299,9 @@ impl Parser {
                 FullType::Function { .. } => FullType::Pointer(Box::new(full_type)),
                 other => other,
             };
+            if s.param_parse_depth == 0 && qualifiers != 0 {
+                s.pending_param_qualifiers.insert(name.clone(), qualifiers);
+            }
             fts.push(ft.clone());
             let t = ft.to_ctype();
             let pi = match &ft {
@@ -1539,8 +1568,12 @@ impl Parser {
         for name in &kr_float_params {
             self.add_value_type(name.clone(), FullType::Scalar(CType::Float))?;
         }
+        let qualifiers = std::mem::take(&mut self.pending_param_qualifiers);
         for (name, full_type) in initial_values {
             self.add_value_type(name.clone(), full_type.clone())?;
+            if let Some(&mask) = qualifiers.get(name) {
+                self.remember_base_qualifiers(name, mask);
+            }
         }
         let result = match self.parse_scoped_block_items() {
             Ok(mut block) => {
@@ -1726,7 +1759,7 @@ impl Parser {
                 if let Some(Token::Identifier(_)) = self.peek() {
                     let tag = self.parse_identifier()?;
                     if self.at(&Token::OpenBrace) {
-                        let members = self.parse_struct_members()?;
+                        let members = self.parse_struct_members(&tag)?;
                         let suffix_attrs = self.consume_aggregate_attributes()?;
                         self.validate_flexible_array_members(&members, is_union)?;
                         if self.at(&Token::Semicolon) {
@@ -1765,7 +1798,9 @@ impl Parser {
                 // Not a standalone decl — put back and let parse_specifiers handle it
                 self.pos = save_pos;
             }
+            let spec_start = self.pos;
             let (mut sc, base_type) = self.parse_specifiers()?;
+            let qualifiers = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
             sc = self.consume_post_type_storage_class(sc)?;
             let is_auto_type = std::mem::take(&mut self.pending_auto_type);
             let spec_noreturn = std::mem::take(&mut self.pending_noreturn);
@@ -2033,6 +2068,7 @@ impl Parser {
                 let first =
                     self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), decl_alignment)?;
                 self.add_value_type(first.name.clone(), self.var_decl_full_type(&first)?)?;
+                self.remember_base_qualifiers(&first.name, qualifiers);
                 // Check for multiple declarators: int x = 1, y, *z;
                 if self.eat(&Token::Comma) {
                     let mut extra = Vec::new();
@@ -2096,6 +2132,7 @@ impl Parser {
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
                             )?;
+                            self.remember_base_qualifiers(&decl.name, qualifiers);
                             extra.push(BlockItem::Declaration(Declaration::VarDecl(decl)));
                         }
                         if !self.eat(&Token::Comma) {
@@ -2122,7 +2159,7 @@ impl Parser {
     /// Parse `asm [qualifiers] ( template [: outputs [: inputs [: clobbers
     /// [: labels]]]] ) ;` after the lexer's `AsmStatement` token.
     pub(super) fn parse_asm_statement(&mut self) -> ParseResult<Statement> {
-        let Token::AsmStatement { .. } = self.advance()? else {
+        let Token::AsmStatement { goto, .. } = self.advance()? else {
             return Err(self.format_error("expected asm statement"));
         };
         self.expect_token(Token::OpenParen)?;
@@ -2178,6 +2215,11 @@ impl Parser {
         }
         self.expect_token(Token::CloseParen)?;
         self.expect_token(Token::Semicolon)?;
+        if goto == asm.labels.is_empty() {
+            return Err(
+                self.format_error("asm goto requires a nonempty label list and the goto qualifier")
+            );
+        }
         Ok(Statement::InlineAsm(Box::new(asm)))
     }
 

@@ -2175,7 +2175,7 @@ impl TackyGen {
         }
 
         if let Exp::Cast(target_type, Some(ft), boxed) = inner.clone() {
-            if ft.is_scalar() && matches!(boxed.as_ref(), Exp::ArrayInit(_)) {
+            if (ft.is_scalar() || ft.is_pointer()) && matches!(boxed.as_ref(), Exp::ArrayInit(_)) {
                 let tmp_name = self.fresh_var_name();
                 self.register_var(&tmp_name, ft.clone());
                 let (value, value_type) =

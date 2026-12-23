@@ -1551,6 +1551,35 @@ impl TackyGen {
             }
             (FullType::Array { elem, size }, Exp::ArrayInit(elems)) => {
                 self.reject_flexible_array_struct_array_initializer(base_ft)?;
+                // For a flexible member with one braced initializer per
+                // element, the outer braces already belong to the array.
+                // Give the list walker the actual bound so it preserves each
+                // element's field designators, including an empty last entry.
+                if *size == 0
+                    && elem.is_struct()
+                    && !elems.is_empty()
+                    && elems.iter().all(|e| matches!(e, Exp::ArrayInit(_)))
+                {
+                    let complete = FullType::Array {
+                        elem: elem.clone(),
+                        size: elems.len(),
+                    };
+                    let end = Self::checked_usize_indexed_offset(
+                        base_offset,
+                        elems.len(),
+                        elem.byte_size_with(&self.struct_defs),
+                        "flexible array",
+                    )?;
+                    self.put_static_initializer_list(
+                        builder,
+                        &complete,
+                        elems,
+                        &mut 0,
+                        base_offset,
+                    )?;
+                    builder.last_end = builder.last_end.max(end);
+                    return Ok(());
+                }
                 if !elems
                     .iter()
                     .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
@@ -1986,9 +2015,7 @@ impl TackyGen {
     ) -> TackyResult<Vec<StaticInit>> {
         let mut builder = StaticInitBuilder::new();
         self.put_static_initializer(&mut builder, ft, init, 0)?;
-        let total_bytes = ft
-            .byte_size_with(&self.struct_defs)
-            .max(builder.required_bytes()?);
+        let total_bytes = ft.byte_size_with(&self.struct_defs).max(builder.last_end);
         builder.finish(total_bytes)
     }
 

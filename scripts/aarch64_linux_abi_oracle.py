@@ -45,7 +45,9 @@ def main() -> None:
                                      ("start.o", "host.o", "rn.o", "rn.s", "test.elf"))
         target = [args.clang, "-target", "aarch64-linux-gnu"]
         run([*target, "-c", str(FIXTURES / "start.s"), "-o", str(start)], args.timeout)
-        run([*target, "-O2", "-ffreestanding", "-c", str(FIXTURES / "host.c"), "-o", str(host)], args.timeout)
+        # With the MMU off, unaligned vector accesses fault. AAPCS64 only
+        # guarantees 8-byte alignment for the three-long struct fixture.
+        run([*target, "-O2", "-ffreestanding", "-mstrict-align", "-c", str(FIXTURES / "host.c"), "-o", str(host)], args.timeout)
         for flags in ([], ["--optimize"]):
             run([str(compiler), "--target", "aarch64-linux", *flags, "-S",
                  str(FIXTURES / "rn.c"), "-o", str(asm)], args.timeout)

@@ -55,7 +55,178 @@ pub(super) fn loop_invariant_code_motion(
             pending.extend(affected.map(|(index, _)| index));
         }
     }
+    // A non-trapping unsigned product assigned to a unique temporary
+    // can also be speculated on a zero-trip path. Keep loads, divisions and
+    // floating arithmetic subject to the header dominance rule above.
+    for target in &loops {
+        let mut products = Vec::new();
+        target.blocks.for_each(|id| {
+            let id = id as usize;
+            if id == target.header {
+                return;
+            }
+            cfg.blocks[id].instructions.retain(|instr| {
+                if let TackyInstr::Binary {
+                    op: TackyBinaryOp::Mul,
+                    ..
+                } = instr
+                {
+                    if let Some(dst) = licm.invariant_dst(instr, target) {
+                        if types.get(dst) == Some(&CType::UInt)
+                            && licm
+                                .def_sites
+                                .get(dst)
+                                .is_some_and(|sites| sites.len() == 1)
+                        {
+                            products.push(instr.clone());
+                            licm.def_sites
+                                .insert(dst.to_string(), vec![target.preheader]);
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        });
+        if !products.is_empty() {
+            let pre = &mut cfg.blocks[target.preheader].instructions;
+            let end = pre.len() - usize::from(matches!(pre.last(), Some(TackyInstr::Jump(_))));
+            pre.splice(end..end, products);
+            changed = true;
+        }
+    }
+    // Run after hoisting so the new recurrence is never mistaken for an
+    // invariant. Skip overlapping loops whose definition sites would change.
+    let mut visits = vec![0usize; cfg.blocks.len()];
+    for target in &loops {
+        target.blocks.for_each(|id| visits[id as usize] += 1);
+    }
+    for target in &loops {
+        let mut overlaps = false;
+        target
+            .blocks
+            .for_each(|id| overlaps |= visits[id as usize] > 1);
+        if !overlaps {
+            changed |= reduce_products(cfg, target, &licm);
+        }
+    }
     changed
+}
+
+// Keep an unsigned scaled induction variable in sync with its base. Restrict
+// this to a single latch, a known initial value and one update per trip.
+// Unsigned arithmetic wraps identically for multiplication and repeated add.
+fn reduce_products(cfg: &mut Cfg, target: &Loop, licm: &Licm<'_>) -> bool {
+    use TackyBinaryOp::{Add, Mul};
+    use TackyInstr::{Binary, Copy};
+    use TackyVal::{Constant, Var};
+    let header = &cfg.blocks[target.header];
+    let mut tails = header.predecessors.iter().filter_map(|p| match p {
+        NodeId::Block(id) if target.contains(*id) => Some(*id),
+        _ => None,
+    });
+    let Some(tail) = tails.next() else {
+        return false;
+    };
+    if tails.next().is_some() || cfg.blocks[tail].successors != [NodeId::Block(target.header)] {
+        return false;
+    }
+    let mut steps = HashMap::new();
+    for pair in cfg.blocks[tail].instructions.windows(2) {
+        if let [Binary {
+            op: Add,
+            left: Var(base),
+            right: Constant(step),
+            dst: Var(tmp),
+        }, Copy {
+            src: Var(src),
+            dst: Var(dst),
+        }] = pair
+        {
+            if src == tmp
+                && base == dst
+                && !licm.may_change_unseen(base)
+                && licm.types.get(base) == Some(&CType::UInt)
+                && licm.types.get(tmp) == Some(&CType::UInt)
+                && licm.defs_in_loop(base, target) == 1
+            {
+                steps.insert(base.clone(), *step as u32);
+            }
+        }
+    }
+    if steps.is_empty() {
+        return false;
+    }
+    let mut initial = HashMap::new();
+    for instr in &cfg.blocks[target.preheader].instructions {
+        for_each_instr_defined_var(instr, |name| {
+            initial.remove(name);
+        });
+        if let Copy {
+            src: Constant(k),
+            dst: Var(name),
+        } = instr
+        {
+            if steps.contains_key(name) {
+                initial.insert(name.clone(), *k as u32);
+            }
+        }
+    }
+    let mut updates = Vec::new();
+    let mut init = Vec::new();
+    target.blocks.for_each(|id| {
+        let id = id as usize;
+        if id == tail {
+            return;
+        }
+        cfg.blocks[id].instructions.retain(|instr| {
+            let Binary {
+                op: Mul,
+                left: Var(base),
+                right: Constant(factor),
+                dst: Var(name),
+            } = instr
+            else {
+                return true;
+            };
+            let Some(start) = initial.get(base) else {
+                return true;
+            };
+            let scale = *factor as u32;
+            if !is_licm_temporary(name)
+                || licm.may_change_unseen(name)
+                || licm.types.get(name) != Some(&CType::UInt)
+                || licm
+                    .def_sites
+                    .get(name)
+                    .is_none_or(|sites| sites.len() != 1)
+                || scale.is_power_of_two()
+                || scale == 0
+            {
+                return true;
+            }
+            init.push(Copy {
+                src: Constant(start.wrapping_mul(scale).into()),
+                dst: Var(name.clone()),
+            });
+            updates.push(Binary {
+                op: Add,
+                left: Var(name.clone()),
+                right: Constant(steps[base].wrapping_mul(scale).into()),
+                dst: Var(name.clone()),
+            });
+            false
+        });
+    });
+    if updates.is_empty() {
+        return false;
+    }
+    for (id, items) in [(target.preheader, init), (tail, updates)] {
+        let body = &mut cfg.blocks[id].instructions;
+        let end = body.len() - usize::from(matches!(body.last(), Some(TackyInstr::Jump(_))));
+        body.splice(end..end, items);
+    }
+    true
 }
 
 /// A natural loop that invariant code can be moved out of.

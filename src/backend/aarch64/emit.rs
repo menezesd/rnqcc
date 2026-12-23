@@ -775,6 +775,27 @@ fn emit_atomic_compare_exchange(
     ty: AsmType,
     dst: &AsmOperand,
 ) -> std::io::Result<()> {
+    if ty == AsmType::Octword {
+        // LDAXP alone need not observe a coherent pair. On mismatch commit
+        // the unchanged value with STLXP before reporting it to the caller.
+        writeln!(w, "\tldp x14, x15, [x7]")?;
+        writeln!(w, "1:")?;
+        writeln!(w, "\tldaxp x12, x13, [x10]")?;
+        writeln!(w, "\tcmp x12, x14")?;
+        writeln!(w, "\tccmp x13, x15, #0, eq")?;
+        writeln!(w, "\tb.ne 2f")?;
+        writeln!(w, "\tstlxp w16, x9, x11, [x10]")?;
+        writeln!(w, "\tcbnz w16, 1b")?;
+        writeln!(w, "\tmov w15, #1")?;
+        writeln!(w, "\tb 3f")?;
+        writeln!(w, "2:")?;
+        writeln!(w, "\tstlxp w16, x12, x13, [x10]")?;
+        writeln!(w, "\tcbnz w16, 1b")?;
+        writeln!(w, "\tstp x12, x13, [x7]")?;
+        writeln!(w, "\tmov w15, wzr")?;
+        writeln!(w, "3:")?;
+        return store_operand(w, target, AsmType::Byte, "w15", dst);
+    }
     let load = exclusive_load_mnemonic(ty)?;
     let store_exclusive = exclusive_store_mnemonic(ty)?;
     let load_expected = load_mnemonic(ty);
@@ -1518,6 +1539,26 @@ fn emit_mov_zero_extend(
     if matches!(src_ty, AsmType::Octword | AsmType::LongDouble) {
         let src_low = offset_operand(src, 0)?;
         return emit_mov(w, target, dst_ty, &src_low, dst);
+    }
+
+    // A W-register write clears the high half, including self-moves.
+    if let (AsmType::Longword, AsmType::Quadword, AsmOperand::Reg(from), AsmOperand::Reg(to)) =
+        (src_ty, dst_ty, src, dst)
+    {
+        if from == to {
+            return writeln!(
+                w,
+                "\tuxtw {}, {}",
+                reg_name(*to, AsmType::Quadword)?,
+                reg_name(*from, AsmType::Longword)?
+            );
+        }
+        return writeln!(
+            w,
+            "\tmov {}, {}",
+            reg_name(*to, AsmType::Longword)?,
+            reg_name(*from, AsmType::Longword)?
+        );
     }
 
     if let AsmOperand::Reg(reg) = src {
@@ -2883,6 +2924,44 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
     }
 }
 
+// The shared IR uses two-address arithmetic. Fold the preceding register
+// copy into the first source of a native three-address instruction.
+fn emit_register_binary(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bool> {
+    let [AsmInstr::Mov(ty, AsmOperand::Reg(lhs), AsmOperand::Reg(tmp)), AsmInstr::Binary(other, op, AsmOperand::Reg(rhs), AsmOperand::Reg(dst)), ..] =
+        instrs
+    else {
+        return Ok(false);
+    };
+    if ty != other
+        || tmp != dst
+        || rhs == tmp
+        || !matches!(ty, AsmType::Longword | AsmType::Quadword)
+    {
+        return Ok(false);
+    }
+    let mnemonic = match op {
+        AsmBinaryOp::Add => "add",
+        AsmBinaryOp::Sub => "sub",
+        AsmBinaryOp::Mul => "mul",
+        AsmBinaryOp::And => "and",
+        AsmBinaryOp::Or => "orr",
+        AsmBinaryOp::Xor => "eor",
+        AsmBinaryOp::Sal => "lsl",
+        AsmBinaryOp::Sar => "asr",
+        AsmBinaryOp::Shr => "lsr",
+        _ => return Ok(false),
+    };
+    writeln!(
+        w,
+        "\t{} {}, {}, {}",
+        mnemonic,
+        reg_name(*dst, *ty)?,
+        reg_name(*lhs, *ty)?,
+        reg_name(*rhs, *ty)?
+    )?;
+    Ok(true)
+}
+
 fn emit_function(
     w: &mut dyn Write,
     function: &AsmFunction,
@@ -2897,6 +2976,40 @@ fn emit_function(
     let instructions = &function.instructions;
     let mut index = 0;
     while index < instructions.len() {
+        if emit_register_binary(w, &instructions[index..])? {
+            index += 2;
+            continue;
+        }
+        if let [AsmInstr::AArch64AddPtr(
+            AsmOperand::Reg(base),
+            AsmOperand::Reg(offset),
+            scale,
+            AsmOperand::Reg(Reg::R11),
+        ), AsmInstr::LoadIndirect(ty, Reg::R11, AsmOperand::Reg(dst)), ..] =
+            &instructions[index..]
+        {
+            let width = match ty {
+                AsmType::Byte => 1,
+                AsmType::Word => 2,
+                AsmType::Longword => 4,
+                AsmType::Quadword => 8,
+                _ => 0,
+            };
+            if width != 0 && (*scale == 1 || *scale == width) {
+                let shift = scale.trailing_zeros();
+                writeln!(
+                    w,
+                    "\t{} {}, [{}, {}, lsl #{}]",
+                    load_mnemonic(*ty),
+                    reg_name(*dst, *ty)?,
+                    reg_name(*base, AsmType::Quadword)?,
+                    reg_name(*offset, AsmType::Quadword)?,
+                    shift
+                )?;
+                index += 2;
+                continue;
+            }
+        }
         if let (
             AsmInstr::Cmp(ty @ (AsmType::Longword | AsmType::Quadword), AsmOperand::Imm(0), value),
             Some(AsmInstr::JmpCC(cc @ (CondCode::E | CondCode::NE), label)),

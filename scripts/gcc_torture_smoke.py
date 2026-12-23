@@ -151,6 +151,8 @@ def rnqcc_options_for_test(src: Path) -> list[str]:
 
 def rnqcc_target_for_test(src: Path) -> str | None:
     if src.parent.name == "compile" and src.name in {
+        "asmgoto-3.c",
+        "asmgoto-4.c",
         "pr110386-2.c",
         "pr88423.c",
     }:
@@ -714,7 +716,9 @@ def main() -> int:
                         save_failure_artifact(args.artifact_dir, suite, idx, src, cmd, result)
 
             else:
-                if rnqcc_target_for_test(src):
+                # These dg-do compile tests contain deliberately non-assembling
+                # templates ("%0", "f", "g"). Check compiler output as GCC does.
+                if rnqcc_target_for_test(src) or src.name in {"920520-1.c", "920521-1.c"}:
                     out = tmpdir / f"{stem}.s"
                     cmd = [*common, "-S", str(compile_src), "-o", str(out)]
                 else:

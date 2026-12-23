@@ -6086,6 +6086,37 @@ fn sizeof_expression_types_follow_casts_and_integer_promotions() {
 }
 
 #[test]
+fn pointer_to_incomplete_array_accepts_matching_elements_and_checks_bounds() {
+    let source = r#"
+        struct T { int n; };
+        int main(void) {
+            struct T a[8] = {{7}};
+            struct T (*unknown)[] = &a;
+            struct T (*known)[8] = unknown;
+            return (*known)[0].n != 7;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("incomplete-pointee", source, &["--optimize"]),
+        Some(0)
+    );
+    let file = TempPath::new("mismatched-array-pointee", "c");
+    std::fs::write(
+        file.path(),
+        source.replace("(*known)[8] = unknown", "(*known)[4] = &a"),
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["-S", "-o", "-"])
+        .arg(file.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = stderr(output);
+    assert!(message.contains("incompatible types"), "{message}");
+}
+
+#[test]
 fn compiles_sizeof_incomplete_extern_array_redeclaration() {
     let src = temp_file("sizeof-incomplete-extern-array-redeclaration", "c");
     std::fs::write(
@@ -14551,6 +14582,30 @@ fn compiles_flexible_array_member_layout() {
 }
 
 #[test]
+fn static_flexible_array_preserves_braced_members_and_zero_sentinel() {
+    let source = r#"
+        struct item { const char *name; unsigned value; };
+        struct opts { int count; struct item entries[]; };
+        static struct opts list = { .count = 2, .entries = {
+            { .name = "one", .value = 1 },
+            { .name = "two", .value = 2 },
+            {}
+        }};
+        int main(void) {
+            struct opts *p = (typeof(p))&list;
+            return p->entries[0].value != 1 || p->entries[1].value != 2 ||
+                p->entries[2].name != 0 || p->entries[2].value != 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("flexible-struct-array", source, flags),
+            Some(0)
+        );
+    }
+}
+
+#[test]
 fn rejects_flexible_array_member_initializer() {
     let src = temp_file("flexible-array-member-init", "c");
     std::fs::write(
@@ -18607,20 +18662,22 @@ int main(void) {
     )
     .expect("failed to write source");
 
-    let output = Command::new(rnqcc())
-        .arg("--eliminate-dead-stores")
-        .arg("--Wno-missing-return")
-        .arg("-o")
-        .arg(&exe)
-        .arg(&src)
-        .output()
-        .expect("failed to run rnqcc");
+    for flag in ["--eliminate-dead-stores", "--optimize"] {
+        let output = Command::new(rnqcc())
+            .arg(flag)
+            .arg("--Wno-missing-return")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("failed to run rnqcc");
 
-    assert!(output.status.success(), "{}", stderr(output));
-    let status = Command::new(&exe)
-        .status()
-        .expect("failed to run executable");
-    assert_eq!(status.code(), Some(42));
+        assert!(output.status.success(), "{}", stderr(output));
+        let status = Command::new(&exe)
+            .status()
+            .expect("failed to run executable");
+        assert_eq!(status.code(), Some(42));
+    }
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
@@ -26196,6 +26253,7 @@ fn emits_gnu_extended_inline_asm_for_x86_64() {
              __asm__ __volatile__(\"cpuid\" : \"=a\"(*a), \"=b\"(*b), \"=c\"(*c), \"=d\"(*d) : \"a\"(leaf), \"c\"(0));\n\
          }\n\
          int add(int x, int y) { int z; __asm__(\"movl %1, %0\\n\\taddl %2, %0\" : \"=&r\"(z) : \"r\"(x), \"r\"(y)); return z; }\n\
+         int fixed(void) { int a,b,c,d,s; asm goto(\"\" : \"=a\"(a), \"=d\"(d), \"=c\"(c), \"=b\"(b), \"=S\"(s) : : : label); label: return s; }\n\
          long imm(void) { long r; __asm__(\"movq %1, %0 # %c1 %%\" : \"=r\"(r) : \"i\"(21)); return r; }\n",
     )
     .unwrap();
@@ -26215,10 +26273,180 @@ fn emits_gnu_extended_inline_asm_for_x86_64() {
 }
 
 #[test]
-fn rejects_asm_goto_and_x87_constraints_with_clear_errors() {
+fn packed_enum_layout_and_signedness_follow_enumerator_range() {
+    let source = r#"
+typedef enum __attribute__((__packed__)) { A = 0, B = 255 } Mode;
+enum __attribute__((packed)) Signed { C = -128, D = 127 };
+typedef enum { E = 256 } __attribute__((packed)) Wide;
+struct record { Mode mode; enum Signed s; Wide wide; };
+int main(void) {
+    struct record t = {B, C, E};
+    return sizeof(t) != 4 || t.mode != 255 || t.s != -128 || t.wide != 256;
+}
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("packed-enums", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn typeof_retains_pointee_qualifiers_and_shadowing() {
+    let source = r#"
+        typedef unsigned int word;
+        static volatile word global, *address;
+        _Static_assert(__builtin_types_compatible_p(__typeof(&global), volatile word *), "global");
+        _Static_assert(__builtin_types_compatible_p(__typeof(address), volatile word *), "address");
+        struct row { const char *name; char data[8]; const char **cells; };
+        static inline const char *get_name(struct row const *r) {
+            _Static_assert(__builtin_types_compatible_p(typeof(r->cells[0]), const char *), "indexed field");
+            _Static_assert(__builtin_types_compatible_p(typeof(r->name), const char *), "field");
+            _Static_assert(__builtin_types_compatible_p(typeof(&r->data[3]), const char *), "array");
+            return r->name;
+        }
+        _Static_assert(__builtin_types_compatible_p(typeof(get_name(0)), const char *), "call");
+        static word inline identity(const word *p) {
+            _Static_assert(__builtin_types_compatible_p(__typeof(({const word *q=p; (word *)q;})), word *), "nested");
+            _Static_assert(__builtin_types_compatible_p(__typeof(p), const word *), "parameter");
+            return *p;
+        }
+        int main(void) {
+            static const word obj = 7;
+            const word *p = &obj;
+            _Static_assert(__builtin_types_compatible_p(__typeof(p), const word *), "p");
+            _Static_assert(__builtin_types_compatible_p(__typeof(&obj), const word *), "obj");
+            _Static_assert(!__builtin_types_compatible_p(__typeof(p), volatile word *), "volatile");
+            { word *p = 0;
+              _Static_assert(!__builtin_types_compatible_p(__typeof(p), const word *), "shadow");
+            }
+            return identity(p) != 7;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("typeof-const", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn address_of_pointer_compound_literal_has_mutable_storage() {
+    let source = r#"
+        int main(void) {
+            int x = 7;
+            int **p = &(int *){ &x };
+            if (**p != 7) return 1;
+            *p = 0;
+            void **q = &(void *){ 0 };
+            return *p != 0 || *q != 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("ptr-literal", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn asm_goto_preserves_outputs_on_all_edges() {
+    let template = if cfg!(target_arch = "aarch64") {
+        r#"add %w0, %w0, #3\n\tcbz %w1, %l[yes]\n\tcmp %w1, #2\n\tb.eq %l4"#
+    } else {
+        r#"addl $3, %0\n\ttestl %1, %1\n\tjz %l[yes]\n\tcmpl $2, %1\n\tje %l4"#
+    };
+    let source = r#"
+        int choose(int x) {
+            int a[2] = {4, 0}, i = 0;
+            asm goto("TEMPLATE" : "+r"(a[i++]) : "r"(x) : "cc" : yes, other);
+            return i == 1 ? a[0] : -1;
+        yes: return i == 1 ? a[0] + 1 : -1;
+        other: return i == 1 ? a[0] + 2 : -1;
+        }
+        int main(void) { return choose(0)!=8 || choose(1)!=7 || choose(2)!=9; }
+    "#
+    .replace("TEMPLATE", template);
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("asm-goto", &source, flags), Some(0));
+    }
+}
+
+#[test]
+fn inline_asm_general_register_reads_float_representation() {
+    let source = r#"
+        int main(void) {
+            unsigned a;
+            unsigned long b;
+            asm("MOV32" : "=r"(a) : "r"(1.5f));
+            asm("MOV64" : "=r"(b) : "r"(1.5));
+            return a != 0x3fc00000u || b != 0x3ff8000000000000ul;
+        }
+    "#;
+    let input = if cfg!(target_arch = "aarch64") {
+        source
+            .replace("MOV32", "mov %w0, %w1")
+            .replace("MOV64", "mov %x0, %x1")
+    } else {
+        source
+            .replace("MOV32", "movl %1, %0")
+            .replace("MOV64", "movq %1, %0")
+    };
+    assert_eq!(
+        compile_and_run("asm-fp-bits", &input, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_intervals_join_paths_and_forget_modified_values() {
+    let source = r#"
+        void unreachable_call(void);
+        int test(int x, int flag) {
+            if (x < 4) return 1;
+            if (x <= 3) unreachable_call();
+            int k;
+            if (flag) k = 5; else k = 8;
+            if (k < 5 || k > 8) unreachable_call();
+            if (flag) x = -5;
+            return x < 4 ? k : 0;
+        }
+        int main(void) {
+            return test(9, 1)!=5 || test(0, 1)!=1 || test(4, 0)!=0;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("intervals", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_unsigned_induction_wraps_and_handles_continue() {
+    let source = r#"
+        struct thread_local { unsigned n; };
+        unsigned sum(unsigned n) {
+            unsigned r = 0;
+            for (unsigned i=3; i<n; i+=2) {
+                if (i==7) continue;
+                r += (i*0xf0000003u) ^ i;
+            }
+            return r;
+        }
+        int main(void) {
+            struct thread_local t = { 16 };
+            unsigned expected = 0;
+            for (int j=15; j>=3; j-=2)
+                if (j!=7) expected += ((unsigned)j*0xf0000003u) ^ (unsigned)j;
+            return sum(t.n) != expected || sum(0)!=0;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("scaled-induction", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn rejects_invalid_asm_goto_and_x87_constraints_with_clear_errors() {
     for (source, needle) in [
         (
-            "void f(void) { asm goto(\"jmp %l0\" : : : : out); out:; }",
+            "void f(void) { asm goto(\"jmp %l0\" : : : : ); out:; }",
             "asm goto",
         ),
         (
@@ -29884,8 +30112,8 @@ int getneg(int *p) { return p[-2]; }
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-    assert!(asm.contains("\tadd x9, x9, #12"), "{asm}");
-    assert!(asm.contains("\tsub x9, x9, #8"), "{asm}");
+    assert!(asm.contains("\tadd x10, x9, #12"), "{asm}");
+    assert!(asm.contains("\tsub x10, x9, #8"), "{asm}");
     assert!(!asm.contains("\tmul "), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -37545,7 +37773,7 @@ fn gnu_cleanup_attribute_runs_at_scope_exit_return_break_and_continue() {
              log_sum = 0; log_count = 0;\n\
              r = f(2);\n\
              if (r != 8 || log_sum != 34521 || log_count != 5) return 2;\n\
-             { int d __attribute__((cleanup(note))) = 9; }\n\
+             { int d __attribute__((cleanup(note))) = ({ long inner = 8; (int)inner + 1; }); }\n\
              return log_sum == 345219 ? 0 : 3;\n\
          }\n",
     )
@@ -38820,6 +39048,31 @@ fn inline_linkage_follows_selected_c_standard() {
     assert_eq!(Command::new(exe.path()).status().unwrap().code(), Some(0));
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_pair_compare_exchange_updates_both_halves_and_expected() {
+    let source = r#"
+typedef unsigned __int128 U;
+static U cell __attribute__((aligned(16)));
+int cas(U *p, U *old, U val) {
+    return __atomic_compare_exchange_n(p,old,val,0,5,5);
+}
+int main(void) {
+    U a = ((U)17 << 64) | 11, b = ((U)29 << 64) | 13;
+    U old = 0;
+    if (!cas(&cell, &old, a) || cell != a || old != 0) return 1;
+    old = 11;
+    if (cas(&cell, &old, b) || cell != a || old != a) return 2;
+    if (!cas(&cell, &old, b) || cell != b || old != a) return 3;
+    old = b + 1;
+    return cas(&cell, &old, a) || old != b || cell != b;
+}
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("atomic-pair", source, flags), Some(0));
+    }
+}
+
 #[test]
 fn generic_atomic_builtins_exchange_scalar_and_pointer_values() {
     let src = TempPath::new("generic-atomics", "c");
@@ -39560,4 +39813,21 @@ fn gnu_inline_wrapper_of_a_library_function_does_not_call_itself() {
     for flags in [&[][..], &["--optimize"][..]] {
         assert_eq!(compile_and_run("library-wrapper", source, flags), Some(0));
     }
+}
+
+#[test]
+fn quiet_make_cc_environment_recognizes_the_compiler_after_status_command() {
+    let src = TempPath::new("quiet-cc", "c");
+    let obj = TempPath::new("quiet-cc", "o");
+    std::fs::write(src.path(), "int test(void) { return 1; }").unwrap();
+    let output = Command::new(rnqcc())
+        .env("CC", format!("@printf 'CC %s' test.o; {}", rnqcc()))
+        .arg("-c")
+        .arg(src.path())
+        .arg("-o")
+        .arg(obj.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(obj.path().is_file());
 }

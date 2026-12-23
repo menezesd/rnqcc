@@ -668,7 +668,8 @@ pub fn lower_inline_asm(
             _ => return None,
         })
     };
-    // Fixed registers first (outputs, then inputs), then the general pool.
+    // Reserve fixed operands before choosing general registers, including
+    // the scratch register used to preserve RBX for a b constraint.
     let mut fixed_owners: Vec<(Reg, bool, bool)> = Vec::new();
     for pass_specific in [true, false] {
         for (index, operand) in asm.operands.iter().enumerate() {
@@ -679,7 +680,7 @@ pub fn lower_inline_asm(
             let arg = match operand.kind {
                 TackyAsmOperandKind::Reg {
                     specific: Some(letter),
-                } if pass_specific => {
+                } if pass_specific == (letter != 'b') => {
                     let ty = types[index].unwrap_or(AsmType::Quadword);
                     if letter == 'b' {
                         InlineAsmArg::X86Rbx {

@@ -130,7 +130,7 @@ struct TypedefInfo {
 
 #[derive(Debug, Clone, Default)]
 struct CompatTypeMeta {
-    pointee_qualified: bool,
+    pointee_qualifiers: u8,
     long_double: bool,
     enum_typedef: Option<String>,
 }
@@ -159,8 +159,11 @@ pub struct Parser {
     /// Full type from the last typedef used as a type specifier
     last_typedef_full_type: Option<FullType>,
     /// Scoped enum constant table: maps constant names to their integer values.
+    enum_types: Vec<std::collections::HashMap<String, CType>>,
     enum_scopes: Vec<std::collections::HashMap<String, i64>>,
     /// Scoped object table for parser-time typeof(expr) support.
+    member_qualifiers: std::collections::HashMap<String, std::collections::HashMap<String, u8>>,
+    base_qualifier_scopes: Vec<std::collections::HashMap<String, u8>>,
     value_scopes: Vec<std::collections::HashMap<String, FullType>>,
     /// Types of the variable-length arrays declared in each scope, which are
     /// lowered to pointers to their storage.
@@ -196,6 +199,7 @@ pub struct Parser {
     /// True when a GNU `gnu_inline` attribute applies to the current top-level declaration.
     pending_gnu_inline: bool,
     /// Old-style (K&R) `float` parameters, which arrive promoted to `double`.
+    pending_param_qualifiers: std::collections::HashMap<String, u8>,
     pending_kr_float_params: Vec<String>,
     /// True while parsing a C23 `constexpr` declaration.
     pending_constexpr: bool,
@@ -255,6 +259,10 @@ impl Parser {
     ) -> ParseResult<Option<StorageClass>> {
         loop {
             match self.peek() {
+                Some(Token::KWInline) => {
+                    self.pending_inline = true;
+                    self.advance()?;
+                }
                 Some(Token::KWStatic) if sc.as_ref().is_none_or(StorageClass::is_thread_local) => {
                     self.advance()?;
                     sc = Some(match sc {
@@ -352,7 +360,10 @@ impl Parser {
             pending_struct_decls: Vec::new(),
             struct_defs: IndexMap::new(),
             last_typedef_full_type: None,
+            enum_types: vec![Default::default()],
             enum_scopes: vec![std::collections::HashMap::new()],
+            member_qualifiers: Default::default(),
+            base_qualifier_scopes: vec![std::collections::HashMap::new()],
             value_scopes: vec![std::collections::HashMap::new()],
             vla_scopes: vec![std::collections::HashMap::new()],
             function_alignments: std::collections::HashMap::new(),
@@ -371,6 +382,7 @@ impl Parser {
             pending_symbol_attributes: Vec::new(),
             pending_gnu_inline: false,
             gnu_inline_mode: false,
+            pending_param_qualifiers: std::collections::HashMap::new(),
             pending_kr_float_params: Vec::new(),
             pending_constexpr: false,
             init_function_names: std::collections::HashSet::new(),
@@ -394,14 +406,19 @@ impl Parser {
 
     fn push_typedef_scope(&mut self) {
         self.typedef_scopes.push(std::collections::HashMap::new());
+        self.enum_types.push(Default::default());
         self.enum_scopes.push(std::collections::HashMap::new());
+        self.base_qualifier_scopes
+            .push(std::collections::HashMap::new());
         self.value_scopes.push(std::collections::HashMap::new());
         self.vla_scopes.push(std::collections::HashMap::new());
     }
 
     fn pop_typedef_scope(&mut self) {
         self.typedef_scopes.pop();
+        self.enum_types.pop();
         self.enum_scopes.pop();
+        self.base_qualifier_scopes.pop();
         self.value_scopes.pop();
         self.vla_scopes.pop();
     }
@@ -560,7 +577,11 @@ impl Parser {
         if ctype == CType::Void && array_dims.is_none() && !is_extern_void_symbol {
             return Err(self.format_error("cannot declare variable with void type"));
         }
+        // A statement expression in the initializer can declare its own variables.
+        let cleanup = self.pending_cleanup.take();
         let init = if self.eat(&Token::Assign) {
+            // The declarator is in scope in its own initializer (e.g. typeof(*p)).
+            self.add_value_type(name.clone(), full_type.clone())?;
             if self.at(&Token::OpenBrace) {
                 Some(self.parse_array_init()?)
             } else {
@@ -626,7 +647,7 @@ impl Parser {
                 storage_class: sc,
                 alignment,
                 alias: self.pending_alias.take(),
-                cleanup: self.pending_cleanup.take(),
+                cleanup,
             });
         }
         let var_type = if array_dims.is_some() {
@@ -652,7 +673,7 @@ impl Parser {
             storage_class: sc,
             alignment,
             alias: self.pending_alias.take(),
-            cleanup: self.pending_cleanup.take(),
+            cleanup,
         })
     }
 
@@ -662,6 +683,7 @@ impl Parser {
         sc: Option<StorageClass>,
         alignment: Option<std::num::NonZeroUsize>,
     ) -> ParseResult<VarDeclaration> {
+        let cleanup = self.pending_cleanup.take();
         self.expect_token(Token::Assign)?;
         let init = if self.at(&Token::OpenBrace) {
             return Err(self.format_error("__auto_type requires an expression initializer"));
@@ -686,7 +708,7 @@ impl Parser {
             storage_class: sc,
             alignment,
             alias: None,
-            cleanup: None,
+            cleanup,
         })
     }
 
@@ -1786,22 +1808,104 @@ impl Parser {
         }
     }
 
-    fn is_type_qualifier_token(token: &Token) -> bool {
-        matches!(
-            token,
-            Token::KWConst | Token::KWVolatile | Token::KWRestrict | Token::KWAtomic
-        )
+    fn qualifier_mask(tokens: &[Token]) -> u8 {
+        let mut depth = 0;
+        let mut mask = 0;
+        for token in tokens {
+            match token {
+                Token::OpenParen | Token::OpenBrace => depth += 1,
+                Token::CloseParen | Token::CloseBrace => depth -= 1,
+                _ if depth != 0 => continue,
+                Token::Star => break,
+                Token::KWConst => mask |= 1,
+                Token::KWVolatile => mask |= 2,
+                Token::KWRestrict => mask |= 4,
+                Token::KWAtomic => mask |= 8,
+                _ => {}
+            }
+        }
+        mask
+    }
+
+    fn remember_base_qualifiers(&mut self, name: &str, mask: u8) {
+        if mask != 0 {
+            if let Some(scope) = self.base_qualifier_scopes.last_mut() {
+                scope.insert(name.to_owned(), mask);
+            }
+        }
+    }
+
+    fn base_qualifiers(&self, name: &str) -> u8 {
+        self.value_scopes
+            .iter()
+            .rposition(|scope| scope.contains_key(name))
+            .and_then(|index| self.base_qualifier_scopes.get(index)?.get(name))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn compat_type_meta(&self, full_type: &FullType, tokens: &[Token]) -> CompatTypeMeta {
-        let first_star = tokens
-            .iter()
-            .position(|token| matches!(token, Token::Star))
-            .unwrap_or(tokens.len());
-        let pointee_qualified = matches!(full_type, FullType::Pointer(_))
-            && tokens[..first_star]
-                .iter()
-                .any(Self::is_type_qualifier_token);
+        // typeof preserves the pointed-to qualifiers even though the backend
+        // FullType intentionally erases them. Respect ordinary value shadowing.
+        let pointee_qualifiers = match tokens {
+            _ if !full_type.is_pointer() => 0,
+            [Token::KWTypeOfUnqual, ..] => 0,
+            [Token::KWTypeOf, Token::OpenParen, Token::Identifier(name), Token::OpenParen, .., Token::CloseParen, Token::CloseParen]
+                if matches!(
+                    self.lookup_value_type(name),
+                    Some(FullType::Function { .. })
+                ) =>
+            {
+                self.base_qualifiers(name)
+            }
+            [Token::KWTypeOf, Token::OpenParen, Token::Identifier(name), op @ (Token::Arrow | Token::Dot), Token::Identifier(field), Token::CloseParen]
+            | [Token::KWTypeOf, Token::OpenParen, Token::Identifier(name), op @ (Token::Arrow | Token::Dot), Token::Identifier(field), Token::OpenBracket, .., Token::CloseBracket, Token::CloseParen] =>
+            {
+                let base = match (op, self.lookup_value_type(name)) {
+                    (Token::Arrow, Some(FullType::Pointer(t))) => Some(*t),
+                    (Token::Dot, t) => t,
+                    _ => None,
+                };
+                if let Some(FullType::Struct(tag)) = base {
+                    self.member_qualifiers
+                        .get(&tag)
+                        .and_then(|m| m.get(field))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
+            }
+            // Access through a qualified struct also qualifies its array
+            // elements. A pointer member instead points to an independent object.
+            [Token::KWTypeOf, Token::OpenParen, Token::Ampersand, Token::Identifier(name), Token::Arrow, Token::Identifier(field), Token::OpenBracket, .., Token::CloseBracket, Token::CloseParen] => {
+                match self.lookup_value_type(name) {
+                    Some(FullType::Pointer(base))
+                        if matches!(
+                            self.member_expression_type(&base, field),
+                            Ok(FullType::Array { .. })
+                        ) =>
+                    {
+                        self.base_qualifiers(name)
+                    }
+                    _ => 0,
+                }
+            }
+            [Token::KWTypeOf, Token::OpenParen, Token::Ampersand, Token::Identifier(name), Token::CloseParen]
+                if self
+                    .lookup_value_type(name)
+                    .is_some_and(|t| !t.is_pointer()) =>
+            {
+                self.base_qualifiers(name)
+            }
+            [Token::KWTypeOf, Token::OpenParen, Token::Identifier(name), Token::CloseParen] => {
+                self.base_qualifiers(name)
+            }
+            [Token::KWTypeOf, Token::OpenParen, inner @ .., Token::CloseParen] => {
+                Self::qualifier_mask(inner)
+            }
+            _ => Self::qualifier_mask(tokens),
+        };
         let long_double = tokens
             .windows(2)
             .any(|pair| matches!(pair, [Token::KWLong, Token::KWDouble]));
@@ -1818,18 +1922,15 @@ impl Parser {
             _ => None,
         };
 
-        let pointee_qualified =
-            pointee_qualified && !matches!(tokens.first(), Some(Token::KWTypeOfUnqual));
-
         CompatTypeMeta {
-            pointee_qualified,
+            pointee_qualifiers,
             long_double,
             enum_typedef,
         }
     }
 
     fn gnu_type_meta_compatible(left: &CompatTypeMeta, right: &CompatTypeMeta) -> bool {
-        left.pointee_qualified == right.pointee_qualified
+        left.pointee_qualifiers == right.pointee_qualifiers
             && left.long_double == right.long_double
             && match (&left.enum_typedef, &right.enum_typedef) {
                 (Some(left), Some(right)) => left == right,
@@ -2546,9 +2647,60 @@ impl Parser {
         Ok(vla_length(id))
     }
 
-    /// Parse enum body: { A, B = 5, C }
-    /// Records constants in the enum scope and returns CType::Int.
-    fn parse_enum_body(&mut self) -> ParseResult<()> {
+    fn parse_enum_specifier(&mut self) -> ParseResult<CType> {
+        self.expect_token(Token::KWEnum)?;
+        let packed = self.eat(&Token::AttributePacked);
+        let tag = if matches!(self.peek(), Some(Token::Identifier(_))) {
+            Some(self.parse_identifier()?)
+        } else {
+            None
+        };
+        let fixed = self.parse_enum_fixed_underlying_type()?;
+        let ty = if self.at(&Token::OpenBrace) {
+            let (lo, hi) = self.parse_enum_body()?;
+            let packed = self.eat(&Token::AttributePacked) || packed;
+            let ty = fixed.unwrap_or_else(|| {
+                if !packed {
+                    CType::Int
+                } else if lo >= 0 {
+                    match hi {
+                        0..=255 => CType::UChar,
+                        256..=65535 => CType::UShort,
+                        65536..=4294967295 => CType::UInt,
+                        _ => CType::ULong,
+                    }
+                } else if i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok() {
+                    CType::SChar
+                } else if i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok() {
+                    CType::Short
+                } else if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() {
+                    CType::Int
+                } else {
+                    CType::Long
+                }
+            });
+            if let (Some(tag), Some(scope)) = (tag, self.enum_types.last_mut()) {
+                scope.insert(tag, ty);
+            }
+            ty
+        } else {
+            fixed
+                .or_else(|| {
+                    tag.and_then(|tag| {
+                        self.enum_types
+                            .iter()
+                            .rev()
+                            .find_map(|s| s.get(&tag).copied())
+                    })
+                })
+                .unwrap_or(CType::Int)
+        };
+        self.last_type_was_enum = true;
+        Ok(ty)
+    }
+
+    fn parse_enum_body(&mut self) -> ParseResult<(i64, i64)> {
+        let (mut lo, mut hi) = (0, 0);
         self.expect_token(Token::OpenBrace)?;
         let mut next_val: i64 = 0;
         loop {
@@ -2569,12 +2721,15 @@ impl Parser {
             }
             self.consume_declarator_qualifiers()?;
             self.add_enum_constant(name, next_val)?;
-            next_val += 1;
+            lo = lo.min(next_val);
+            hi = hi.max(next_val);
+            next_val = next_val.wrapping_add(1);
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
-        self.expect_token(Token::CloseBrace)
+        self.expect_token(Token::CloseBrace)?;
+        Ok((lo, hi))
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -3049,20 +3204,8 @@ impl Parser {
                 let ct_ft = self.parse_struct_type_specifier()?;
                 return Ok((sc, ct_ft.0));
             }
-            // Check for enum
             if self.at(&Token::KWEnum) {
-                self.advance()?;
-                // Optional tag name
-                if let Some(Token::Identifier(_)) = self.peek() {
-                    self.advance()?; // consume tag (we don't track enum tags)
-                }
-                let underlying = self.parse_enum_fixed_underlying_type()?;
-                // Optional body
-                if self.at(&Token::OpenBrace) {
-                    self.parse_enum_body()?;
-                }
-                self.last_type_was_enum = true;
-                return Ok((sc, underlying.unwrap_or(CType::Int)));
+                return Ok((sc, self.parse_enum_specifier()?));
             }
             // Check for typedef name
             if let Some(Token::Identifier(name)) = self.peek() {
@@ -3349,16 +3492,7 @@ impl Parser {
             return Ok(CType::Bool);
         }
         if self.at(&Token::KWEnum) {
-            self.advance()?;
-            if let Some(Token::Identifier(_)) = self.peek() {
-                self.advance()?;
-            }
-            let underlying = self.parse_enum_fixed_underlying_type()?;
-            if self.at(&Token::OpenBrace) {
-                self.parse_enum_body()?;
-            }
-            self.last_type_was_enum = true;
-            return Ok(underlying.unwrap_or(CType::Int));
+            return self.parse_enum_specifier();
         }
         // Check for typedef name before parsing int/long/etc.
         if let Some(Token::Identifier(name)) = self.peek() {
@@ -4727,14 +4861,17 @@ mod tests {
     #[test]
     fn parse_struct_members_accepts_missing_final_member_semicolon() -> Result<(), String> {
         let mut parser = parser_source("{ int x }")?;
-        parser.parse_struct_members()?;
+        parser.parse_struct_members("test")?;
         Ok(())
     }
 
     #[test]
     fn parse_struct_members_reports_missing_close_brace() -> Result<(), String> {
         let mut parser = parser_source("{ int x;")?;
-        let err = require_err(parser.parse_struct_members(), "struct members should fail")?;
+        let err = require_err(
+            parser.parse_struct_members("test"),
+            "struct members should fail",
+        )?;
         assert!(err.contains("expected CloseBrace"), "{err}");
         Ok(())
     }

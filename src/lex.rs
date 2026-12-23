@@ -1451,8 +1451,12 @@ impl Lexer {
                     let asm_end = self.pos.saturating_sub(1);
                     let text: String = self.chars[asm_start..asm_end].iter().collect();
                     let (nonempty_template, extended) = Self::asm_template_properties(&text);
-                    if asm_goto && nonempty_template {
-                        return Err("unsupported inline assembly: asm goto".to_string());
+                    if asm_goto {
+                        self.pos = open_paren;
+                        return Ok(Token::AsmStatement {
+                            volatile: asm_volatile,
+                            goto: true,
+                        });
                     }
                     if let Some(tokens) = Self::asm_x87_math_tokens(&text) {
                         let mut tokens = VecDeque::from(tokens);
@@ -2050,6 +2054,23 @@ impl Lexer {
                 }
             };
 
+            // In pre-C23 code, thread_local can be a tag (e.g. Git's
+            // struct thread_local). A storage specifier cannot appear here.
+            let tok = if tok == Token::KWThreadLocal
+                && matches!(
+                    tokens.last().map(|t| &t.token),
+                    Some(Token::KWStruct | Token::KWUnion | Token::KWEnum)
+                )
+                && self.chars[start..self.pos]
+                    .iter()
+                    .copied()
+                    .eq("thread_local".chars())
+            {
+                Token::Identifier("thread_local".into())
+            } else {
+                tok
+            };
+
             // Filter out ignored annotations and extensions.
             if tok != Token::Skip {
                 self.at_statement_start = matches!(
@@ -2330,9 +2351,10 @@ mod tests {
                 "{source}"
             );
         }
-        let error = lex("void f(void) { asm goto(\"b %l0\" : : : : label); label:; }")
-            .expect_err("asm goto was accepted");
-        assert!(error.contains("unsupported"), "{error}");
+        let tokens = lex(r#"void f(void) { asm goto("b %l0" : : : : label); label:; }"#)?;
+        assert!(tokens
+            .iter()
+            .any(|t| matches!(t, Token::AsmStatement { goto: true, .. })));
         let tokens = lex(
             "extern int renamed(void) asm(\"_renamed\"); void f(void) { asm(\"\" ::: \"memory\"); }",
         )?;

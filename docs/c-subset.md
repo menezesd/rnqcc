@@ -89,9 +89,14 @@ assembly/linking.
   constraints, register clobbers (callee-saved ones are saved around the
   template), and template modifiers such as `%w0`, `%x1`, `%k0`, `%b0`, `%c0`,
   `%[name]`, `%=`, and `{att|intel}` alternatives. The optimizer treats an asm
-  statement like a call. `asm goto` and x87 stack constraints (`t`, `u`, `f`)
-  are rejected with a diagnostic; empty-template asm is still accepted as a
-  no-op compatibility barrier, and a few x87 idioms keep their C lowering.
+  statement like a call. `asm goto` supports numbered and named destinations
+  (`%l0`, `%l[label]`) and commits outputs on both branches and fallthrough.
+  Lowering uses one extra integer register to distinguish exits. General
+  register inputs preserve the bits of `float` and `double` values.
+  Most x87 stack constraints (`t`, `u`, `f`) are rejected. A few x87 idioms
+  keep their C lowering.
+- GNU packed enums select the smallest supported integer width that covers
+  their enumerators. Explicit fixed underlying types take precedence.
 - GNU statement expressions of the form `({ ... expr; })` are supported for
   scalar and aggregate-side-effect macros; the value is the final expression
   statement, or `void` when the block does not end in an expression statement.
@@ -281,9 +286,20 @@ assembly/linking.
   widths, cast/assignment truncation and sign extension, TACKY value metadata,
   static initializer handling, and backend lowering for non-native widths.
 - AArch64 code generation register-allocates 32/64-bit integer and pointer values
-  in x0-x6 only; floating-point, byte/halfword, wide-integer and aggregate values
-  and anything live across a call stay in stack slots. `RNQCC_AARCH64_REGALLOC=0`
+  in x0-x6. Scalar leaf functions can also use x7, x12 and x13 when their
+  instructions leave these registers free. Floating-point, byte/halfword,
+  wide-integer and aggregate values and values live across calls stay in
+  stack slots. `RNQCC_AARCH64_REGALLOC=0`
   disables allocation and `=temps` restricts it to compiler temporaries.
+
+## Optimization coverage
+
+With `--optimize`, integer comparisons on direct branches refine the ranges
+of local `int` and `unsigned int` values. Control-flow joins combine ranges.
+Back edges discard incoming facts. The pass skips nonlocal jumps, inline
+assembly and computed gotos. Loop optimizations can move invariant unsigned
+products into a preheader and replace a constant multiple of an unsigned
+induction variable with repeated addition in single-latch loops.
 
 ## Real Project Compatibility Work
 
@@ -304,3 +320,8 @@ Known failures and skips are tracked separately in
 `tests/fixtures/gcc_torture_expected_failures.txt` and
 `tests/fixtures/gcc_torture_expected_skips.txt`; both fixtures should shrink as
 the compiler and internal preprocessor improve.
+
+The runner targets x86-64 for the fixed-register `asmgoto-3.c` and
+`asmgoto-4.c` tests. For `920520-1.c` and `920521-1.c`, it stops after
+assembly generation to match GCC's `dg-do compile` directive. Those tests
+intentionally use templates that are invalid assembler instructions.

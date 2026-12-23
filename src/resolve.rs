@@ -1220,7 +1220,7 @@ impl ExpressionFacts for HashMap<String, FunctionSignature> {
     }
 }
 
-fn eval_integer_constant_exp(exp: &Exp) -> Option<i64> {
+pub(crate) fn eval_integer_constant_exp(exp: &Exp) -> Option<i64> {
     eval_integer_constant_value(exp).and_then(|constant| i64::try_from(constant.value).ok())
 }
 
@@ -1561,6 +1561,9 @@ fn integer_constant_exp_from_value(value: IntegerConstantValue) -> Option<Exp> {
 
 fn eval_integer_constant_value(exp: &Exp) -> Option<IntegerConstantValue> {
     match exp {
+        Exp::FunctionCall(name, _) if name == "__builtin_constant_p" => {
+            Some(IntegerConstantValue::new(0, CType::Int))
+        }
         Exp::Constant(c) => Some(IntegerConstantValue::new(*c as i128, CType::Int)),
         Exp::LongConstant(c) => Some(IntegerConstantValue::new(*c as i128, CType::Long)),
         Exp::UIntConstant(c) => Some(IntegerConstantValue::new(*c as u64 as i128, CType::UInt)),

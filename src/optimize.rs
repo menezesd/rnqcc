@@ -7,6 +7,7 @@ mod inline;
 pub(crate) mod instr_utils;
 mod ipcp;
 mod licm;
+pub(crate) mod source;
 mod unreachable;
 use self::constant_folding::constant_folding;
 use self::cse::{common_subexpression_elimination, cse_copy_from_offset};

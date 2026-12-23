@@ -7,7 +7,7 @@ use super::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 struct InlineCandidate {
     params: Vec<String>,
     body: Vec<TackyInstr>,
-    return_value: TackyVal,
+    return_value: Option<TackyVal>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,10 +112,7 @@ fn inline_candidate(
     static_vars: &HashSet<String>,
 ) -> Option<InlineCandidate> {
     if func.global
-        || matches!(
-            func.return_type,
-            CType::Void | CType::Struct | CType::LongDouble
-        )
+        || matches!(func.return_type, CType::Struct | CType::LongDouble)
         || !func.stack_params.is_empty()
         || !func.memory_param_blocks.is_empty()
         || !func.struct_param_groups.is_empty()
@@ -167,6 +164,18 @@ fn inline_candidate(
             return None;
         }
     }
+    // Label addresses must refer to a label in this expansion. In
+    // particular, don't clone a reference to another function's label.
+    for instr in &body {
+        if let TackyInstr::LoadLabelAddress(label, _) = instr {
+            if !body
+                .iter()
+                .any(|i| matches!(i, TackyInstr::Label(l) if l == label))
+            {
+                return None;
+            }
+        }
+    }
     if let TackyVal::Var(name) = &return_value {
         if !static_vars.contains(name) && !symbols.contains_key(name) {
             return None;
@@ -176,7 +185,7 @@ fn inline_candidate(
     Some(InlineCandidate {
         params: func.params.clone(),
         body,
-        return_value,
+        return_value: (func.return_type != CType::Void).then_some(return_value),
     })
 }
 
@@ -198,6 +207,12 @@ fn is_inline_safe_instr(instr: &TackyInstr) -> bool {
             | TackyInstr::UIntToFloat { .. }
             | TackyInstr::FloatToDouble { .. }
             | TackyInstr::DoubleToFloat { .. }
+            | TackyInstr::Store { .. }
+            | TackyInstr::Label(_)
+            | TackyInstr::LoadLabelAddress(_, _)
+            | TackyInstr::Jump(_)
+            | TackyInstr::JumpIfZero(_, _)
+            | TackyInstr::JumpIfNotZero(_, _)
             | TackyInstr::AddPtr { .. }
             | TackyInstr::Binary { .. }
     )
@@ -244,10 +259,12 @@ fn inline_call_instr(
     let TackyVal::Var(dst_name) = dst else {
         return None;
     };
-    if matches!(
-        symbols.get(dst_name),
-        Some(CType::Void | CType::Struct | CType::LongDouble)
-    ) {
+    if candidate.return_value.is_some()
+        && matches!(
+            symbols.get(dst_name),
+            Some(CType::Void | CType::Struct | CType::LongDouble)
+        )
+    {
         return None;
     }
 
@@ -271,15 +288,21 @@ fn inline_call_instr(
     for instr in &candidate.body {
         rewritten.push(rename_inline_instr(instr, &mut expansion));
     }
-    rewritten.push(TackyInstr::Copy {
-        src: rename_inline_val(&candidate.return_value, &mut expansion),
-        dst: dst.clone(),
-    });
+    if let Some(value) = &candidate.return_value {
+        rewritten.push(TackyInstr::Copy {
+            src: rename_inline_val(value, &mut expansion),
+            dst: dst.clone(),
+        });
+    }
     metadata.extend(expansion.metadata);
     Some(rewritten)
 }
 
 impl InlineExpansion<'_> {
+    fn label(&self, original: &str) -> String {
+        format!("inline.{}.{}", self.call_id, original)
+    }
+
     fn rename_var(&mut self, name: &str) -> String {
         if self.static_vars.contains(name) {
             return name.to_string();
@@ -308,6 +331,21 @@ fn rename_inline_val(val: &TackyVal, expansion: &mut InlineExpansion<'_>) -> Tac
 
 fn rename_inline_instr(instr: &TackyInstr, expansion: &mut InlineExpansion<'_>) -> TackyInstr {
     match instr {
+        TackyInstr::Label(label) => TackyInstr::Label(expansion.label(label)),
+        TackyInstr::Jump(label) => TackyInstr::Jump(expansion.label(label)),
+        TackyInstr::JumpIfZero(v, label) => {
+            TackyInstr::JumpIfZero(rename_inline_val(v, expansion), expansion.label(label))
+        }
+        TackyInstr::JumpIfNotZero(v, label) => {
+            TackyInstr::JumpIfNotZero(rename_inline_val(v, expansion), expansion.label(label))
+        }
+        TackyInstr::LoadLabelAddress(label, dst) => {
+            TackyInstr::LoadLabelAddress(expansion.label(label), rename_inline_val(dst, expansion))
+        }
+        TackyInstr::Store { src, dst_ptr } => TackyInstr::Store {
+            src: rename_inline_val(src, expansion),
+            dst_ptr: rename_inline_val(dst_ptr, expansion),
+        },
         TackyInstr::Copy { src, dst } => TackyInstr::Copy {
             src: rename_inline_val(src, expansion),
             dst: rename_inline_val(dst, expansion),

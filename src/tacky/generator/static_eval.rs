@@ -388,6 +388,9 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
         Exp::DoubleConstant(d) | Exp::LongDoubleConstant(d) => {
             Some(static_integer_constant(d.to_bits() as i64, true, false))
         }
+        Exp::FunctionCall(name, _) if name == "__builtin_constant_p" => {
+            Some(static_integer_constant(0, false, false))
+        }
         Exp::FunctionCall(name, args) => static_floating_builtin(name, args)
             .map(|value| static_integer_constant(value.to_bits() as i64, true, false)),
         Exp::Var(name) => static_const_values.get(name).map(|value| {

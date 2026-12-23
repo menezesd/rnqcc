@@ -1470,13 +1470,7 @@ impl TackyGen {
                     let member_offset = base_offset
                         .checked_add(mem.offset)
                         .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                    builder.put_bit_field(
-                        member_offset,
-                        mem.member_type,
-                        converted,
-                        mem.bit_offset,
-                        width,
-                    )?;
+                    builder.put_bit_field(member_offset, mem, converted, width)?;
                     return Ok(());
                 }
             }
@@ -1842,13 +1836,7 @@ impl TackyGen {
                         let member_offset = base_offset
                             .checked_add(member.offset)
                             .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                        builder.put_bit_field(
-                            member_offset,
-                            member.member_type,
-                            converted,
-                            member.bit_offset,
-                            width,
-                        )?;
+                        builder.put_bit_field(member_offset, &member, converted, width)?;
                         continue;
                     }
                     self.put_static_initializer(
@@ -2301,13 +2289,7 @@ impl TackyGen {
                         let member_offset = base_offset
                             .checked_add(mem.offset)
                             .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                        builder.put_bit_field(
-                            member_offset,
-                            mem.member_type,
-                            value.value,
-                            mem.bit_offset,
-                            width,
-                        )?;
+                        builder.put_bit_field(member_offset, mem, value.value, width)?;
                         *index += 1;
                         continue;
                     }

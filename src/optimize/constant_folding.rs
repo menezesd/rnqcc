@@ -1301,6 +1301,15 @@ fn simplify_binary_identity(
                     src: integer_tacky_constant(0, dst_type),
                     dst: dst.clone(),
                 })
+            } else if matches!(op, TackyBinaryOp::ShiftRight)
+                && dst_type.is_signed()
+                && integer_all_ones_val(left, dst_type)
+            {
+                // Arithmetic right shift replicates the sign bit.
+                Some(TackyInstr::Copy {
+                    src: integer_all_ones_constant(dst_type),
+                    dst: dst.clone(),
+                })
             } else if integer_zero_val(right) {
                 copy_identity_val(left, dst, dst_type, types)
             } else {

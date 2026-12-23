@@ -1398,6 +1398,49 @@ impl Parser {
         self.parse_block_with_values(&[])
     }
 
+    // Consecutive labels with no intervening statements share a target.
+    // Reuse the range representation before creating a label and a branch
+    // per value. Nonnegative int literals keep their order under all the
+    // supported integer promotions of the controlling expression.
+    fn extend_case_range(previous: Option<&mut BlockItem>, next: &BlockItem) -> bool {
+        let BlockItem::Statement(Statement::Case {
+            value: Exp::Constant(next),
+            end_value: None,
+            body,
+            ..
+        }) = next
+        else {
+            return false;
+        };
+        if !matches!(body.as_ref(), Statement::Null) {
+            return false;
+        }
+        let Some(BlockItem::Statement(Statement::Case {
+            value: Exp::Constant(first),
+            end_value,
+            body,
+            ..
+        })) = previous
+        else {
+            return false;
+        };
+        let last = match end_value {
+            Some(Exp::Constant(last)) => *last,
+            None => *first,
+            _ => return false,
+        };
+        if !matches!(body.as_ref(), Statement::Null)
+            || *first < 0
+            || *first > last
+            || *next > i32::MAX as i64
+            || last.checked_add(1) != Some(*next)
+        {
+            return false;
+        }
+        *end_value = Some(Exp::Constant(*next));
+        true
+    }
+
     pub(super) fn parse_scoped_block_items(&mut self) -> ParseResult<Block> {
         let mut items = Vec::new();
         while !self.at(&Token::CloseBrace) {
@@ -1414,7 +1457,9 @@ impl Parser {
             for sd in self.pending_struct_decls.drain(..) {
                 items.push(BlockItem::Declaration(Declaration::StructDecl(sd)));
             }
-            items.push(item);
+            if !Self::extend_case_range(items.last_mut(), &item) {
+                items.push(item);
+            }
             // Emit extra items from multi-declarator parsing
             items.append(&mut self.pending_block_items);
         }
@@ -2618,6 +2663,23 @@ impl Parser {
         Ok(left)
     }
 
+    // A type name inside an expression can introduce VLA bounds. Keep them
+    // separate from declarations scheduled before the enclosing statement.
+    fn parse_expression_type_name(&mut self) -> ParseResult<(FullType, Vec<BlockItem>)> {
+        let enclosing = std::mem::take(&mut self.pending_pre_block_items);
+        let ty = self.parse_type_name_full();
+        let bounds = std::mem::replace(&mut self.pending_pre_block_items, enclosing);
+        Ok((ty?, bounds))
+    }
+
+    fn with_type_bounds(&self, bounds: Vec<BlockItem>, value: Exp) -> ParseResult<Exp> {
+        if bounds.is_empty() {
+            return Ok(value);
+        }
+        let ty = self.typeof_expression(&value)?;
+        Ok(Exp::StatementExpr(bounds, Some(Box::new(value)), Some(ty)))
+    }
+
     pub(super) fn parse_unary(&mut self) -> ParseResult<Exp> {
         match self.peek().cloned() {
             Some(Token::Plus) => {
@@ -2689,13 +2751,14 @@ impl Parser {
                     && self.pos + 1 < self.tokens.len()
                     && self.is_type_keyword(&self.tokens[self.pos + 1])
                 {
-                    self.advance()?; // consume '('
-                    let full_type = self.parse_type_name_full()?;
-                    let vla_size = full_type.runtime_size(&self.struct_defs);
+                    self.advance()?;
+                    let (full_type, bounds) = self.parse_expression_type_name()?;
                     self.expect_token(Token::CloseParen)?;
-                    if let Some(size) = vla_size {
-                        return Ok(size);
+                    if let Some(size) = full_type.runtime_size(&self.struct_defs) {
+                        return self.with_type_bounds(bounds, size);
                     }
+                    // Bounds that cannot affect the size (e.g. pointer to
+                    // VLA) may be left unevaluated.
                     if self.at(&Token::OpenBrace) {
                         let _init = self.parse_array_init()?;
                         let ctype = full_type.to_ctype();
@@ -2722,7 +2785,7 @@ impl Parser {
                     && self.is_type_keyword(&self.tokens[self.pos + 1])
                 {
                     self.advance()?;
-                    let full_type = self.parse_type_name_full()?;
+                    let (full_type, _) = self.parse_expression_type_name()?;
                     self.expect_token(Token::CloseParen)?;
                     Ok(Exp::AlignOfType(full_type))
                 } else {
@@ -2745,7 +2808,7 @@ impl Parser {
                     && self.is_type_keyword(&self.tokens[self.pos + 1]) =>
             {
                 self.advance()?; // consume '('
-                let full_type = self.parse_type_name_full()?;
+                let (full_type, bounds) = self.parse_expression_type_name()?;
                 self.expect_token(Token::CloseParen)?;
                 if self.at(&Token::OpenBrace) {
                     // Compound literal: (Type){init}
@@ -2768,7 +2831,10 @@ impl Parser {
                     } else {
                         None
                     };
-                    Ok(Exp::Cast(target_type, cast_ft, Box::new(operand)))
+                    self.with_type_bounds(
+                        bounds,
+                        Exp::Cast(target_type, cast_ft, Box::new(operand)),
+                    )
                 }
             }
             _ => self.parse_postfix(),
@@ -3188,6 +3254,32 @@ impl Parser {
                                     | Exp::LongDoubleConstant(_)
                                     | Exp::StringLiteral(_)
                             );
+                        if !is_constant
+                            && self.optimization_facts.is_some()
+                            && self.current_function_name.is_some()
+                        {
+                            // Retain side-effect-free queries for local propagation and
+                            // specialization of inline wrappers. Never evaluate the operand.
+                            match arg {
+                                Exp::Var(_) => return Ok(Exp::FunctionCall(name, args)),
+                                Exp::Binary(BinaryOp::Add | BinaryOp::Sub, a, b)
+                                    if matches!(a.as_ref(), Exp::Var(_))
+                                        && matches!(b.as_ref(), Exp::Constant(_)) =>
+                                {
+                                    return Ok(Exp::FunctionCall(name, args))
+                                }
+                                Exp::Subscript(base, index) => {
+                                    if let (Exp::StringLiteral(text), Exp::Constant(i)) =
+                                        (base.as_ref(), index.as_ref())
+                                    {
+                                        return Ok(Exp::Constant(i64::from(
+                                            *i >= 0 && *i as usize <= c_string_byte_len(text),
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         return Ok(Exp::Constant(is_constant as i64));
                     }
                     if name == "__builtin_classify_type" {

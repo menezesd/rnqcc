@@ -411,6 +411,7 @@ impl Lexer {
             "weak" => Some(Token::AttributeSymbol(SymbolAttribute::Weak)),
             "used" | "retain" => Some(Token::AttributeSymbol(SymbolAttribute::Used)),
             "gnu_inline" => Some(Token::AttributeGnuInline),
+            "pure" | "const" => Some(Token::AttributeReadOnly),
             _ => None,
         });
         tokens.collect()

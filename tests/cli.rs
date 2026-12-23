@@ -13911,6 +13911,33 @@ int main(void) {
 }
 
 #[test]
+fn adjacent_switch_labels_share_a_range_without_crossing_gaps_or_statements() {
+    let labels: String = (1..=1000).map(|n| format!("case {n}: ")).collect();
+    let source = format!(
+        r#"
+        int test(unsigned long n) {{
+            switch (n) {{
+                {labels} return 1;
+                case 1001: case 1002: return 2;
+                case 1004: case 1005: return 3;
+                default: return 4;
+            }}
+        }}
+        int main(void) {{
+            return test(0) != 4 || test(1) != 1 || test(500) != 1 || test(1000) != 1
+                || test(1001) != 2 || test(1002) != 2 || test(1003) != 4
+                || test(1004) != 3 || test(1005) != 3 || test(~0UL) != 4;
+        }}
+    "#
+    );
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("case-label-range", &source, flags), Some(0));
+    }
+    let asm = assembly_for("case-label-count", &source, "aarch64-linux");
+    assert!(asm.matches("cmp ").count() < 50);
+}
+
+#[test]
 fn compiles_case_labels_with_integer_constant_expressions() {
     let src = temp_file("case-constant-expression", "i");
     let exe = temp_file("case-constant-expression", "bin");
@@ -21739,6 +21766,108 @@ fn internal_cpp_accepts_glued_cli_define_and_undefine_operands() {
     assert!(stdout.contains("int value = 42;"), "{stdout}");
 
     let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn chained_struct_assignment_copies_the_dereferenced_value() {
+    let source = r#"
+        struct item { int value; };
+        struct box { struct item field; };
+        static struct item src = { -21 }, dst;
+        int main(void) {
+            struct item local, *p = &src, *q = &dst;
+            struct box box, *b = &box;
+            *q = local = (*p = *p);
+            if (local.value != -21 || dst.value != -21) return 1;
+            src.value = 42;
+            local = box.field = *p;
+            if (local.value != 42 || box.field.value != 42) return 2;
+            src.value = 99;
+            local = b->field = *p;
+            if (local.value != 99 || box.field.value != 99) return 3;
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("chained-struct-copy", source, flags),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn packed_bit_fields_stay_inside_the_last_byte_of_an_object() {
+    let source = r#"
+        #include <unistd.h>
+        #include <sys/mman.h>
+        struct __attribute__((packed)) small { unsigned x : 24; };
+        struct __attribute__((packed)) mixed { unsigned pad : 1; unsigned x : 32; };
+        union __attribute__((packed)) narrow { signed long x : 39; };
+        int main(void) {
+            long page = sysconf(_SC_PAGESIZE);
+            if (page <= 0) return 1;
+            char *base = mmap(0, page * 2, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (base == MAP_FAILED) return 2;
+            char *end = base + page;
+            if (mprotect(end, page, PROT_NONE)) return 3;
+            struct small *p = (struct small *)(end - sizeof(struct small));
+            p->x = 0xabcdef;
+            if (sizeof *p != 3 || p->x != 0xabcdef) return 4;
+            struct mixed *q = (struct mixed *)(end - sizeof(struct mixed));
+            q->pad = 1;
+            q->x = 0xfedcba98u;
+            if (sizeof *q != 5 || q->x != 0xfedcba98u || !q->pad) return 5;
+            union narrow *r = (union narrow *)(end - sizeof(union narrow));
+            r->x = -12345678901L;
+            if (sizeof *r != 5 || r->x != -12345678901L) return 6;
+            return munmap(base, page * 2);
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("packed-field-end", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn packed_bit_fields_across_word_boundaries_preserve_neighbors() {
+    let source = r#"
+        struct __attribute__((packed)) P {
+            unsigned pad : 4;
+            unsigned long bits : 64;
+            unsigned long tail : 60;
+        };
+        struct __attribute__((packed)) S {
+            unsigned pad : 6;
+            signed long bits : 61;
+            unsigned tail : 5;
+        };
+        static struct P global = { 7, 0xfedcba9876543210UL, 0x123456789abcdefUL };
+        int main(void) {
+            struct P x = { 5, ~0UL, 3 };
+            struct P *p = &x;
+            if (sizeof x != 16 || x.bits != ~0UL || x.pad != 5 || x.tail != 3) return 1;
+            if (p->bits++ != ~0UL || x.bits || x.tail != 3 || x.pad != 5) return 2;
+            x.bits = global.bits;
+            if (p->bits != 0xfedcba9876543210UL || p->tail != 3) return 3;
+            p->bits ^= ~0UL;
+            if (x.bits != 0x0123456789abcdefUL || x.pad != 5 || x.tail != 3) return 4;
+            global.bits = 0;
+            if (global.tail != 0x123456789abcdefUL || global.pad != 7) return 5;
+            struct S y = { 35, -3, 19 };
+            if (sizeof y != 9 || y.bits != -3 || y.pad != 35 || y.tail != 19) return 6;
+            y.bits += 12;
+            if (y.bits != 9 || y.pad != 35 || y.tail != 19) return 7;
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("packed-wide-fields", source, flags),
+            Some(0)
+        );
+    }
 }
 
 #[test]
@@ -31163,6 +31292,265 @@ int getneg(int *p) { return p[-2]; }
 }
 
 #[test]
+fn optimized_comparisons_respect_types_ranges_and_side_effects() {
+    let source = r#"
+        void impossible(void);
+        void check(int x, int y) {
+            if ((x <= y) && (y < x)) impossible();
+            if (!((x < y) || (x >= y))) impossible();
+            if (!(x <= 0 || (unsigned long)(unsigned)(x - 1) < 4294967295U))
+                impossible();
+        }
+        int not_always(int x) {
+            return x < 0 || (unsigned)(x - 1) < 4294967295U;
+        }
+        int ordered(double x, double y) { return x < y || x >= y; }
+        int main(void) {
+            check(-10, 2); check(1, 1); check(2147483647, -1);
+            if (not_always(0) || !not_always(1)) return 1;
+            if (ordered(__builtin_nan(""), 1.0)) return 2;
+            int x = 1, y = 2;
+            if (!(x++ < y && x == y) || x != 2) return 3;
+            return 0;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("comparison-facts", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn compound_shifts_keep_the_promoted_left_operand_type() {
+    let source = r#"
+        struct S { int n; signed int bits:12; };
+        int shift(int **out, unsigned count) {
+            int i = 0, n = -128;
+            struct S s = { -128, -128 }, *p = &s;
+            short small = -128;
+            unsigned u = 0x80000000u;
+            out[i++][0] >>= count;
+            if (i != 1 || out[0][0] != -8) return 1;
+            if ((**out >>= count) != -1) return 2;
+            if ((p->n >>= count) != -8 || s.n != -8) return 3;
+            if ((s.bits >>= count) != -8 || s.bits != -8) return 4;
+            if ((n >>= count) != -8 || (small >>= count) != -8) return 5;
+            if ((u >>= count) != 0x08000000u) return 6;
+            return 0;
+        }
+        int main(void) {
+            int x = -128, *p = &x;
+            return shift(&p, 4u);
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("compound-shift", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn optimized_checked_prints_require_compatible_library_targets() {
+    let source = r#"
+        static int calls;
+        int __printf_chk(int flag, const char *fmt, ...) { ++calls; return 0; }
+        int main(void) {
+            __printf_chk(1, "x");
+            __printf_chk(1, "line\n");
+            return calls != 2;
+        }
+    "#;
+    for declarations in ["", "static int putchar(int x) { return x; }"] {
+        let input = format!("{declarations}{source}");
+        assert_eq!(
+            compile_and_run("checked-no-target", &input, &["--optimize"]),
+            Some(0)
+        );
+    }
+    let input = format!("int puts(const char *); int putchar(int);{source}");
+    for flag in ["-fno-builtin", "-ffreestanding"] {
+        assert_eq!(
+            compile_and_run("checked-disabled", &input, &["--optimize", flag]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn optimized_discarded_checked_prints_keep_side_effects_and_results() {
+    let source = r#"
+        #include <stdio.h>
+        #include <stdarg.h>
+        static int calls, effects;
+        int __printf_chk(int flag, const char *fmt, ...) { ++calls; return 42; }
+        int __fprintf_chk(FILE *f, int flag, const char *fmt, ...) { ++calls; return 43; }
+        int __vprintf_chk(int flag, const char *fmt, va_list ap) { ++calls; return 44; }
+        int __vfprintf_chk(FILE *f, int flag, const char *fmt, va_list ap) { ++calls; return 45; }
+        static FILE *stream(void) { ++effects; return stdout; }
+        static int check(int x, ...) {
+            va_list ap;
+            va_start(ap, x);
+            __vprintf_chk(1, "v\n", ap);
+            __vfprintf_chk(stream(), 1, "stream\n", ap);
+            if (calls || effects != 1) return 1;
+            if (__vprintf_chk(1, "v\n", ap) != 44) return 2;
+            if (__vfprintf_chk(stdout, 1, "stream", ap) != 45) return 3;
+            va_end(ap);
+            return 0;
+        }
+        int main(void) {
+            if (check(1) || calls != 2) return 1;
+            __printf_chk(1, "%s\n", "line");
+            __fprintf_chk(stream(), 1, "%c", '!');
+            if (calls != 2 || effects != 2) return 2;
+            if (__printf_chk(1, "x") != 42 || __fprintf_chk(stdout, 1, "x") != 43) return 3;
+            __printf_chk(++effects, "y");
+            __printf_chk(1, "%d", ++effects);
+            return calls != 6 || effects != 4;
+        }
+    "#;
+    let src = TempPath::new("checked-print", "c");
+    let exe = TempPath::new("checked-print", "bin");
+    std::fs::write(src.path(), source).unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--optimize", "-U_FORTIFY_SOURCE"])
+        .arg(src.path())
+        .arg("-o")
+        .arg(exe.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let run = Command::new(exe.path()).output().unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.stdout, b"v\nstream\nline\n!");
+}
+
+#[test]
+fn optimized_constant_queries_preserve_unevaluated_operands() {
+    let source = r#"
+        static int count;
+        static inline int known(int x) { return __builtin_constant_p(x + 2); }
+        void check(int yes) { if (yes) ++count; }
+        void change(int *p) { *p = count; }
+        int main(void) {
+            int n = sizeof(double);
+            check(__builtin_constant_p(n));
+            check(__builtin_constant_p(n));
+            if (count != 2 || !known(5)) return 1;
+            if (!__builtin_constant_p("ok"[1])) return 2;
+            if (__builtin_constant_p(++n) || n != sizeof(double)) return 3;
+            change(&n);
+            if (__builtin_constant_p(n) || n != 2) return 4;
+            return 0;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("constant-query", source, &["--optimize"]),
+        Some(0)
+    );
+    assert_eq!(
+        compile_and_run(
+            "constant-query-gnu89",
+            &source.replace("static inline", "inline"),
+            &["--optimize", "-fgnu89-inline"],
+        ),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_readonly_calls_preserve_stores_and_aliasing_calls_invalidate_them() {
+    let source = r#"
+        void impossible(void);
+        int external(int) __attribute__((pure));
+        int read(int n) { return external(n) + 1; }
+        void change(int *p) { ++*p; }
+        int value;
+        int main(void) {
+            int a[4], r;
+            a[2] = 17;
+            r = read(5);
+            if (a[2] != 17) impossible();
+            a[1] = 7;
+            change(&a[1]);
+            if (a[1] != 8) return 1;
+            return r != 6;
+        }
+        int external(int x) { return x + value; }
+    "#;
+    assert_eq!(
+        compile_and_run("readonly-facts", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_inline_labels_are_unique_for_each_call_site() {
+    let source = r#"
+        static inline void choose(void **p, int take) {
+            if (take) { here: *p = &&here; }
+        }
+        int main(void) {
+            void *a = 0, *b = 0;
+            choose(&a, 1);
+            choose(&b, 1);
+            return !a || !b || a == b;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("inline-labels", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_math_and_const_loads_preserve_runtime_values() {
+    let source = r#"
+        extern double fabs(double);
+        extern double floor(double);
+        void impossible(void);
+        const double fixed = 3.75;
+        double variable = 3.75;
+        double round_down(float x) { return floor(x); }
+        void check(double x) {
+            double mag, zero;
+            mag = fabs(x);
+            zero = 0.0;
+            if (mag < zero) impossible();
+            if ((int)fixed != 3) impossible();
+        }
+        int main(void) {
+            check(-3);
+            variable = 7;
+            if ((int)variable != 7 || round_down(0) != 0) return 1;
+            return round_down(2.5f) != 2;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("math-const", source, &["--optimize", "-lm"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_arithmetic_shift_of_minus_one_is_constant() {
+    let source = r#"
+        extern void unexpected_shift_result(void);
+        unsigned check(unsigned count) {
+            if ((-1 >> count) != -1 || (~0L >> count) != -1L)
+                unexpected_shift_result();
+            return ~0u >> count;
+        }
+        int main(void) {
+            return check(0) != ~0u || check(1) != 0x7fffffffu || check(31) != 1;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("fold-negative-shift", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
 fn optimized_unsigned_power_of_two_arithmetic_uses_shifts_and_masks() {
     let out = temp_file("x86-unsigned-power-of-two", "s");
     let output = Command::new(rnqcc())
@@ -38783,6 +39171,60 @@ fn symbol_attributes_combine_and_ignore_other_attributes_arguments() {
 }
 
 #[test]
+fn sizeof_vla_type_evaluates_bounds_each_time_the_expression_runs() {
+    let source = r#"
+        static int check(int take) {
+            int n = 2;
+            if (take && sizeof(char[++n]) == 3) return 10 + n;
+            return n;
+        }
+        int main(void) {
+            if (check(0) != 2 || check(1) != 13) return 1;
+            int n = 0, trips = 0;
+            while (sizeof(char[++n]) < 3)
+                if (++trips == 5) return 2;
+            if (n != 3 || trips != 2) return 3;
+            if (0 && sizeof(char (*)[++n])) return 4;
+            if (sizeof(sizeof(char[++n])) != sizeof(sizeof(char))) return 5;
+            if (n != 3) return 6;
+            int a[n][2];
+            if (sizeof(char[++n][2]) != 8) return 7;
+            if (n != 4 || sizeof a != 24) return 8;
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(
+            compile_and_run("sizeof-vla-evaluation", source, flags),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn vla_cast_and_alignment_bounds_follow_operand_evaluation() {
+    let source = r#"
+        int main(void) {
+            int n = 2, trips = 0, a[24];
+            if (0 && (int (*)[++n])a) return 1;
+            if (n != 2) return 2;
+            while ((int (*)[++n])a && n < 5)
+                if (++trips == 5) return 3;
+            if (n != 5 || trips != 2) return 4;
+            if (_Alignof(int[++n]) != _Alignof(int) || n != 5) return 5;
+            if (sizeof *(int (*)[++n])a != 6 * sizeof(int) || n != 6) return 6;
+            int rows[2][n], i = 0;
+            if (sizeof rows[i++] != 6 * sizeof(int) || i != 1) return 7;
+            if (sizeof rows[i++][0] != sizeof(int) || i != 1) return 8;
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("vla-cast-bounds", source, flags), Some(0));
+    }
+}
+
+#[test]
 fn variable_length_arrays_lay_out_every_dimension() {
     let source = r#"
         #include <stdlib.h>
@@ -38992,6 +39434,99 @@ fn unsigned_constants_convert_to_long_double_as_unsigned() {
             compile_and_run("unsigned-long-double", source, flags),
             Some(0)
         );
+    }
+}
+
+#[test]
+fn taking_only_a_gnu_inline_address_keeps_the_body_unreferenced() {
+    let source = r#"
+        extern int inline_body_dependency(int);
+        extern __inline __attribute__((gnu_inline)) int public_fn(int n) {
+            return inline_body_dependency(n);
+        }
+        int (*callback)(int) = &public_fn;
+    "#;
+    for target in [
+        "x86_64-linux",
+        "x86_64-macos",
+        "aarch64-linux",
+        "aarch64-macos",
+    ] {
+        let asm = assembly_for("gnu-inline-address-only", source, target);
+        let symbol = if target.ends_with("macos") {
+            "_public_fn"
+        } else {
+            "public_fn"
+        };
+        assert!(
+            asm.lines()
+                .any(|line| line.trim() == format!(".quad {symbol}")),
+            "{asm}"
+        );
+        assert!(!asm.contains("inline_body_dependency"), "{asm}");
+        assert!(!asm.contains(&format!("{symbol}:")), "{asm}");
+    }
+}
+
+#[test]
+fn gnu_extern_inline_uses_external_address_and_private_direct_calls() {
+    let header = TempPath::new("gnu-inline-address", "c");
+    let provider = TempPath::new("gnu-inline-provider", "c");
+    let exe = TempPath::new("gnu-inline-linked", "bin");
+    std::fs::write(
+        provider.path(),
+        r#"
+        typedef int (*fn)(int);
+        int adjust(int x) { return x + 10; }
+        fn external_address(void) { return adjust; }
+        int first_arg(int x, ...) { return x + 20; }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        header.path(),
+        r#"
+        typedef int (*fn)(int);
+        extern int adjust(int);
+        extern fn external_address(void);
+        static fn saved = adjust;
+        int before(int x) { return adjust(x); }
+        extern __inline ATTR int adjust(int x) { return x + 1; }
+        extern __inline ATTR int first_arg(int x, ...) { return x; }
+        extern __inline ATTR int local_only(int x) { return x * 2; }
+        int main(void) {
+            fn p = &adjust;
+            int (*var)(int, ...) = first_arg;
+            if (p != external_address() || saved != p) return 1;
+            if (p(2) != 12 || saved(3) != 13) return 2;
+            if (before(2) != 3 || adjust(3) != 4) return 3;
+            if (first_arg(5, 1) != 5 || var(5, 1) != 25) return 4;
+            return local_only(4) != 8;
+        }
+    "#,
+    )
+    .unwrap();
+    for mode in [
+        ["-std=gnu89", "-DATTR="],
+        ["-std=c11", "-DATTR=__attribute__((gnu_inline))"],
+    ] {
+        for flags in [&[][..], &["--optimize"][..]] {
+            let output = Command::new(rnqcc())
+                .args(mode)
+                .args(flags)
+                .arg(header.path())
+                .arg(provider.path())
+                .arg("-o")
+                .arg(exe.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            assert_eq!(
+                Command::new(exe.path()).status().unwrap().code(),
+                Some(0),
+                "{mode:?} {flags:?}"
+            );
+        }
     }
 }
 

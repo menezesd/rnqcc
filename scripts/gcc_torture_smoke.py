@@ -139,6 +139,7 @@ def rnqcc_options_for_test(src: Path) -> list[str]:
     for quoted in re.findall(r"dg-(?:additional-)?options\s+\"([^\"]*)\"", text):
         for option in shlex.split(quoted):
             if option in {
+                "-fgnu89-inline",
                 "-finstrument-functions",
                 "-fpermissive",
                 "-Wcompare-distinct-pointer-types",

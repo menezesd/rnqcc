@@ -135,7 +135,16 @@ struct CompatTypeMeta {
     enum_typedef: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct OptimizationFacts {
+    pub inline_definitions: std::collections::HashSet<String>,
+    pub readonly_functions: std::collections::HashSet<String>,
+    pub constant_scalars: std::collections::HashSet<String>,
+    pub volatile_functions: std::collections::HashSet<String>,
+}
+
 pub struct Parser {
+    optimization_facts: Option<OptimizationFacts>,
     tokens: Vec<Token>,
     pos: usize,
     target: Target,
@@ -334,6 +343,7 @@ impl Parser {
         );
 
         Parser {
+            optimization_facts: None,
             tokens,
             pos: 0,
             target,
@@ -489,6 +499,7 @@ impl Parser {
                 | Some(Token::AttributeCleanup(_))
                 | Some(Token::AttributeInitFunction(_))
                 | Some(Token::AttributeSymbol(_))
+                | Some(Token::AttributeReadOnly)
                 | Some(Token::AttributeGnuInline)
                 | Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributePacked)
@@ -1182,6 +1193,9 @@ impl Parser {
         exp: &Exp,
     ) -> Option<IntegerConstantValue> {
         match exp {
+            Exp::FunctionCall(name, _) if name == "__builtin_constant_p" => {
+                Some(IntegerConstantValue::signed(0))
+            }
             Exp::SizeOf(inner) => {
                 let ft = self.typeof_expression(inner).ok()?;
                 if ft.contains_vla_placeholder_with(&self.struct_defs) {
@@ -2120,6 +2134,10 @@ impl Parser {
                     self.advance()?;
                     self.pending_symbol_attributes.push(attribute);
                 }
+                Some(Token::AttributeReadOnly) => {
+                    self.advance()?;
+                    continue;
+                }
                 Some(Token::AttributeGnuInline) => {
                     self.advance()?;
                     self.pending_gnu_inline = true;
@@ -2628,8 +2646,6 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> ParseResult<Program> {
         let mut declarations = Vec::new();
-        let mut gnu_inline_internal: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         while self.peek().is_some() {
             if matches!(self.peek(), Some(Token::AsmStatement { .. })) {
                 // File-scope asm goes into the output verbatim (micropython
@@ -2644,25 +2660,66 @@ impl Parser {
                 }
                 continue;
             }
+            let start = self.pos;
             let mut decl = self.parse_declaration()?;
-            // GNU `extern inline` + `gnu_inline` provides an inline body only
-            // and never an external definition (SDK headers define libc's ctype
-            // and math helpers this way and every translation unit includes
-            // them). Emit it with internal linkage so units do not collide.
-            if std::mem::take(&mut self.pending_gnu_inline) {
-                if let Declaration::FunDecl(fd) = &mut decl {
-                    if fd.is_inline
-                        && fd.body.is_some()
-                        // Variadic wrappers using __builtin_va_arg_pack are
-                        // inlined at call sites and never emitted.
-                        && !fd.variadic
-                        && fd.storage_class.as_ref().is_some_and(StorageClass::is_extern)
-                    {
-                        fd.storage_class = Some(StorageClass::Static);
-                        fd.gnu_inline = true;
-                        gnu_inline_internal.insert(fd.name.clone());
+            if let Some(facts) = &mut self.optimization_facts {
+                let tokens = &self.tokens[start..self.pos];
+                let volatile = tokens
+                    .iter()
+                    .any(|t| matches!(t, Token::KWVolatile | Token::KWAtomic));
+                match &decl {
+                    Declaration::FunDecl(fd) => {
+                        // GNU89 linkage normalization below clears is_inline
+                        // on plain inline definitions. Keep the source spelling
+                        // available for call-site specialization.
+                        if fd.is_inline && fd.body.is_some() {
+                            facts.inline_definitions.insert(fd.name.clone());
+                        }
+                        if volatile && fd.body.is_some() {
+                            facts.volatile_functions.insert(fd.name.clone());
+                        }
+                        // Ignore attributes attached to parameters or a nested declaration.
+                        let mut depth = 0usize;
+                        for token in tokens {
+                            match token {
+                                Token::OpenParen => depth += 1,
+                                Token::CloseParen => depth = depth.saturating_sub(1),
+                                Token::OpenBrace => break,
+                                Token::AttributeReadOnly if depth == 0 => {
+                                    facts.readonly_functions.insert(fd.name.clone());
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
+                    Declaration::VarDecl(vd) if !volatile && vd.init.is_some() => {
+                        // Only simple scalar definitions with an explicit qualifier.
+                        let specs = tokens.iter().take_while(|t| {
+                            !matches!(t, Token::Identifier(_) | Token::Assign | Token::OpenBrace)
+                        });
+                        if specs.into_iter().any(|t| matches!(t, Token::KWConst)) {
+                            facts.constant_scalars.insert(vd.name.clone());
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            let gnu_inline_attribute = std::mem::take(&mut self.pending_gnu_inline);
+            if let Declaration::FunDecl(fd) = &mut decl {
+                if self.gnu_inline_mode && fd.is_inline && fd.storage_class.is_none() {
+                    // GNU89 plain inline definitions provide external linkage.
+                    fd.is_inline = false;
+                }
+                // Keep the external linkage of the function designator. Only
+                // direct calls may use the GNU inline body.
+                fd.gnu_inline = (self.gnu_inline_mode || gnu_inline_attribute)
+                    && fd.is_inline
+                    && fd.body.is_some()
+                    && fd
+                        .storage_class
+                        .as_ref()
+                        .is_some_and(StorageClass::is_extern);
             }
             // Emit any pending struct/union definitions from type specifier parsing
             for sd in self.pending_struct_decls.drain(..) {
@@ -2671,56 +2728,6 @@ impl Parser {
             declarations.push(decl);
             // Emit extra declarations from multi-declarator parsing
             declarations.append(&mut self.pending_declarations);
-        }
-        if self.gnu_inline_mode {
-            let external_definitions: std::collections::HashSet<String> = declarations
-                .iter()
-                .filter_map(|decl| match decl {
-                    Declaration::FunDecl(fd)
-                        if fd.body.is_some()
-                            && !(fd.is_inline
-                                && fd
-                                    .storage_class
-                                    .as_ref()
-                                    .is_some_and(StorageClass::is_extern)) =>
-                    {
-                        Some(fd.name.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            for decl in &mut declarations {
-                if let Declaration::FunDecl(fd) = decl {
-                    if fd.is_inline && fd.storage_class.is_none() {
-                        // GNU89 plain inline definitions provide external linkage.
-                        fd.is_inline = false;
-                    } else if fd.is_inline
-                        && fd
-                            .storage_class
-                            .as_ref()
-                            .is_some_and(StorageClass::is_extern)
-                        && fd.body.is_some()
-                    {
-                        if external_definitions.contains(&fd.name) {
-                            fd.body = None;
-                        } else if !fd.variadic {
-                            fd.storage_class = Some(StorageClass::Static);
-                            fd.gnu_inline = true;
-                            gnu_inline_internal.insert(fd.name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        // Earlier prototypes of a converted function must agree on linkage.
-        if !gnu_inline_internal.is_empty() {
-            for decl in &mut declarations {
-                if let Declaration::FunDecl(fd) = decl {
-                    if gnu_inline_internal.contains(&fd.name) {
-                        fd.storage_class = Some(StorageClass::Static);
-                    }
-                }
-            }
         }
         Ok(Program { declarations })
     }
@@ -2827,6 +2834,10 @@ impl Parser {
                 }
                 Some(Token::AttributeSymbol(attribute)) => {
                     self.pending_symbol_attributes.push(attribute);
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeReadOnly) => {
                     self.advance()?;
                     continue;
                 }
@@ -3562,6 +3573,7 @@ impl Parser {
             | Token::AttributeCleanup(_)
             | Token::AttributeInitFunction(_)
             | Token::AttributeSymbol(_)
+            | Token::AttributeReadOnly
             | Token::AttributeGnuInline
             | Token::AttributeDeprecated(_)
             | Token::AttributeMode(_)
@@ -3999,10 +4011,20 @@ pub fn parse_from_spanned_with_inline_mode(
     target: Target,
     gnu_inline_mode: bool,
 ) -> Result<Program, String> {
+    parse_for_compilation(tokens, target, gnu_inline_mode, false).map(|(program, _)| program)
+}
+
+pub(crate) fn parse_for_compilation(
+    tokens: Vec<lex::SpannedToken>,
+    target: Target,
+    gnu_inline_mode: bool,
+    optimize: bool,
+) -> Result<(Program, Option<OptimizationFacts>), String> {
     let plain_tokens: Vec<Token> = tokens.iter().map(|spanned| spanned.token.clone()).collect();
     let mut parser = Parser::new_with_target(plain_tokens, target);
     parser.gnu_inline_mode = gnu_inline_mode;
-    parser.parse_program().map_err(|message| {
+    parser.optimization_facts = optimize.then(OptimizationFacts::default);
+    let program = parser.parse_program().map_err(|message| {
         let message = message.trim_start_matches("parse failed: ").to_string();
         let span = parse_token_index(&message)
             .and_then(|index| tokens.get(index).map(|spanned| spanned.span.clone()))
@@ -4015,7 +4037,8 @@ pub fn parse_from_spanned_with_inline_mode(
                 })
             });
         Diagnostic::parse(message, span).render()
-    })
+    })?;
+    Ok((program, parser.optimization_facts))
 }
 
 #[cfg(test)]

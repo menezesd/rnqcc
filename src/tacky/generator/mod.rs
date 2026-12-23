@@ -26,6 +26,11 @@ enum BitBuiltinKind {
     Parity,
 }
 
+enum FieldLocation {
+    Offset(String, i64),
+    Pointer(TackyVal),
+}
+
 struct FileScopeVarInfo {
     global: bool,
     thread_local: bool,
@@ -245,12 +250,12 @@ impl StaticInitBuilder {
     fn put_bit_field(
         &mut self,
         offset: usize,
-        storage_type: CType,
+        member: &StructMember,
         value: i64,
-        bit_offset: u8,
         bit_width: u8,
     ) -> TackyResult<()> {
-        let storage_bits = (storage_type.size() as usize).saturating_mul(8);
+        let bit_offset = member.bit_offset;
+        let storage_bits = member.size.saturating_mul(8);
         let field_end = (bit_offset as usize)
             .saturating_add(bit_width as usize)
             .min(storage_bits);
@@ -272,8 +277,13 @@ impl StaticInitBuilder {
             let width = field_end_in_byte - field_start_in_byte;
             let mask = (((1u16 << width) - 1) << field_start_in_byte) as u8;
             let byte_value = ((shifted >> byte_start_bit) & 0xff) as u8;
+            let storage_index = if member.reverse_storage_order {
+                member.size - 1 - byte_index
+            } else {
+                byte_index
+            };
             let byte_offset = offset
-                .checked_add(byte_index)
+                .checked_add(storage_index)
                 .ok_or_else(|| "static initializer offset is too large".to_string())?;
             self.put_byte_masked(byte_offset, byte_value, mask)?;
         }
@@ -1374,6 +1384,10 @@ impl TackyGen {
         let Some(size) = ft.runtime_size(&self.struct_defs) else {
             return Ok(None);
         };
+        self.emit_size_expression(size).map(Some)
+    }
+
+    fn emit_size_expression(&mut self, size: Exp) -> TackyResult<TackyVal> {
         // A nested function reaches its parent's bounds through the chain.
         let size = match self.nested_capture_slots.get(&self.current_function) {
             Some(slots) => {
@@ -1386,7 +1400,7 @@ impl TackyGen {
             None => size,
         };
         let (val, ty) = self.emit_exp(size)?;
-        Ok(Some(self.convert_to(val, ty, CType::Long)))
+        Ok(self.convert_to(val, ty, CType::Long))
     }
 
     /// How many bytes one step of a pointer to `pointee` covers.
@@ -3196,6 +3210,35 @@ impl TackyGen {
     // Expression emission
     // --------------------------------------------------------
 
+    fn compound_result(
+        &mut self,
+        op: BinaryOp,
+        lhs: TackyVal,
+        lhs_type: CType,
+        rhs: TackyVal,
+        rhs_type: CType,
+        storage_type: CType,
+    ) -> TackyResult<TackyVal> {
+        // Shift operands are promoted independently. The count must never
+        // change the width or signedness of the shifted value.
+        let (ty, count_or_rhs) = if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
+            (lhs_type.promote(), rhs_type.promote())
+        } else {
+            let common = CType::common(lhs_type, rhs_type);
+            (common, common)
+        };
+        let left = self.convert_to(lhs, lhs_type, ty);
+        let right = self.convert_to(rhs, rhs_type, count_or_rhs);
+        let dst = self.fresh_tmp(ty);
+        self.emit(TackyInstr::Binary {
+            op: Self::convert_binop(op)?,
+            left,
+            right,
+            dst: dst.clone(),
+        });
+        Ok(self.convert_to(dst, ty, storage_type))
+    }
+
     fn emit_exp(&mut self, exp: Exp) -> TackyResult<(TackyVal, CType)> {
         match exp {
             Exp::Unreachable => {
@@ -3476,7 +3519,13 @@ impl TackyGen {
             Exp::SizeOf(inner) => {
                 self.validate_unevaluated_members(&inner)?;
                 let operand_type = self.typeof_exp(&inner);
-                if let Some(size) = self.emit_runtime_size(&operand_type)? {
+                if let Some(size) = operand_type.runtime_size(&self.struct_defs) {
+                    // sizeof evaluates its operand when it has VLA type. A cast
+                    // inside the operand can itself initialize a needed bound.
+                    if matches!(operand_type, FullType::Array { .. }) {
+                        self.emit_exp(*inner)?;
+                    }
+                    let size = self.emit_size_expression(size)?;
                     return Ok((
                         self.convert_to(size, CType::Long, CType::ULong),
                         CType::ULong,
@@ -3660,7 +3709,7 @@ impl TackyGen {
                         _ => lhs_ft.clone(),
                     };
                     let right_for_type = (*right).clone();
-                    let (rhs, _rhs_type) = self.emit_exp(*right)?;
+                    let (rhs, rhs_type) = self.emit_exp(*right)?;
                     let rhs_ft = self.val_full_type(&rhs);
                     self.assert_assignable_exp_full_type(
                         &pointee_ft,
@@ -3673,32 +3722,16 @@ impl TackyGen {
                             ptr.clone(),
                             &pointee_ft,
                             rhs.clone(),
-                            _rhs_type,
+                            rhs_type,
                             rhs_ft,
                         )?;
                         return Ok((rhs, lhs_ft.to_ctype()));
                     }
-                    let src_addr = if let TackyVal::Var(ref n) = rhs {
-                        if self.array_sizes.contains_key(n) {
-                            let a = self.fresh_tmp(CType::Pointer);
-                            self.emit(TackyInstr::GetAddress {
-                                src: rhs.clone(),
-                                dst: a.clone(),
-                            });
-                            a
-                        } else {
-                            rhs.clone()
-                        }
-                    } else {
-                        let a = self.fresh_tmp(CType::Pointer);
-                        self.emit(TackyInstr::GetAddress {
-                            src: rhs.clone(),
-                            dst: a.clone(),
-                        });
-                        a
-                    };
+                    let src_addr = self.get_struct_addr(rhs.clone());
                     self.emit_struct_copy_ptr_to_ptr(src_addr, ptr, struct_size);
-                    return Ok((rhs, lhs_ft.to_ctype()));
+                    // Dereferenced aggregates are represented by their address.
+                    // A chained assignment must preserve that representation.
+                    return Ok((rhs, rhs_type));
                 }
                 let Exp::Unary(UnaryOp::Deref, ptr_exp) = *left else {
                     return Err("Expression is not a dereference lvalue".to_string());
@@ -3774,7 +3807,7 @@ impl TackyGen {
                             dst_addr,
                             mem_ft.byte_size_with(&self.struct_defs),
                         );
-                        return Ok((rhs, CType::Struct));
+                        return Ok((rhs, rhs_type));
                     }
                     let right_for_type = (*right).clone();
                     let (rhs, rhs_type) = self.emit_exp(*right)?;
@@ -3849,7 +3882,7 @@ impl TackyGen {
                             dst_addr,
                             mem_ft.byte_size_with(&self.struct_defs),
                         );
-                        return Ok((rhs, CType::Struct));
+                        return Ok((rhs, rhs_type));
                     }
                     let member_addr = self.emit_dot_address(&left_exp)?;
                     let mem_type = mem_ft.to_ctype();
@@ -3947,7 +3980,7 @@ impl TackyGen {
                         mem_ptr,
                         mem_ft.byte_size_with(&self.struct_defs),
                     );
-                    return Ok((rhs, CType::Struct));
+                    return Ok((rhs, rhs_type));
                 }
                 let right_for_type = (*right).clone();
                 let (rhs, rhs_type) = self.emit_exp(*right)?;
@@ -4135,18 +4168,8 @@ impl TackyGen {
                     });
                     return Ok((result, elem_type));
                 }
-                let common = CType::common(elem_type, rhs_type);
-                let lhs_conv = self.convert_to(cur_val, elem_type, common);
-                let rhs_conv = self.convert_to(rhs, rhs_type, common);
-                let result = self.fresh_tmp(common);
-                let tacky_op = Self::convert_binop(op)?;
-                self.emit(TackyInstr::Binary {
-                    op: tacky_op,
-                    left: lhs_conv,
-                    right: rhs_conv,
-                    dst: result.clone(),
-                });
-                let result_conv = self.convert_to(result, common, elem_type);
+                let result_conv =
+                    self.compound_result(op, cur_val, elem_type, rhs, rhs_type, elem_type)?;
                 self.emit(TackyInstr::Store {
                     src: result_conv.clone(),
                     dst_ptr: ptr,
@@ -4180,18 +4203,8 @@ impl TackyGen {
                     src_ptr: ptr.clone(),
                     dst: cur_val.clone(),
                 });
-                let common = CType::common(pointee_type, rhs_type);
-                let lhs_conv = self.convert_to(cur_val, pointee_type, common);
-                let rhs_conv = self.convert_to(rhs, rhs_type, common);
-                let result = self.fresh_tmp(common);
-                let tacky_op = Self::convert_binop(op)?;
-                self.emit(TackyInstr::Binary {
-                    op: tacky_op,
-                    left: lhs_conv,
-                    right: rhs_conv,
-                    dst: result.clone(),
-                });
-                let result_conv = self.convert_to(result, common, pointee_type);
+                let result_conv =
+                    self.compound_result(op, cur_val, pointee_type, rhs, rhs_type, pointee_type)?;
                 self.emit(TackyInstr::Store {
                     src: result_conv.clone(),
                     dst_ptr: ptr,
@@ -4215,28 +4228,19 @@ impl TackyGen {
                 if mem.bit_width.is_some() {
                     let ptr = self.emit_dot_address(&left)?;
                     let (rhs, rhs_type) = self.emit_exp(*right)?;
-                    let unit = self.fresh_tmp(Self::bit_field_storage_type(&mem));
-                    self.emit(TackyInstr::Load {
-                        src_ptr: ptr.clone(),
-                        dst: unit.clone(),
-                    });
-                    let current = self.extract_bit_field(unit, &mem)?;
+                    let current = self.load_bit_field(FieldLocation::Pointer(ptr.clone()), &mem)?;
                     let current_type = mem
                         .bit_width
                         .map(|width| Self::bit_field_promoted_type(&mem, width))
                         .unwrap_or(mem.member_type);
-                    let common = CType::common(current_type, rhs_type);
-                    let lhs_conv = self.convert_to(current, current_type, common);
-                    let rhs_conv = self.convert_to(rhs, rhs_type, common);
-                    let result = self.fresh_tmp(common);
-                    let tacky_op = Self::convert_binop(op)?;
-                    self.emit(TackyInstr::Binary {
-                        op: tacky_op,
-                        left: lhs_conv,
-                        right: rhs_conv,
-                        dst: result.clone(),
-                    });
-                    let result_conv = self.convert_to(result, common, mem.member_type);
+                    let result_conv = self.compound_result(
+                        op,
+                        current,
+                        current_type,
+                        rhs,
+                        rhs_type,
+                        mem.member_type,
+                    )?;
                     let value = self.store_bit_field_to_ptr(ptr, &mem, result_conv)?;
                     return Ok((value, mem.member_type));
                 }
@@ -4287,18 +4291,8 @@ impl TackyGen {
                     });
                     return Ok((result, lhs_type));
                 }
-                let common = CType::common(lhs_type, rhs_type);
-                let lhs_conv = self.convert_to(cur_val, lhs_type, common);
-                let rhs_conv = self.convert_to(rhs, rhs_type, common);
-                let result = self.fresh_tmp(common);
-                let tacky_op = Self::convert_binop(op)?;
-                self.emit(TackyInstr::Binary {
-                    op: tacky_op,
-                    left: lhs_conv,
-                    right: rhs_conv,
-                    dst: result.clone(),
-                });
-                let result_conv = self.convert_to(result, common, lhs_type);
+                let result_conv =
+                    self.compound_result(op, cur_val, lhs_type, rhs, rhs_type, lhs_type)?;
                 self.emit(TackyInstr::Store {
                     src: result_conv.clone(),
                     dst_ptr: ptr,
@@ -4354,30 +4348,8 @@ impl TackyGen {
                     return Ok((lhs, lhs_type));
                 }
 
-                let is_shift = matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight);
-                let (lhs_conv, rhs_conv, result_type) = if is_shift {
-                    (lhs.clone(), rhs, lhs_type)
-                } else {
-                    let common = CType::common(lhs_type, rhs_type);
-                    let lc = self.convert_to(lhs.clone(), lhs_type, common);
-                    let rc = self.convert_to(rhs, rhs_type, common);
-                    let rt = if is_comparison_op(&op) {
-                        CType::Int
-                    } else {
-                        common
-                    };
-                    (lc, rc, rt)
-                };
-
-                let dst = self.fresh_tmp(result_type);
-                let tacky_op = Self::convert_binop(op)?;
-                self.emit(TackyInstr::Binary {
-                    op: tacky_op,
-                    left: lhs_conv,
-                    right: rhs_conv,
-                    dst: dst.clone(),
-                });
-                let dst_conv = self.convert_to(dst, result_type, lhs_type);
+                let dst_conv =
+                    self.compound_result(op, lhs.clone(), lhs_type, rhs, rhs_type, lhs_type)?;
                 self.emit(TackyInstr::Copy {
                     src: dst_conv,
                     dst: lhs.clone(),
@@ -4442,17 +4414,18 @@ impl TackyGen {
                         }
                         return Ok((ptr, CType::Pointer));
                     }
+                    let offset = Self::checked_offset(0, mem.offset, "member access")?;
                     let result = if mem.bit_width.is_some() {
-                        self.fresh_tmp(Self::bit_field_storage_type(&mem))
+                        self.load_bit_field(FieldLocation::Offset(n.clone(), offset), &mem)?
                     } else {
-                        self.fresh_tmp_full(&mem_ft)
+                        let result = self.fresh_tmp_full(&mem_ft);
+                        self.emit(TackyInstr::CopyFromOffset {
+                            src_name: n.clone(),
+                            offset,
+                            dst: result.clone(),
+                        });
+                        result
                     };
-                    self.emit(TackyInstr::CopyFromOffset {
-                        src_name: n.clone(),
-                        offset: Self::checked_offset(0, mem.offset, "member access")?,
-                        dst: result.clone(),
-                    });
-                    let result = self.extract_bit_field(result, &mem)?;
                     let result_type = mem
                         .bit_width
                         .map(|width| Self::bit_field_promoted_type(&mem, width))
@@ -6400,11 +6373,12 @@ pub fn generate_with_target_options_and_warnings(
     // Internal inline definitions (and statics emitted inside them) are only
     // kept when referenced; see `prune`.
     let mut prunable_inline_functions: HashSet<String> = HashSet::new();
+    let mut inline_targets = HashMap::new();
     let mut static_owner: HashMap<String, String> = HashMap::new();
     for decl in program.declarations {
         match decl {
             Declaration::FunDecl(fd) => {
-                let fname = fd.name.clone();
+                let mut fname = fd.name.clone();
                 if fd.is_inline
                     && fd
                         .storage_class
@@ -6425,19 +6399,22 @@ pub fn generate_with_target_options_and_warnings(
                     .map_err(|err| format!("in function '{fname}': {err}"))?
                 {
                     tf.global = *linkage.get(&fname).unwrap_or(&true);
-                    if is_inline && !tf.global {
-                        prunable_inline_functions.insert(fname.clone());
-                    }
-                    // glibc's checked `memset` is a GNU inline whose body calls
-                    // the library's `memset`. Emitting it under that name would
-                    // make it call itself, so leave every call to the library.
-                    let wraps_library_function = gnu_inline
-                        && tf.body.iter().any(|instr| {
+                    if gnu_inline {
+                        tf.global = false;
+                        tf.name = format!("{fname}.gnu_inline");
+                        // Checked libc wrappers call the underlying external
+                        // function. Leave calls to those wrappers external.
+                        if !tf.body.iter().any(|instr| {
                             matches!(instr, TackyInstr::FunCall { name, .. } if *name == fname)
-                        });
-                    if !wraps_library_function {
-                        top_level.push(TackyTopLevel::Function(tf));
+                        }) {
+                            inline_targets.insert(fname, tf.name.clone());
+                        }
+                        fname = tf.name.clone();
                     }
+                    if is_inline && !tf.global {
+                        prunable_inline_functions.insert(tf.name.clone());
+                    }
+                    top_level.push(TackyTopLevel::Function(tf));
                 }
                 for nested in gen.nested_functions.drain(..) {
                     static_owner.insert(nested.name.clone(), fname.clone());
@@ -6554,6 +6531,21 @@ pub fn generate_with_target_options_and_warnings(
         .cloned()
         .collect::<std::collections::HashSet<_>>();
 
+    // Redirect only direct calls, including calls before the definition.
+    // Address expressions and static initializers retain the public symbol.
+    if !inline_targets.is_empty() {
+        for item in &mut top_level {
+            if let TackyTopLevel::Function(function) = item {
+                for instr in &mut function.body {
+                    if let TackyInstr::FunCall { name, .. } = instr {
+                        if let Some(target) = inline_targets.get(name) {
+                            name.clone_from(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
     prune::prune_unreferenced_inline_functions(
         &mut top_level,
         &prunable_inline_functions,

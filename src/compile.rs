@@ -32,6 +32,7 @@ pub struct WarningOptions {
 pub struct CompatibilityOptions {
     pub permissive: bool,
     pub gnu_inline_mode: bool,
+    pub no_builtin: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -450,10 +451,11 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     }
 
     // Parse
-    let ast = parse::parse_from_spanned_with_inline_mode(
+    let (ast, facts) = parse::parse_for_compilation(
         spanned_tokens.clone(),
         *target,
         compatibility.gnu_inline_mode,
+        opt_flags.fold_constants && !instrument_functions,
     )?;
     if *stage == Stage::Parse {
         println!("{:#?}", ast);
@@ -476,10 +478,14 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     if warnings.error && !active_warnings.is_empty() {
         return Err("warnings treated as errors".to_string());
     }
-    let resolved_ast = resolved.program;
+    let mut resolved_ast = resolved.program;
     if *stage == Stage::Validate {
         println!("{:#?}", resolved_ast);
         return Ok(());
+    }
+
+    if let Some(facts) = facts {
+        optimize::source::simplify(&mut resolved_ast, &facts, !compatibility.no_builtin);
     }
 
     // Generate TACKY IR

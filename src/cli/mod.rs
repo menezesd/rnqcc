@@ -1188,6 +1188,7 @@ pub struct CompileInvocation<'a> {
     instrument_functions: bool,
     permissive: bool,
     gnu_inline_mode: bool,
+    no_builtin: bool,
     keep_temps: bool,
     cleanup_preprocessed: bool,
     dumps: compile::DumpOptions,
@@ -1227,6 +1228,7 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
             compatibility: compile::CompatibilityOptions {
                 permissive: invocation.permissive,
                 gnu_inline_mode: invocation.gnu_inline_mode,
+                no_builtin: invocation.no_builtin,
             },
             dumps: invocation.dumps,
             warnings: invocation.warnings,
@@ -1894,6 +1896,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             instrument_functions,
             permissive,
             gnu_inline_mode: gnu89_inline_semantics(&extra_preprocessor_args),
+            no_builtin: extra_preprocessor_args
+                .iter()
+                .filter_map(|arg| arg.to_str())
+                .any(|arg| {
+                    matches!(arg, "-ffreestanding" | "-fno-builtin")
+                        || arg.starts_with("-fno-builtin-")
+                }),
             keep_temps,
             cleanup_preprocessed: preprocessed_name.generated,
             dumps,

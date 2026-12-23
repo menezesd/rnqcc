@@ -3,6 +3,51 @@
 
 use super::*;
 
+// One naturally sized access within a packed field. Offsets count
+// bytes in memory and shifts count bits in the field's logical value.
+struct FieldPart {
+    offset: usize,
+    ty: CType,
+    skip: u8,
+    shift: u8,
+    width: u8,
+}
+
+fn field_parts(mem: &StructMember, width: u8) -> impl Iterator<Item = FieldPart> + '_ {
+    let mut consumed = 0;
+    std::iter::from_fn(move || loop {
+        if consumed == mem.size {
+            return None;
+        }
+        let ty = match mem.size - consumed {
+            1 => CType::UChar,
+            2..=3 => CType::UShort,
+            4..=7 => CType::UInt,
+            _ => CType::ULong,
+        };
+        let size = ty.size() as usize;
+        let offset = if mem.reverse_storage_order {
+            mem.size - consumed - size
+        } else {
+            consumed
+        };
+        let start = consumed * 8;
+        consumed += size;
+        let first = start.max(mem.bit_offset as usize);
+        let end = (consumed * 8).min(mem.bit_offset as usize + width as usize);
+        if end <= first {
+            continue;
+        }
+        return Some(FieldPart {
+            offset,
+            ty,
+            skip: (first - start) as u8,
+            shift: (first - mem.bit_offset as usize) as u8,
+            width: (end - first) as u8,
+        });
+    })
+}
+
 impl TackyGen {
     pub(super) fn emit_function_call(
         &mut self,
@@ -10,6 +55,10 @@ impl TackyGen {
         args: Vec<Exp>,
         no_visible_prototype: bool,
     ) -> TackyResult<(TackyVal, CType)> {
+        if name == "__builtin_constant_p" {
+            // A deferred query for which propagation could not prove a value.
+            return Ok((TackyVal::Constant(0), CType::Int));
+        }
         if name == "__builtin_flt_rounds" && !args.is_empty() {
             return Err("__builtin_flt_rounds requires no arguments".to_string());
         }
@@ -3165,12 +3214,7 @@ impl TackyGen {
             };
             if let Some(width) = mem.bit_width {
                 let ptr = self.emit_dot_address(&inner)?;
-                let unit = self.fresh_tmp(Self::bit_field_storage_type(&mem));
-                self.emit(TackyInstr::Load {
-                    src_ptr: ptr.clone(),
-                    dst: unit.clone(),
-                });
-                let current = self.extract_bit_field(unit, &mem)?;
+                let current = self.load_bit_field(FieldLocation::Pointer(ptr.clone()), &mem)?;
                 let promoted_type = Self::bit_field_promoted_type(&mem, width);
                 let increment = self.convert_to(TackyVal::Constant(1), CType::Int, promoted_type);
                 let result = self.fresh_tmp(promoted_type);
@@ -3528,10 +3572,10 @@ impl TackyGen {
     }
 
     pub(super) fn bit_mask(width: u8) -> i64 {
-        if width >= 63 {
-            i64::MAX
+        if width >= 64 {
+            -1
         } else {
-            (1_i64 << width) - 1
+            ((1_u64 << width) - 1) as i64
         }
     }
 
@@ -3752,65 +3796,7 @@ impl TackyGen {
         offset: i64,
         rhs: TackyVal,
     ) -> TackyResult<TackyVal> {
-        let Some(width) = mem.bit_width else {
-            return Err("store_bit_field_to_offset called for non-bit-field".to_string());
-        };
-        let unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::CopyFromOffset {
-            src_name: dst_name.clone(),
-            offset,
-            dst: unit.clone(),
-        });
-        let unit = if mem.reverse_storage_order {
-            self.byteswap_storage_value(unit, mem.member_type)
-        } else {
-            unit
-        };
-        let rhs_masked = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseAnd,
-            left: rhs,
-            right: TackyVal::Constant(Self::bit_mask(width)),
-            dst: rhs_masked.clone(),
-        });
-        let inserted = if mem.bit_offset > 0 {
-            let shifted = self.fresh_tmp(Self::bit_field_storage_type(mem));
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::ShiftLeft,
-                left: rhs_masked.clone(),
-                right: TackyVal::Constant(mem.bit_offset as i64),
-                dst: shifted.clone(),
-            });
-            shifted
-        } else {
-            rhs_masked.clone()
-        };
-        let field_mask = Self::bit_mask(width) << mem.bit_offset;
-        let cleared = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseAnd,
-            left: unit,
-            right: TackyVal::Constant(!field_mask),
-            dst: cleared.clone(),
-        });
-        let new_unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseOr,
-            left: cleared,
-            right: inserted,
-            dst: new_unit.clone(),
-        });
-        let stored_unit = if mem.reverse_storage_order {
-            self.byteswap_storage_value(new_unit, mem.member_type)
-        } else {
-            new_unit
-        };
-        self.emit(TackyInstr::CopyToOffset {
-            src: stored_unit,
-            dst_name,
-            offset,
-        });
-        Ok(self.sign_extend_bit_field_value(rhs_masked, mem, width))
+        self.store_bit_field(FieldLocation::Offset(dst_name, offset), mem, rhs)
     }
 
     pub(super) fn store_bit_field_to_ptr(
@@ -3819,62 +3805,136 @@ impl TackyGen {
         mem: &StructMember,
         rhs: TackyVal,
     ) -> TackyResult<TackyVal> {
-        let Some(width) = mem.bit_width else {
-            return Err("store_bit_field_to_ptr called for non-bit-field".to_string());
+        self.store_bit_field(FieldLocation::Pointer(dst_ptr), mem, rhs)
+    }
+
+    fn load_field_unit(&mut self, location: &FieldLocation, ty: CType) -> TackyVal {
+        let dst = self.fresh_tmp(ty);
+        self.emit(match location {
+            FieldLocation::Offset(name, offset) => TackyInstr::CopyFromOffset {
+                src_name: name.clone(),
+                offset: *offset,
+                dst: dst.clone(),
+            },
+            FieldLocation::Pointer(ptr) => TackyInstr::Load {
+                src_ptr: ptr.clone(),
+                dst: dst.clone(),
+            },
+        });
+        dst
+    }
+
+    fn store_field_unit(&mut self, location: FieldLocation, src: TackyVal) {
+        self.emit(match location {
+            FieldLocation::Offset(dst_name, offset) => TackyInstr::CopyToOffset {
+                dst_name,
+                offset,
+                src,
+            },
+            FieldLocation::Pointer(dst_ptr) => TackyInstr::Store { dst_ptr, src },
+        });
+    }
+
+    fn field_part_location(&mut self, location: &FieldLocation, offset: usize) -> FieldLocation {
+        let delta = offset as i64;
+        match location {
+            FieldLocation::Offset(name, offset) => {
+                FieldLocation::Offset(name.clone(), offset + delta)
+            }
+            FieldLocation::Pointer(ptr) if delta == 0 => FieldLocation::Pointer(ptr.clone()),
+            FieldLocation::Pointer(ptr) => {
+                let dst = self.fresh_tmp(CType::Pointer);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::Add,
+                    left: ptr.clone(),
+                    right: TackyVal::Constant(delta),
+                    dst: dst.clone(),
+                });
+                FieldLocation::Pointer(dst)
+            }
+        }
+    }
+
+    pub(super) fn load_bit_field(
+        &mut self,
+        location: FieldLocation,
+        mem: &StructMember,
+    ) -> TackyResult<TackyVal> {
+        let ty = Self::bit_field_storage_type(mem);
+        if mem.size == ty.size() as usize {
+            let unit = self.load_field_unit(&location, ty);
+            return self.extract_bit_field(unit, mem);
+        }
+        let width = mem.bit_width.ok_or("missing bit-field width")?;
+        let mut value = TackyVal::Constant(0);
+        for part in field_parts(mem, width) {
+            let loc = self.field_part_location(&location, part.offset);
+            let mut bits = self.load_field_unit(&loc, part.ty);
+            if mem.reverse_storage_order {
+                bits = self.byteswap_storage_value(bits, part.ty);
+            }
+            bits = self.convert_to(bits, part.ty, CType::ULong);
+            if part.skip != 0 {
+                bits = self.shift_const(
+                    TackyBinaryOp::ShiftRight,
+                    bits,
+                    CType::ULong,
+                    part.skip.into(),
+                );
+            }
+            if part.shift != 0 {
+                bits = self.shift_const(
+                    TackyBinaryOp::ShiftLeft,
+                    bits,
+                    CType::ULong,
+                    part.shift.into(),
+                );
+            }
+            value = self.bitwise_or(value, bits, CType::ULong);
+        }
+        let value = self.convert_to(value, CType::ULong, ty);
+        let aligned = StructMember {
+            bit_offset: 0,
+            reverse_storage_order: false,
+            ..mem.clone()
         };
-        let unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Load {
-            src_ptr: dst_ptr.clone(),
-            dst: unit.clone(),
-        });
-        let unit = if mem.reverse_storage_order {
-            self.byteswap_storage_value(unit, mem.member_type)
-        } else {
-            unit
-        };
-        let rhs_masked = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseAnd,
-            left: rhs,
-            right: TackyVal::Constant(Self::bit_mask(width)),
-            dst: rhs_masked.clone(),
-        });
-        let inserted = if mem.bit_offset > 0 {
-            let shifted = self.fresh_tmp(Self::bit_field_storage_type(mem));
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::ShiftLeft,
-                left: rhs_masked.clone(),
-                right: TackyVal::Constant(mem.bit_offset as i64),
-                dst: shifted.clone(),
-            });
-            shifted
-        } else {
-            rhs_masked.clone()
-        };
-        let field_mask = Self::bit_mask(width) << mem.bit_offset;
-        let cleared = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseAnd,
-            left: unit,
-            right: TackyVal::Constant(!field_mask),
-            dst: cleared.clone(),
-        });
-        let new_unit = self.fresh_tmp(Self::bit_field_storage_type(mem));
-        self.emit(TackyInstr::Binary {
-            op: TackyBinaryOp::BitwiseOr,
-            left: cleared,
-            right: inserted,
-            dst: new_unit.clone(),
-        });
-        let stored_unit = if mem.reverse_storage_order {
-            self.byteswap_storage_value(new_unit, mem.member_type)
-        } else {
-            new_unit
-        };
-        self.emit(TackyInstr::Store {
-            src: stored_unit,
-            dst_ptr,
-        });
+        self.extract_bit_field(value, &aligned)
+    }
+
+    fn store_bit_field(
+        &mut self,
+        location: FieldLocation,
+        mem: &StructMember,
+        rhs: TackyVal,
+    ) -> TackyResult<TackyVal> {
+        let width = mem.bit_width.ok_or("missing bit-field width")?;
+        let ty = Self::bit_field_storage_type(mem);
+        let rhs_masked = self.bitwise_and_const(rhs, ty, Self::bit_mask(width));
+        for part in field_parts(mem, width) {
+            let loc = self.field_part_location(&location, part.offset);
+            let mut bits = rhs_masked.clone();
+            if part.shift != 0 {
+                bits = self.shift_const(TackyBinaryOp::ShiftRight, bits, ty, part.shift.into());
+            }
+            bits = self.convert_to(bits, ty, part.ty);
+            if part.skip != 0 {
+                bits = self.shift_const(TackyBinaryOp::ShiftLeft, bits, part.ty, part.skip.into());
+            }
+            if i32::from(part.width) < part.ty.size() * 8 {
+                let mask = Self::bit_mask(part.width) << part.skip;
+                let mut unit = self.load_field_unit(&loc, part.ty);
+                if mem.reverse_storage_order {
+                    unit = self.byteswap_storage_value(unit, part.ty);
+                }
+                let cleared = self.bitwise_and_const(unit, part.ty, !mask);
+                bits = self.bitwise_and_const(bits, part.ty, mask);
+                bits = self.bitwise_or(cleared, bits, part.ty);
+            }
+            if mem.reverse_storage_order {
+                bits = self.byteswap_storage_value(bits, part.ty);
+            }
+            self.store_field_unit(loc, bits);
+        }
         Ok(self.sign_extend_bit_field_value(rhs_masked, mem, width))
     }
 
@@ -3929,15 +3989,15 @@ impl TackyGen {
         } else {
             // Scalar member: load the value
             let result = if mem.bit_width.is_some() {
-                self.fresh_tmp(Self::bit_field_storage_type(&mem))
+                self.load_bit_field(FieldLocation::Pointer(mem_ptr), &mem)?
             } else {
-                self.fresh_tmp_full(&mem_ft)
+                let result = self.fresh_tmp_full(&mem_ft);
+                self.emit(TackyInstr::Load {
+                    src_ptr: mem_ptr,
+                    dst: result.clone(),
+                });
+                result
             };
-            self.emit(TackyInstr::Load {
-                src_ptr: mem_ptr,
-                dst: result.clone(),
-            });
-            let result = self.extract_bit_field(result, &mem)?;
             let result_type = mem
                 .bit_width
                 .map(|width| Self::bit_field_promoted_type(&mem, width))

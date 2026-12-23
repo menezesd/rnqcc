@@ -1150,6 +1150,11 @@ impl StructDef {
                 }
 
                 if is_union {
+                    let occupied_size = if member_packed {
+                        usize::from(width).div_ceil(8).max(1)
+                    } else {
+                        storage_size
+                    };
                     if !m.name.is_empty() {
                         laid_out.push(StructMember {
                             name: m.name.clone(),
@@ -1157,17 +1162,16 @@ impl StructDef {
                             member_full_type: m.member_full_type.clone(),
                             flexible_array: m.flexible_array,
                             offset: 0,
-                            size: storage_size,
+                            size: occupied_size,
                             bit_width: Some(width),
-                            bit_offset: 0,
+                            bit_offset: if reverse_storage_order {
+                                (occupied_size * 8 - width as usize) as u8
+                            } else {
+                                0
+                            },
                             reverse_storage_order,
                         });
                     }
-                    let occupied_size = if member_packed {
-                        usize::from(width).div_ceil(8).max(1)
-                    } else {
-                        storage_size
-                    };
                     max_size = max_size.max(occupied_size);
                     max_align = max_align.max(storage_align);
                     continue;
@@ -1189,17 +1193,12 @@ impl StructDef {
                 }
                 let (unit_offset, unit_size, unit_type, unit_bit_offset);
                 if member_packed {
-                    // Packed: no straddle rule. Use the smallest power-of-two
-                    // window covering the field, ending at the field's last byte
-                    // so accesses never reach past the bytes it occupies.
-                    let end_bit = bit_pos + width_bits;
-                    let first_byte = bit_pos / 8;
-                    let need = end_bit.div_ceil(8) - first_byte;
-                    let window = need.next_power_of_two().max(1).min(m_size.max(need));
-                    let start_byte = (first_byte + need).saturating_sub(window);
-                    unit_offset = start_byte;
-                    unit_size = window;
-                    unit_bit_offset = bit_pos - start_byte * 8;
+                    // Keep the actual byte extent separate from the register
+                    // width. A packed field may occupy e.g. three or nine bytes.
+                    unit_offset = bit_pos / 8;
+                    unit_bit_offset = bit_pos % 8;
+                    unit_size = (unit_bit_offset + width_bits).div_ceil(8);
+                    let window = unit_size.next_power_of_two();
                     unit_type = if window == m_size {
                         m.member_type
                     } else {
@@ -1563,6 +1562,8 @@ pub enum Token {
     AttributeSymbol(SymbolAttribute),
     /// GNU `gnu_inline` function attribute.
     AttributeGnuInline,
+    /// GNU pure or const function attribute, both prohibit writes.
+    AttributeReadOnly,
     AttributeMode(String),
     AttributeVectorSize(String),
     AttributeScalarStorageOrderReverse,

@@ -2022,6 +2022,10 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 .map_or(obj_file.as_str(), |(path, _)| path.as_str());
             let mut args = gcc_arch_args(&target);
             args.extend(assembler_args.iter().filter_map(|arg| arg.to_str()));
+            let ext = extension(&artifact.path);
+            if !matches!(ext, "s" | "S") {
+                args.extend(["-x", "assembler"]);
+            }
             args.extend(["-c", artifact.path.as_str(), "-o", assembler_output]);
             if !debug && !keep_temps {
                 let result = run_command(cc, args);

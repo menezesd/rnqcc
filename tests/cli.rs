@@ -15253,6 +15253,7 @@ fn external_cpp_emits_header_dependencies_for_all_dependency_modes() {
             .arg("--isystem")
             .arg(&sys_dir)
             .arg("-E")
+            .arg("-P")
             .arg(&src)
             .output()
             .expect("failed to run rnqcc");
@@ -26734,7 +26735,7 @@ fn header_precompile_requests_leave_no_pch_and_accept_more_languages() {
         "a non-PCH .gch would be rejected by the host preprocessor"
     );
 
-    let asm = dir.path().join("five.asm");
+    let asm = dir.path().join("five.s");
     let object = dir.path().join("five.o");
     let asm_text = "\t.globl five_symbol\nfive_symbol:\n\tret\n";
     std::fs::write(&asm, asm_text).unwrap();
@@ -26767,11 +26768,12 @@ fn default_outputs_go_to_the_current_directory_and_arch_selects_target() {
         "int unit(void) { return 1; }\n",
     )
     .unwrap();
-    let output = Command::new(rnqcc())
-        .current_dir(dir.path())
-        .args(["-arch", "arm64", "-arch", "arm64", "-c", "sub/unit.c"])
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(rnqcc());
+    cmd.current_dir(dir.path());
+    if cfg!(target_os = "macos") {
+        cmd.args(["-arch", "arm64", "-arch", "arm64"]);
+    }
+    let output = cmd.args(["-c", "sub/unit.c"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(output));
     assert!(
         dir.path().join("unit.o").exists(),

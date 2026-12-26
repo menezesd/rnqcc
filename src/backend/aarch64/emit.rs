@@ -65,6 +65,9 @@ fn inline_asm_operand_text(
 ) -> io::Result<String> {
     use crate::backend::common::InlineAsmArg;
     Ok(match arg {
+        InlineAsmArg::Reg(reg, _) if modifier == Some('a') => {
+            format!("[{}]", reg_name(*reg, AsmType::Quadword)?)
+        }
         InlineAsmArg::Reg(reg, ty) => {
             let ty = match modifier {
                 Some('w') => AsmType::Longword,
@@ -609,6 +612,25 @@ fn data_offset_i32(offset: i64) -> std::io::Result<i32> {
             format!("AArch64 data offset {} is out of range", offset),
         )
     })
+}
+
+fn emit_local_address(
+    w: &mut dyn Write,
+    target: &Target,
+    label: &str,
+    dst: &str,
+) -> io::Result<()> {
+    let label = target.local_label(label);
+    match target.os {
+        TargetOs::Linux => {
+            writeln!(w, "\tadrp {dst}, {label}")?;
+            writeln!(w, "\tadd {dst}, {dst}, :lo12:{label}")
+        }
+        TargetOs::MacOs => {
+            writeln!(w, "\tadrp {dst}, {label}@PAGE")?;
+            writeln!(w, "\tadd {dst}, {dst}, {label}@PAGEOFF")
+        }
+    }
 }
 
 fn emit_load_data_address(
@@ -2859,14 +2881,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
                 AsmOperand::Reg(reg) => reg_name(*reg, AsmType::Quadword)?,
                 _ => "x9",
             };
-            writeln!(w, "\tadrp {}, {}@PAGE", dst_reg, target.local_label(label))?;
-            writeln!(
-                w,
-                "\tadd {}, {}, {}@PAGEOFF",
-                dst_reg,
-                dst_reg,
-                target.local_label(label)
-            )?;
+            emit_local_address(w, target, label, dst_reg)?;
             store_operand(w, target, AsmType::Quadword, dst_reg, dst)
         }
         AsmInstr::BuiltinSetjmp {
@@ -2876,8 +2891,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             end_label,
         } => {
             let buf_reg = load_operand(w, target, AsmType::Quadword, buf, Reg::R11)?;
-            writeln!(w, "\tadrp x9, {}@PAGE", target.local_label(label))?;
-            writeln!(w, "\tadd x9, x9, {}@PAGEOFF", target.local_label(label))?;
+            emit_local_address(w, target, label, "x9")?;
             writeln!(w, "\tstr x9, [{}]", buf_reg)?;
             writeln!(w, "\tadd x10, {}, #8", buf_reg)?;
             writeln!(w, "\tmov x9, sp")?;
@@ -3002,11 +3016,20 @@ fn emit_function(
     w: &mut dyn Write,
     function: &AsmFunction,
     target: &Target,
+    section: Option<&String>,
 ) -> std::io::Result<()> {
     let name = target.show_symbol(&function.name);
-    writeln!(w, "\t.text")?;
+    if let Some(section) = section {
+        writeln!(w, "\t.section {section},\"ax\",@progbits")?;
+        writeln!(w, "\t.p2align 2")?;
+    } else {
+        writeln!(w, "\t.text")?;
+    }
     if function.global {
         writeln!(w, "\t.globl {}", name)?;
+    }
+    if target.os == TargetOs::Linux {
+        writeln!(w, "\t.type {name}, %function")?;
     }
     writeln!(w, "{}:", name)?;
     let instructions = &function.instructions;
@@ -3086,6 +3109,9 @@ fn emit_function(
             instr => emit_instruction(w, instr, target)?,
         }
         index += 1;
+    }
+    if target.os == TargetOs::Linux {
+        writeln!(w, "\t.size {name}, .-{name}")?;
     }
     Ok(())
 }
@@ -3319,7 +3345,12 @@ fn emit_static_init(w: &mut dyn Write, init: &StaticInit, target: &Target) -> st
     }
 }
 
-fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, target: &Target) -> std::io::Result<()> {
+fn emit_static_var(
+    w: &mut dyn Write,
+    sv: &AsmStaticVar,
+    target: &Target,
+    section: Option<&String>,
+) -> std::io::Result<()> {
     let label = target.show_symbol(&sv.name);
     let alignment = data_alignment(sv.alignment);
     let all_zero = !sv.init_values.is_empty()
@@ -3388,13 +3419,23 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, target: &Target) -> std
         );
     }
 
-    if all_zero {
+    if let Some(section) = section.filter(|_| !sv.thread_local) {
+        crate::backend::common::emit_elf_data_section(w, section)?;
+    } else if all_zero {
         writeln!(w, "\t.bss")?;
     } else {
         writeln!(w, "\t.data")?;
     }
     if sv.global {
         writeln!(w, "\t.globl {}", label)?;
+    }
+    if target.os == TargetOs::Linux {
+        writeln!(w, "\t.type {label}, %object")?;
+        writeln!(
+            w,
+            "\t.size {label}, {}",
+            static_init_total_size(&sv.init_values)?
+        )?;
     }
     writeln!(w, "\t.balign {}", alignment)?;
     writeln!(w, "{}:", label)?;
@@ -3451,25 +3492,18 @@ fn emit_stack_note(w: &mut dyn Write, target: &Target) -> std::io::Result<()> {
 pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::io::Result<()> {
     let file = std::fs::File::create(assembly_file)?;
     let mut file = std::io::BufWriter::new(file);
-    let defined = crate::backend::common::defined_symbols(program);
     let elf_weak = crate::backend::common::elf_weak_symbols(program, target);
-    for item in &program.top_level {
-        if let AsmTopLevel::StaticVar(sv) = item {
-            if let Some(directive) =
-                crate::backend::common::symbol_marker_directive(&sv.name, &defined, target)
-            {
-                file.write_all(directive.as_bytes())?;
-            }
-        }
-    }
+    let sections = crate::backend::common::emit_symbol_directives(&mut file, program, target)?;
     for item in &program.top_level {
         match item {
             AsmTopLevel::Function(func) if elf_weak.contains(&func.name) => {
                 let mut func = func.clone();
                 func.global = false;
-                emit_function(&mut file, &func, target)?;
+                emit_function(&mut file, &func, target, sections.get(func.name.as_str()))?;
             }
-            AsmTopLevel::Function(func) => emit_function(&mut file, func, target)?,
+            AsmTopLevel::Function(func) => {
+                emit_function(&mut file, func, target, sections.get(func.name.as_str()))?
+            }
             AsmTopLevel::StaticVar(sv) => {
                 // Symbol markers were emitted ahead of the definitions.
                 if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
@@ -3477,9 +3511,9 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> std::
                 } else if elf_weak.contains(&sv.name) {
                     let mut sv = sv.clone();
                     sv.global = false;
-                    emit_static_var(&mut file, &sv, target)?;
+                    emit_static_var(&mut file, &sv, target, sections.get(sv.name.as_str()))?;
                 } else if SymbolAttribute::from_marker(&sv.name).is_none() {
-                    emit_static_var(&mut file, sv, target)?;
+                    emit_static_var(&mut file, sv, target, sections.get(sv.name.as_str()))?;
                 }
             }
             AsmTopLevel::StaticConstant(sc) => emit_static_constant(&mut file, sc, target)?,
@@ -4031,7 +4065,7 @@ mod tests {
             ],
         };
 
-        emit_function(&mut out, &function, &Target::aarch64_linux())
+        emit_function(&mut out, &function, &Target::aarch64_linux(), None)
             .map_err(|err| err.to_string())?;
         let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
 
@@ -4069,7 +4103,7 @@ mod tests {
             ],
         };
         let mut out = Vec::new();
-        emit_function(&mut out, &function, &Target::aarch64_linux())
+        emit_function(&mut out, &function, &Target::aarch64_linux(), None)
             .map_err(|err| err.to_string())?;
         let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
 

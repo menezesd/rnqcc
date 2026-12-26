@@ -1371,8 +1371,23 @@ pub fn virtual_long_double_limits(
     }
 }
 
+pub(super) fn short_wchar_enabled(flags: &[OsString]) -> bool {
+    flags
+        .iter()
+        .rev()
+        .find_map(|flag| match flag.to_str()? {
+            "-fshort-wchar" => Some(true),
+            "-fno-short-wchar" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 fn virtual_wide_header(header: &str, macros: &HashMap<String, MacroDef>) -> String {
-    let wchar_type = if macros.contains_key("__WCHAR_UNSIGNED__") {
+    let wchar_type = if matches!(macros.get("__SIZEOF_WCHAR_T__"), Some(MacroDef::Object(size)) if size == "2")
+    {
+        "unsigned short"
+    } else if macros.contains_key("__WCHAR_UNSIGNED__") {
         "unsigned int"
     } else {
         "int"
@@ -6642,6 +6657,20 @@ pub fn internal_preprocess(
     }
     apply_language_standard(&mut macros, invocation.std_flags);
     apply_optimization_flags(&mut macros, invocation.std_flags);
+    if short_wchar_enabled(invocation.std_flags) {
+        for (name, value) in [
+            ("__WCHAR_TYPE__", "unsigned short"),
+            ("__WCHAR_WIDTH__", "16"),
+            ("__WCHAR_UNSIGNED__", "1"),
+            ("__WCHAR_MAX__", "65535"),
+            ("__SIZEOF_WCHAR_T__", "2"),
+        ] {
+            define_builtin_macro(&mut macros, name, value);
+        }
+        if invocation.target.arch == Arch::AArch64 {
+            define_builtin_macro(&mut macros, "__ARM_SIZEOF_WCHAR_T", "2");
+        }
+    }
     apply_cli_macros(&mut macros, invocation.cli_macros)?;
     let mut include_stack = Vec::new();
     let mut once_files = HashSet::new();

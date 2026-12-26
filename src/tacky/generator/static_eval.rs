@@ -257,6 +257,22 @@ pub(super) fn eval_static_expr_full_type_with_structs(
             FullType::Array { elem, .. } | FullType::Pointer(elem) => Some(*elem),
             _ => None,
         },
+        Exp::Constant(_)
+        | Exp::UIntConstant(_)
+        | Exp::LongConstant(_)
+        | Exp::ULongConstant(_)
+        | Exp::Int128Constant(_)
+        | Exp::UInt128Constant(_)
+        | Exp::DoubleConstant(_)
+        | Exp::LongDoubleConstant(_)
+        | Exp::SizeOf(_)
+        | Exp::SizeOfType(..)
+        | Exp::AlignOfType(_) => {
+            eval_static_integer_expr_ctype(exp, full_types).map(FullType::Scalar)
+        }
+        Exp::Binary(op, ..) if static_binary_op_yields_int(op) => {
+            Some(FullType::Scalar(CType::Int))
+        }
         _ => eval_static_expr_full_type(exp, full_types),
     }
 }

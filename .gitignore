@@ -4,6 +4,8 @@ __pycache__/
 *.o
 *.s
 !/tests/fixtures/aarch64_linux_abi/start.s
+!/tests/fixtures/linux_arm64/*.s
+!/tests/fixtures/linux_x86_64/*.s
 *.i
 
 # Local compiler test binaries generated in the repository root.

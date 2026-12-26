@@ -33,6 +33,9 @@ pub struct CompatibilityOptions {
     pub permissive: bool,
     pub gnu_inline_mode: bool,
     pub no_builtin: bool,
+    pub freestanding: bool,
+    pub general_regs_only: bool,
+    pub short_wchar: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -436,11 +439,24 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     let mapped_source = strip_preprocessor_line_markers_with_map(&source);
 
     // Lex
-    let spanned_tokens =
+    let mut spanned_tokens =
         lex::lex_spanned_with_line_map(&mapped_source.source, mapped_source.line_map.clone())
             .map_err(|err| {
                 render_lex_error(&mapped_source.source, &mapped_source.line_map, &err)
             })?;
+    // With short wchar_t, L literals use the same code units and type as
+    // u literals. Normalize before parsing so this also covers .i inputs.
+    if compatibility.short_wchar {
+        for spanned in &mut spanned_tokens {
+            match &mut spanned.token {
+                Token::WideStringLiteral(s) => {
+                    spanned.token = Token::Utf16StringLiteral(std::mem::take(s))
+                }
+                Token::WideCharLiteral(c) => spanned.token = Token::Utf16CharLiteral(*c),
+                _ => {}
+            }
+        }
+    }
     let tokens: Vec<_> = spanned_tokens
         .iter()
         .map(|spanned| spanned.token.clone())
@@ -518,14 +534,34 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     }
 
     // Optimize TACKY IR
-    optimize::optimize_program(&mut tacky_program, opt_flags);
+    let mut inline = tacky_output.inline;
+    if opt_flags.interprocedural_constant_propagation {
+        inline.specialize_switches(&mut tacky_program);
+        if compatibility.freestanding && opt_flags.eliminate_unreachable_code {
+            // Discard generic wrappers before collecting direct-call facts.
+            inline.prune_internal(&mut tacky_program);
+        }
+    }
+    optimize::optimize_with_linkage(
+        &mut tacky_program,
+        opt_flags,
+        compatibility.freestanding,
+        &inline.owners,
+    );
+    if opt_flags.eliminate_unreachable_code || opt_flags.inline_functions {
+        inline.prune(&mut tacky_program);
+    }
     validate_tacky_program(&tacky_program).map_err(|err| Diagnostic::tacky(err).render())?;
     if dumps.tacky {
         eprintln!("{:#?}", tacky_program);
     }
 
     // Generate assembly IR and emit
-    let asm_program = backend::codegen(&tacky_program, target, no_coalescing)?;
+    let asm_program = if compatibility.general_regs_only && *target == Target::aarch64_linux() {
+        backend::aarch64::codegen::gen_with_options(&tacky_program, target, no_coalescing, true)?
+    } else {
+        backend::codegen(&tacky_program, target, no_coalescing)?
+    };
     validate_asm_program(&asm_program)?;
     if *stage == Stage::Codegen {
         println!("{:#?}", asm_program);

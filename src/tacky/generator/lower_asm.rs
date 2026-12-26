@@ -88,7 +88,13 @@ fn goto_template(
     use crate::backend::common::{parse_inline_asm_template, TemplatePiece};
     use std::fmt::Write;
     let mut names: Vec<_> = operands.iter().map(|o| o.name.clone()).collect();
-    names.extend(labels.iter().cloned().map(Some));
+    names.extend(labels.iter().map(|name| {
+        Some(
+            name.split_once(".local.")
+                .map_or(name.as_str(), |(original, _)| original)
+                .to_owned(),
+        )
+    }));
     let mut result = String::new();
     for piece in parse_inline_asm_template(template, &names)? {
         match piece {
@@ -135,6 +141,7 @@ impl TackyGen {
     pub(super) fn emit_inline_asm(&mut self, asm: InlineAsmStatement) -> TackyResult<()> {
         let arch = self.target.arch;
         let num_outputs = asm.outputs.len();
+        let mut template = asm.template;
         let mut operands: Vec<TackyAsmOperand> = Vec::with_capacity(num_outputs + asm.inputs.len());
         // Outputs that must be stored through a pointer after the asm runs.
         let mut write_backs: Vec<(TackyVal, TackyVal)> = Vec::new();
@@ -150,7 +157,63 @@ impl TackyGen {
                 ));
             }
             let early_clobber = output.constraint.contains('&');
-            match classify_constraint(&output.constraint, arch)? {
+            let class = if let Some(cc) = output.constraint.strip_prefix("=@cc") {
+                // A flag output has no placeholder in the user template. Read
+                // the flags before any write-back or register restoration.
+                let ty = self.typeof_exp(&output.expr).to_ctype();
+                if arch != Arch::X86_64
+                    || !asm.labels.is_empty()
+                    || !matches!(
+                        cc,
+                        "a" | "ae"
+                            | "b"
+                            | "be"
+                            | "c"
+                            | "e"
+                            | "g"
+                            | "ge"
+                            | "l"
+                            | "le"
+                            | "na"
+                            | "nae"
+                            | "nb"
+                            | "nbe"
+                            | "nc"
+                            | "ne"
+                            | "ng"
+                            | "nge"
+                            | "nl"
+                            | "nle"
+                            | "no"
+                            | "np"
+                            | "ns"
+                            | "nz"
+                            | "o"
+                            | "p"
+                            | "pe"
+                            | "po"
+                            | "s"
+                            | "z"
+                    )
+                    || ty.is_floating()
+                    || matches!(ty, CType::Pointer | CType::Void | CType::Struct)
+                    || ty.size() > 8
+                {
+                    return Err(format!(
+                        "unsupported asm flag output \"{}\"",
+                        output.constraint
+                    ));
+                }
+                template.push_str(&format!("\nset{cc} %b{index}"));
+                if ty.size() > 1 {
+                    // A 32-bit write also zeroes the upper half of a 64-bit register.
+                    template.push_str(&format!("\nmovzbl %b{index}, %k{index}"));
+                }
+                ConstraintClass::Reg(None)
+            } else {
+                classify_constraint(&output.constraint, arch)?
+            };
+            match class {
                 ConstraintClass::Mem => {
                     let address = self.emit_asm_operand_address(output.expr)?;
                     operands.push(TackyAsmOperand {
@@ -247,17 +310,18 @@ impl TackyGen {
                         &input.expr,
                         &self.struct_defs,
                         &self.full_types,
-                    )
-                    .ok_or_else(|| {
-                        format!(
-                            "asm operand with constraint \"{}\" requires an integer constant",
-                            input.constraint
-                        )
-                    })?;
+                    );
+                    // Inline wrappers can receive the required constant from a caller.
+                    // Keep the operand until we know which wrappers are reachable.
+                    let val = if let Some(constant) = constant {
+                        TackyVal::Constant(constant.value)
+                    } else {
+                        self.emit_exp(input.expr)?.0
+                    };
                     TackyAsmOperand {
                         name: input.name,
                         kind: TackyAsmOperandKind::Imm,
-                        val: TackyVal::Constant(constant.value),
+                        val,
                         tied_to: None,
                         early_clobber: false,
                     }
@@ -312,7 +376,6 @@ impl TackyGen {
         }
         operands.extend(tied_inputs);
 
-        let mut template = asm.template;
         let mut num_outputs = num_outputs;
         let selector = if asm.labels.is_empty() {
             None

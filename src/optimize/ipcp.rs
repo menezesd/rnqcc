@@ -3,6 +3,98 @@ use std::collections::{HashMap, HashSet};
 
 use super::instr_utils::for_each_instr_defined_var;
 
+/// Gather functions returning the same scalar on every live path. In a
+/// freestanding image we can also see through strong public definitions.
+pub(super) fn constant_returns(
+    items: &[TackyTopLevel],
+    freestanding: bool,
+    propagated: &HashSet<String>,
+) -> HashMap<String, (i64, bool)> {
+    let weak: HashSet<_> = items
+        .iter()
+        .filter_map(|item| {
+            let TackyTopLevel::StaticVar(v) = item else {
+                return None;
+            };
+            let (SymbolAttribute::Weak, name) = SymbolAttribute::from_marker(&v.name)? else {
+                return None;
+            };
+            Some(name)
+        })
+        .collect();
+    let mut results = HashMap::new();
+    'function: for item in items {
+        let TackyTopLevel::Function(f) = item else {
+            continue;
+        };
+        if (f.global && !freestanding)
+            || f.hidden_return
+            || propagated.contains(&f.name)
+            || weak.contains(f.name.as_str())
+            || !(super::constant_folding::is_integer_scalar_type(f.return_type)
+                || f.return_type == CType::Pointer)
+        {
+            continue;
+        }
+        let mut result = None;
+        let mut trivial = true;
+        for instr in &f.body {
+            match instr {
+                TackyInstr::Label(_) | TackyInstr::Nop => (),
+                TackyInstr::Return(TackyVal::Constant(v)) if result.is_none_or(|n| n == *v) => {
+                    result = Some(*v)
+                }
+                TackyInstr::Return(_) => continue 'function,
+                _ => trivial = false,
+            }
+        }
+        if let Some(v) = result {
+            results.insert(f.name.clone(), (v, trivial));
+        }
+    }
+    results
+}
+
+/// Arguments were evaluated separately. Retain any nontrivial body for
+/// its side effects, including calls which may never return.
+pub(super) fn propagate_returns(
+    f: &mut TackyFunction,
+    constants: &HashMap<String, (i64, bool)>,
+) -> bool {
+    let mut insertions = Vec::new();
+    let mut changed = false;
+    for (i, instr) in f.body.iter_mut().enumerate() {
+        if let TackyInstr::FunCall {
+            name,
+            dst: TackyVal::Var(dst),
+            indirect: false,
+            hidden_return: false,
+            ..
+        } = instr
+        {
+            if let Some(&(value, trivial)) = constants.get(name) {
+                if !dst.starts_with("__rnqcc_tmp.") {
+                    continue;
+                }
+                let copy = TackyInstr::Copy {
+                    src: TackyVal::Constant(value),
+                    dst: TackyVal::Var(dst.clone()),
+                };
+                if trivial {
+                    *instr = copy;
+                } else {
+                    insertions.push((i + 1, copy));
+                }
+                changed = true;
+            }
+        }
+    }
+    for (index, instr) in insertions.into_iter().rev() {
+        f.body.insert(index, instr);
+    }
+    changed
+}
+
 #[derive(Debug, Clone)]
 struct IpcpFunctionInfo {
     params: Vec<String>,
@@ -17,7 +109,7 @@ pub(super) fn interprocedural_constant_propagation(program: &mut TackyProgram) {
     if functions.is_empty() {
         return;
     }
-    collect_ipcp_call_facts(&program.top_level, &mut functions);
+    collect_ipcp_call_facts(&program.top_level, &mut functions, true);
     if !functions
         .values()
         .any(|info| ipcp_constants_to_apply(info).next().is_some())
@@ -89,9 +181,29 @@ fn collect_ipcp_functions(program: &TackyProgram) -> HashMap<String, IpcpFunctio
     functions
 }
 
+pub(super) fn private_parameters(program: &TackyProgram) -> HashMap<String, Vec<Option<String>>> {
+    let mut funcs = collect_ipcp_functions(program);
+    collect_ipcp_call_facts(&program.top_level, &mut funcs, false);
+    funcs
+        .into_iter()
+        .filter(|(_, f)| f.saw_call && !f.address_escaped)
+        .map(|(name, f)| {
+            (
+                name,
+                f.params
+                    .into_iter()
+                    .zip(f.blocked)
+                    .map(|(p, b)| (!b).then_some(p))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 fn collect_ipcp_call_facts(
     top_level: &[TackyTopLevel],
     functions: &mut HashMap<String, IpcpFunctionInfo>,
+    track_constants: bool,
 ) {
     for top in top_level {
         match top {
@@ -123,6 +235,9 @@ fn collect_ipcp_call_facts(
                                 continue;
                             }
                             info.saw_call = true;
+                            if !track_constants {
+                                continue;
+                            }
                             for (idx, arg) in args.iter().enumerate() {
                                 let Some(constant) = ipcp_constant_arg(arg) else {
                                     info.blocked[idx] = true;

@@ -344,6 +344,46 @@ pub enum AsmInstr {
     X87Compare,
 }
 
+/// Collect named ELF sections and emit visibility directives before definitions.
+pub fn emit_symbol_directives<'a>(
+    file: &mut dyn std::io::Write,
+    program: &'a AsmProgram,
+    target: &crate::target::Target,
+) -> std::io::Result<std::collections::HashMap<&'a str, String>> {
+    use crate::target::TargetOs;
+    let defined = defined_symbols(program);
+    let mut sections = std::collections::HashMap::new();
+    for item in &program.top_level {
+        if let AsmTopLevel::StaticVar(sv) = item {
+            if target.os == TargetOs::Linux {
+                if let Some((SymbolAttribute::Section(section), name)) =
+                    SymbolAttribute::from_marker(&sv.name)
+                {
+                    sections.insert(name, section);
+                }
+            }
+            if let Some(directive) = symbol_marker_directive(&sv.name, &defined, target) {
+                file.write_all(directive.as_bytes())?;
+            }
+        }
+    }
+    Ok(sections)
+}
+
+pub fn emit_elf_data_section(w: &mut dyn std::io::Write, section: &str) -> std::io::Result<()> {
+    let flags = if section.split('.').any(|s| s == "rodata") {
+        "a"
+    } else {
+        "aw"
+    };
+    let kind = if section == ".bss" || section.starts_with(".bss.") {
+        "nobits"
+    } else {
+        "progbits"
+    };
+    writeln!(w, "\t.section {section},\"{flags}\",@{kind}")
+}
+
 /// Returns the assembler section directive for the marker objects the parser
 /// synthesizes for GNU `constructor`/`destructor` functions.
 pub fn init_function_section(name: &str, target: &crate::target::Target) -> Option<&'static str> {
@@ -416,7 +456,9 @@ pub fn symbol_marker_directive(
         (SymbolAttribute::Used, TargetOs::MacOs, true) => ".no_dead_strip",
         // ELF linkers only discard whole sections, and `used` does not promise
         // to survive that.
-        (SymbolAttribute::Used, ..) => return None,
+        (SymbolAttribute::Error | SymbolAttribute::Used | SymbolAttribute::Section(_), ..) => {
+            return None
+        }
     };
     Some(format!("\t{directive} {label}\n"))
 }

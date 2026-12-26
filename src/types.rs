@@ -1448,27 +1448,37 @@ pub enum StaticInit {
 
 /// GNU attributes that change how a symbol is linked, not how it is compiled.
 /// They reach the backends as marker statics named after the symbol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SymbolAttribute {
+    Error,
+    Section(String),
     Weak,
     /// Must be kept even if nothing seems to reference it.
     Used,
 }
 
 impl SymbolAttribute {
-    pub fn marker_prefix(self) -> &'static str {
+    pub fn marker_name(&self, symbol: &str) -> String {
         match self {
-            Self::Weak => "__rnqcc_weak_",
-            Self::Used => "__rnqcc_used_",
+            Self::Error => format!("__rnqcc_error_{symbol}"),
+            Self::Weak => format!("__rnqcc_weak_{symbol}"),
+            Self::Used => format!("__rnqcc_used_{symbol}"),
+            Self::Section(section) => format!("__rnqcc_section_{section}:{symbol}"),
         }
     }
 
     /// Splits a marker static's name into its attribute and symbol.
     pub fn from_marker(name: &str) -> Option<(Self, &str)> {
-        [Self::Weak, Self::Used].into_iter().find_map(|attribute| {
-            let symbol = name.strip_prefix(attribute.marker_prefix())?;
-            Some((attribute, symbol))
-        })
+        if let Some(marker) = name.strip_prefix("__rnqcc_section_") {
+            let (section, symbol) = marker.split_once(':')?;
+            return Some((Self::Section(section.to_owned()), symbol));
+        }
+        if let Some(symbol) = name.strip_prefix("__rnqcc_error_") {
+            return Some((Self::Error, symbol));
+        }
+        name.strip_prefix("__rnqcc_weak_")
+            .map(|n| (Self::Weak, n))
+            .or_else(|| name.strip_prefix("__rnqcc_used_").map(|n| (Self::Used, n)))
     }
 }
 
@@ -1559,7 +1569,9 @@ pub enum Token {
     AttributeNoreturn,
     AttributeNoInstrumentFunction,
     AttributeDeprecated(Option<String>),
+    AsmStackPointer(Arch),
     AttributeAlias(String),
+    AttributeWeakRef(String),
     /// GNU `cleanup(function)` variable attribute.
     AttributeCleanup(String),
     /// GNU `constructor` (false) or `destructor` (true) function attribute.
@@ -1841,6 +1853,7 @@ pub enum BlockItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageClass {
+    StackPointer,
     Static,
     Extern,
     Typedef,

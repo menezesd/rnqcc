@@ -445,6 +445,7 @@ impl Parser {
     }
 
     pub(super) fn parse_declaration(&mut self) -> ParseResult<Declaration> {
+        self.pending_weakref = None;
         if self.eat(&Token::Semicolon) {
             return Ok(Declaration::TypedefDecl);
         }
@@ -617,6 +618,17 @@ impl Parser {
         let pre_attrs = self.consume_declaration_attributes()?;
         let decl_tree = self.parse_declarator_tree()?;
         let post_attrs = self.consume_declaration_attributes()?;
+        if post_attrs.stack_pointer
+            && self.typedef_scopes.len() == 1
+            && self.tokens[spec_start..self.pos].contains(&Token::KWRegister)
+        {
+            if !matches!(base_type, CType::Long | CType::ULong) || !self.at(&Token::Semicolon) {
+                return Err(self.format_error(
+                    "expected an uninitialized register long bound to the stack pointer",
+                ));
+            }
+            sc = Some(StorageClass::StackPointer);
+        }
         let first_alignment = [decl_alignment, pre_attrs.alignment, post_attrs.alignment]
             .into_iter()
             .flatten()
@@ -829,6 +841,45 @@ impl Parser {
             if let Some(alignment) = first_alignment {
                 self.function_alignments
                     .insert(name.clone(), alignment.get());
+            }
+            if let Some(target) = self.pending_alias.take() {
+                if body.is_some() {
+                    return Err(self.format_error("function alias cannot have a body"));
+                }
+                let alias = self.target.show_symbol(&name);
+                let symbol = self.target.show_symbol(&target);
+                let public = !sc.as_ref().is_some_and(StorageClass::is_static)
+                    && !self
+                        .pending_symbol_attributes
+                        .contains(&SymbolAttribute::Weak);
+                let binding = if public {
+                    format!(".globl {alias}\n")
+                } else {
+                    String::new()
+                };
+                self.pending_declarations.push(Self::toplevel_asm_marker(
+                    format!("alias_{name}"),
+                    format!("{binding}.set {alias}, {symbol}"),
+                ));
+            }
+            if let Some(target) = self.pending_weakref.take() {
+                if !sc.as_ref().is_some_and(StorageClass::is_static) || body.is_some() {
+                    return Err(self.format_error("weakref requires a static function declaration"));
+                }
+                if self.init_function_names.insert(format!("weakref:{name}")) {
+                    let alias = self.target.show_symbol(&name);
+                    let symbol = self.target.show_symbol(&target);
+                    let directive = match self.target.os {
+                        crate::target::TargetOs::Linux => format!(".weakref {alias}, {symbol}"),
+                        crate::target::TargetOs::MacOs => {
+                            format!(".weak_reference {symbol}\n.set {alias}, {symbol}")
+                        }
+                    };
+                    self.pending_declarations.push(Self::toplevel_asm_marker(
+                        format!("weakref_{name}"),
+                        directive,
+                    ));
+                }
             }
             for attribute in std::mem::take(&mut self.pending_symbol_attributes) {
                 if self
@@ -1415,6 +1466,17 @@ impl Parser {
         Ok(info)
     }
 
+    fn parse_label_name(&mut self) -> ParseResult<String> {
+        let name = self.parse_identifier()?;
+        Ok(self
+            .local_labels
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&name))
+            .cloned()
+            .unwrap_or(name))
+    }
+
     pub(super) fn parse_identifier(&mut self) -> ParseResult<String> {
         match self.advance()? {
             Token::Identifier(name) => Ok(name),
@@ -1477,6 +1539,9 @@ impl Parser {
     }
 
     pub(super) fn parse_scoped_block_items(&mut self) -> ParseResult<Block> {
+        // An expression in a declaration's initializer may open another
+        // block. Its first statement must not consume the enclosing type.
+        let outer_structs = std::mem::take(&mut self.pending_struct_decls);
         let mut items = Vec::new();
         while !self.at(&Token::CloseBrace) {
             if self.peek().is_none() {
@@ -1498,6 +1563,7 @@ impl Parser {
             // Emit extra items from multi-declarator parsing
             items.append(&mut self.pending_block_items);
         }
+        self.pending_struct_decls = outer_structs;
         Ok(items)
     }
 
@@ -1628,8 +1694,10 @@ impl Parser {
         param_vla_bounds: &[VarDeclaration],
     ) -> ParseResult<Block> {
         let mut pending_type_decls = std::mem::take(&mut self.pending_struct_decls);
+        let attributes = std::mem::take(&mut self.pending_symbol_attributes);
         let body =
             self.parse_function_body_with_values(function_name, initial_values, param_vla_bounds)?;
+        self.pending_symbol_attributes = attributes;
         pending_type_decls.append(&mut self.pending_struct_decls);
         self.pending_struct_decls = pending_type_decls;
         Ok(body)
@@ -1647,6 +1715,20 @@ impl Parser {
             }
         };
         self.expect_token(Token::CloseBrace)?;
+        // A final labeled expression still supplies the statement expression's value.
+        while matches!(
+            block.last(),
+            Some(BlockItem::Statement(Statement::Label(_, _)))
+        ) {
+            let Some(BlockItem::Statement(Statement::Label(name, body))) = block.pop() else {
+                unreachable!()
+            };
+            block.push(BlockItem::Statement(Statement::Label(
+                name,
+                Box::new(Statement::Null),
+            )));
+            block.push(BlockItem::Statement(*body));
+        }
         let (result, result_type) = match block.pop() {
             Some(BlockItem::Statement(Statement::Expression(exp))) => {
                 let full_type = self.typeof_expression(&exp)?;
@@ -1967,6 +2049,16 @@ impl Parser {
                     name.clone(),
                     Self::function_full_type(full_type.clone(), &func_info),
                 )?;
+                for attribute in std::mem::take(&mut self.pending_symbol_attributes) {
+                    if attribute == SymbolAttribute::Error
+                        && self
+                            .init_function_names
+                            .insert(format!("{attribute:?}:{name}"))
+                    {
+                        self.pending_declarations
+                            .push(Self::symbol_marker(attribute, &name));
+                    }
+                }
                 let param_value_types =
                     Self::param_value_types(&func_info.params, &func_info.param_full_types);
                 let body = if self.at(&Token::OpenBrace) {
@@ -2215,7 +2307,7 @@ impl Parser {
                         }
                     }
                     2 => asm.clobbers.push(self.parse_asm_string()?),
-                    _ => asm.labels.push(self.parse_identifier()?),
+                    _ => asm.labels.push(self.parse_label_name()?),
                 }
                 if !self.eat(&Token::Comma) {
                     break;
@@ -2393,7 +2485,7 @@ impl Parser {
                     self.expect_token(Token::Semicolon)?;
                     Ok(Statement::IndirectGoto(target))
                 } else {
-                    let label = self.parse_identifier()?;
+                    let label = self.parse_label_name()?;
                     self.expect_token(Token::Semicolon)?;
                     Ok(Statement::Goto(label))
                 }
@@ -2453,7 +2545,12 @@ impl Parser {
             Some(Token::Identifier(name)) if name == "__label__" => {
                 self.advance()?;
                 loop {
-                    self.parse_identifier()?;
+                    let name = self.parse_identifier()?;
+                    let unique = format!("{name}.local.{}", self.pos);
+                    let scope = self.local_labels.last_mut().unwrap();
+                    if scope.insert(name.clone(), unique).is_some() {
+                        return Err(self.format_error(&format!("duplicate local label '{name}'")));
+                    }
                     if !self.eat(&Token::Comma) {
                         break;
                     }
@@ -2466,7 +2563,7 @@ impl Parser {
                 if self.pos + 1 < self.tokens.len()
                     && self.tokens[self.pos + 1] == Token::Colon =>
             {
-                let name = self.parse_identifier()?;
+                let name = self.parse_label_name()?;
                 self.expect_token(Token::Colon)?;
                 let stmt = if self.at(&Token::CloseBrace) {
                     Box::new(Statement::Null)
@@ -2924,13 +3021,16 @@ impl Parser {
                     let member = self.parse_identifier()?;
                     expr = Exp::Arrow(Box::new(expr), member);
                 }
-                Some(Token::OpenParen) if !matches!(expr, Exp::Var(_)) => {
+                Some(Token::OpenParen) => {
                     // Indirect call through expression: expr(args)
                     // e.g., ops[0](1,2) or get_func()(args)
                     self.advance()?;
                     let args = self.parse_arg_list()?;
                     self.expect_token(Token::CloseParen)?;
-                    expr = Exp::IndirectCall(Box::new(expr), args);
+                    expr = match expr {
+                        Exp::Var(name) => Exp::FunctionCall(name, args),
+                        other => Exp::IndirectCall(Box::new(other), args),
+                    };
                 }
                 _ => break,
             }
@@ -2999,7 +3099,7 @@ impl Parser {
         match self.peek().cloned() {
             Some(Token::LogicalAnd) => {
                 self.advance()?;
-                let label = self.parse_identifier()?;
+                let label = self.parse_label_name()?;
                 Ok(Exp::LabelAddress(label))
             }
             Some(Token::KWGeneric) => {
@@ -3286,6 +3386,44 @@ impl Parser {
                             );
                         }
                         return Ok(Exp::Cast(CType::Void, None, Box::new(Exp::Constant(0))));
+                    }
+                    // Fold integer bit counts before array bounds, static
+                    // assertions and designated initializers are evaluated.
+                    if let [arg] = args.as_slice() {
+                        if matches!(
+                            name.as_str(),
+                            "__builtin_clz"
+                                | "__builtin_clzl"
+                                | "__builtin_clzll"
+                                | "__builtin_ffs"
+                                | "__builtin_ffsl"
+                                | "__builtin_ffsll"
+                        ) {
+                            if let Some(value) = self.eval_integer_constant_exp_with_layout(arg) {
+                                let result = match name.as_str() {
+                                    "__builtin_ffs" => Some(if value as u32 == 0 {
+                                        0
+                                    } else {
+                                        (value as u32).trailing_zeros() + 1
+                                    }),
+                                    "__builtin_ffsl" | "__builtin_ffsll" => Some(if value == 0 {
+                                        0
+                                    } else {
+                                        (value as u64).trailing_zeros() + 1
+                                    }),
+                                    "__builtin_clz" if value as u32 != 0 => {
+                                        Some((value as u32).leading_zeros())
+                                    }
+                                    "__builtin_clzl" | "__builtin_clzll" if value != 0 => {
+                                        Some((value as u64).leading_zeros())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(n) = result {
+                                    return Ok(Exp::Constant(n.into()));
+                                }
+                            }
+                        }
                     }
                     if name == "__builtin_constant_p" {
                         if args.len() > 1 {

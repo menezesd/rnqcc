@@ -113,6 +113,18 @@ pub(super) fn prune_unreferenced_inline_functions(
                 TackyTopLevel::StaticVar(var) => {
                     for init in &var.init_values {
                         static_init_references(init, &mut add);
+                        if var.name.starts_with("__rnqcc_toplevel_asm_") {
+                            if let StaticInit::StringInit(text, _) = init {
+                                for word in text.split(|ch: char| {
+                                    !(ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '$')
+                                }) {
+                                    add(word);
+                                    if let Some(symbol) = word.strip_prefix('_') {
+                                        add(symbol);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 TackyTopLevel::StaticConstant(constant) => {

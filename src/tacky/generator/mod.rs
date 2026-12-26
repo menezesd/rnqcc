@@ -10,6 +10,61 @@ mod lower_expr;
 mod lower_init;
 mod prune;
 mod static_eval;
+mod varargs;
+
+/// Retain ownership information until optimized calls and dead branches
+/// have been removed, so unused header helpers do not leave references.
+pub(crate) struct InlineInfo {
+    functions: HashSet<String>,
+    pub(crate) owners: HashMap<String, String>,
+    selectors: HashMap<String, String>,
+}
+
+impl InlineInfo {
+    pub(crate) fn prune_internal(&mut self, program: &mut TackyProgram) {
+        for item in &program.top_level {
+            if let TackyTopLevel::Function(f) = item {
+                if !f.global && !self.owners.contains_key(&f.name) {
+                    self.functions.insert(f.name.clone());
+                }
+            } else if let TackyTopLevel::StaticVar(s) = item {
+                if !s.global
+                    && !s.name.starts_with("__rnqcc_")
+                    && !self.owners.contains_key(&s.name)
+                    && s.init_values.iter().any(|init| {
+                        matches!(
+                            init,
+                            StaticInit::PointerInit(_) | StaticInit::PointerInitOffset(_, _)
+                        )
+                    })
+                {
+                    self.functions.insert(s.name.clone());
+                }
+            }
+        }
+        self.prune(program);
+    }
+
+    pub(crate) fn specialize_switches(&mut self, program: &mut TackyProgram) {
+        if crate::optimize::specialize_inline(
+            &mut program.top_level,
+            &mut self.functions,
+            &program.symbol_types,
+            Some(&self.selectors),
+        ) {
+            self.prune(program);
+        }
+    }
+
+    pub(crate) fn prune(&self, program: &mut TackyProgram) {
+        prune::prune_unreferenced_inline_functions(
+            &mut program.top_level,
+            &self.functions,
+            &self.owners,
+        );
+    }
+}
+
 use static_eval::*;
 
 type BuiltinFunctionInfo = (&'static str, CType, FullType, Vec<CType>, Option<PtrInfo>);
@@ -124,6 +179,7 @@ impl StaticWideIntegerConstant {
     }
 }
 
+#[derive(PartialEq)]
 struct StaticAddressConstant {
     base: Option<String>,
     offset: i64,
@@ -347,6 +403,7 @@ pub struct TackyGen {
     /// Names that are functions, even when their prototype is not visible at
     /// the current source position.
     function_symbols: HashSet<String>,
+    stack_pointer_vars: HashSet<String>,
     file_scope_symbols: HashSet<String>,
     /// Function return full types
     func_full_types: IndexMap<String, FullType>,
@@ -424,6 +481,7 @@ impl TackyGen {
             full_types: IndexMap::new(),
             func_types: IndexMap::new(),
             function_symbols: HashSet::new(),
+            stack_pointer_vars: HashSet::new(),
             file_scope_symbols: HashSet::new(),
             func_full_types: IndexMap::new(),
             func_param_full_types: IndexMap::new(),
@@ -797,6 +855,29 @@ impl TackyGen {
     fn static_address_constant(&mut self, exp: &Exp) -> Option<StaticAddressConstant> {
         match exp {
             Exp::Conditional(cond, yes, no) => {
+                // A declaration macro may compare a callback with a typed
+                // null pointer solely to check its signature. Even a weak
+                // symbol has a known result when both arms name that symbol.
+                if let Exp::Binary(BinaryOp::Equal | BinaryOp::NotEqual, lhs, rhs) = cond.as_ref() {
+                    if matches!(rhs.as_ref(), Exp::Cast(CType::Pointer, _, _))
+                        && self
+                            .static_address_constant(rhs)
+                            .is_some_and(|a| a.base.is_none() && a.offset == 0)
+                    {
+                        if let Some(address) = self.static_address_constant(lhs) {
+                            if address
+                                .base
+                                .as_ref()
+                                .is_some_and(|n| self.function_symbols.contains(n))
+                                && [yes, no].iter().all(|arm| {
+                                    self.static_address_constant(arm).as_ref() == Some(&address)
+                                })
+                            {
+                                return Some(address);
+                            }
+                        }
+                    }
+                }
                 let take_yes = eval_static_condition(
                     cond,
                     &self.struct_defs,
@@ -1024,6 +1105,7 @@ impl TackyGen {
 
     fn static_lvalue_address_constant(&mut self, exp: &Exp) -> Option<StaticAddressConstant> {
         match exp {
+            Exp::StringLiteral(_) => self.static_address_constant(exp),
             Exp::Var(name) => Some(StaticAddressConstant {
                 base: Some(name.clone()),
                 offset: 0,
@@ -2230,21 +2312,21 @@ impl TackyGen {
 
     /// A null pointer constant in the C sense: an integer constant zero, or
     /// one cast to `void *`.
-    fn is_c_null_pointer_constant(exp: &Exp) -> bool {
-        match exp {
-            Exp::Constant(0)
-            | Exp::LongConstant(0)
-            | Exp::UIntConstant(0)
-            | Exp::ULongConstant(0) => true,
-            Exp::Cast(_, Some(FullType::Pointer(inner)), value) => {
-                matches!(inner.as_ref(), FullType::Scalar(CType::Void))
-                    && Self::is_c_null_pointer_constant(value)
+    fn is_c_null_pointer_constant(&self, exp: &Exp, ty: &FullType) -> bool {
+        let operand = match exp {
+            Exp::Cast(_, Some(FullType::Pointer(inner)), value)
+                if matches!(inner.as_ref(), FullType::Scalar(CType::Void)) =>
+            {
+                if !Self::is_integer_full_type(&self.typeof_exp(value)) {
+                    return false;
+                }
+                value.as_ref()
             }
-            Exp::Cast(ctype, None, value) => {
-                *ctype != CType::Pointer && Self::is_c_null_pointer_constant(value)
-            }
-            _ => false,
-        }
+            _ if Self::is_integer_full_type(ty) => exp,
+            _ => return false,
+        };
+        eval_static_integer_constant_exp_with_context(operand, &self.struct_defs, &self.full_types)
+            .is_some_and(|constant| constant.value == 0)
     }
 
     fn is_null_pointer_constant(exp: &Exp) -> bool {
@@ -2618,10 +2700,10 @@ impl TackyGen {
                 let e = self.typeof_exp(else_e);
                 // C11 6.5.15p6: a null pointer constant arm takes the other
                 // arm's pointer type (`p ? (T *)p : NULL` is a `T *`).
-                if Self::is_c_null_pointer_constant(then_e) && e.is_pointer() {
+                if e.is_pointer() && self.is_c_null_pointer_constant(then_e, &t) {
                     return e;
                 }
-                if Self::is_c_null_pointer_constant(else_e) && t.is_pointer() {
+                if t.is_pointer() && self.is_c_null_pointer_constant(else_e, &e) {
                     return t;
                 }
                 match (&t, &e) {
@@ -2950,6 +3032,9 @@ impl TackyGen {
             return val;
         }
         if to == CType::Bool {
+            // The integer zero operand below is an int. Make the promotion
+            // explicit so the comparison never reads past a byte or halfword.
+            let val = self.convert_to(val, from, from.promote());
             let dst = self.fresh_tmp(CType::Bool);
             if from.is_floating() {
                 let zero = self.fresh_tmp(from);
@@ -3227,6 +3312,20 @@ impl TackyGen {
     // Expression emission
     // --------------------------------------------------------
 
+    // AArch64 variable shifts use two registers of the result width. Read
+    // the count at its declared width before extending or narrowing it.
+    // Every defined count fits in the promoted left operand's type.
+    fn shift_count_type(&self, value: CType, count: CType) -> CType {
+        if self.target.arch == Arch::AArch64
+            && matches!(value.size(), 4 | 8)
+            && value.size() != count.promote().size()
+        {
+            value
+        } else {
+            count.promote()
+        }
+    }
+
     fn compound_result(
         &mut self,
         op: BinaryOp,
@@ -3239,7 +3338,10 @@ impl TackyGen {
         // Shift operands are promoted independently. The count must never
         // change the width or signedness of the shifted value.
         let (ty, count_or_rhs) = if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight) {
-            (lhs_type.promote(), rhs_type.promote())
+            (
+                lhs_type.promote(),
+                self.shift_count_type(lhs_type.promote(), rhs_type),
+            )
         } else {
             let common = CType::common(lhs_type, rhs_type);
             (common, common)
@@ -4594,6 +4696,28 @@ impl TackyGen {
     }
 
     fn emit_var(&mut self, name: String) -> TackyResult<(TackyVal, CType)> {
+        if self.stack_pointer_vars.contains(&name) {
+            let ty = self.get_full_type(&name).to_ctype();
+            let val = self.fresh_tmp(ty);
+            self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
+                template: match self.target.arch {
+                    Arch::AArch64 => "mov %0, sp",
+                    Arch::X86_64 => "movq %%rsp, %0",
+                }
+                .into(),
+                operands: vec![TackyAsmOperand {
+                    name: None,
+                    kind: TackyAsmOperandKind::Reg { specific: None },
+                    val: val.clone(),
+                    tied_to: None,
+                    early_clobber: false,
+                }],
+                num_outputs: 1,
+                clobbers: vec![],
+                basic: false,
+            })));
+            return Ok((val, ty));
+        }
         if let Some(message) = self.deprecated_vars.get(&name).cloned() {
             if self.warned_deprecated_vars.insert(name.clone()) {
                 self.warn_deprecated_declaration(&name, message);
@@ -4966,6 +5090,35 @@ impl TackyGen {
         width: i64,
         arg_exp: Exp,
     ) -> TackyResult<(TackyVal, CType)> {
+        // A loop in the IR obscures constant masks in compile-time checks.
+        // Apply the builtin's argument conversion before counting bits.
+        if let Some(arg) = eval_static_integer_constant_exp_with_context(
+            &arg_exp,
+            &self.struct_defs,
+            &self.full_types,
+        )
+        .filter(|v| !v.is_double)
+        {
+            let bits = if width == 32 {
+                arg.value as u32 as u64
+            } else {
+                arg.value as u64
+            };
+            let leading = bits.leading_zeros() - (64 - width as u32);
+            let result = match kind {
+                BitBuiltinKind::Ffs if bits == 0 => 0,
+                BitBuiltinKind::Ffs => bits.trailing_zeros() + 1,
+                BitBuiltinKind::Ctz => bits.trailing_zeros().min(width as u32),
+                BitBuiltinKind::Clz => leading,
+                BitBuiltinKind::Clrsb if width == 32 => {
+                    (bits as i32).leading_ones().max(leading) - 1
+                }
+                BitBuiltinKind::Clrsb => bits.leading_ones().max(leading) - 1,
+                BitBuiltinKind::Popcount => bits.count_ones(),
+                BitBuiltinKind::Parity => bits.count_ones() & 1,
+            };
+            return Ok((TackyVal::Constant(i64::from(result)), CType::Int));
+        }
         let (arg, from_type) = self.emit_exp(arg_exp)?;
         let value = self.convert_to(arg, from_type, arg_type);
         let result = self.fresh_tmp(CType::Int);
@@ -5897,6 +6050,10 @@ pub fn generate_with_target_options_and_warnings(
 
     for decl in &program.declarations {
         if let Declaration::VarDecl(vd) = decl {
+            if vd.storage_class == Some(StorageClass::StackPointer) {
+                gen.stack_pointer_vars.insert(vd.name.clone());
+                continue;
+            }
             global_vars.insert(vd.name.clone());
             if let Some(target) = &vd.alias {
                 top_level.push(TackyTopLevel::Alias {
@@ -5959,7 +6116,9 @@ pub fn generate_with_target_options_and_warnings(
                 Some(_) if matches!(vd.var_type, CType::Int128 | CType::UInt128) => None,
                 Some(exp) => Some(
                     gen.eval_static_scalar_init_for_type(&Some(exp.clone()), vd.var_type)
-                        .map_err(|_| "Global initializer must be constant".to_string())?,
+                        .map_err(|err| {
+                            format!("Global initializer must be constant for {}: {err}", vd.name)
+                        })?,
                 ),
                 None => None,
             };
@@ -6392,6 +6551,7 @@ pub fn generate_with_target_options_and_warnings(
     // kept when referenced; see `prune`.
     let mut prunable_inline_functions: HashSet<String> = HashSet::new();
     let mut inline_targets = HashMap::new();
+    let mut selectors = HashMap::new();
     let mut static_owner: HashMap<String, String> = HashMap::new();
     for decl in program.declarations {
         match decl {
@@ -6412,6 +6572,19 @@ pub fn generate_with_target_options_and_warnings(
                 }
                 let is_inline = fd.is_inline;
                 let gnu_inline = fd.gnu_inline;
+                let selector = fd.body.as_ref().and_then(|body| {
+                    body.iter().find_map(|item| {
+                        if let BlockItem::Statement(Statement::Switch {
+                            control: Exp::Var(name),
+                            ..
+                        }) = item
+                        {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
                 if let Some(mut tf) = gen
                     .emit_function(fd)
                     .map_err(|err| format!("in function '{fname}': {err}"))?
@@ -6430,6 +6603,9 @@ pub fn generate_with_target_options_and_warnings(
                         fname = tf.name.clone();
                     }
                     if is_inline && !tf.global {
+                        if let Some(name) = selector.filter(|n| tf.params.contains(n)) {
+                            selectors.insert(tf.name.clone(), name);
+                        }
                         prunable_inline_functions.insert(tf.name.clone());
                     }
                     top_level.push(TackyTopLevel::Function(tf));
@@ -6569,6 +6745,28 @@ pub fn generate_with_target_options_and_warnings(
         &prunable_inline_functions,
         &static_owner,
     );
+    if crate::optimize::specialize_inline(
+        &mut top_level,
+        &mut prunable_inline_functions,
+        &gen.symbol_types,
+        None,
+    ) {
+        prune::prune_unreferenced_inline_functions(
+            &mut top_level,
+            &prunable_inline_functions,
+            &static_owner,
+        );
+        for item in &top_level {
+            if let TackyTopLevel::Function(func) = item {
+                if crate::optimize::needs_asm_constant(func) {
+                    return Err(format!(
+                        "in function '{}': asm immediate operand requires an integer constant",
+                        func.name
+                    ));
+                }
+            }
+        }
+    }
     Ok(TackyOutput {
         program: TackyProgram {
             top_level,
@@ -6582,6 +6780,11 @@ pub fn generate_with_target_options_and_warnings(
             var_struct_tags,
         },
         warnings: gen.warnings,
+        inline: InlineInfo {
+            functions: prunable_inline_functions,
+            owners: static_owner,
+            selectors,
+        },
     })
 }
 

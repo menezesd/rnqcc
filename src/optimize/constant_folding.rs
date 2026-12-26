@@ -141,18 +141,63 @@ pub(super) fn constant_folding(
     instructions: Vec<TackyInstr>,
     types: &indexmap::IndexMap<String, CType>,
 ) -> (Vec<TackyInstr>, bool) {
-    let mut const_map: HashMap<String, KnownConstant> = HashMap::new();
+    fold_with_arguments(instructions, types, None)
+}
+
+/// For asm specialization, immutable parameters are known even at block
+/// boundaries. Resolve call inputs only on the analysis copy of the body.
+pub(super) fn fold_with_arguments(
+    instructions: Vec<TackyInstr>,
+    types: &indexmap::IndexMap<String, CType>,
+    arguments: Option<&HashMap<String, i64>>,
+) -> (Vec<TackyInstr>, bool) {
+    let params: HashMap<_, _> = arguments
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| {
+            let ty = *types.get(name)?;
+            is_integer_scalar_type(ty).then(|| {
+                (
+                    name.clone(),
+                    KnownConstant {
+                        value: TackyVal::Constant(cast_integer_constant(*value, ty)),
+                        value_type: ty,
+                    },
+                )
+            })
+        })
+        .collect();
+    let mut const_map = params.clone();
     let mut changed = false;
 
     let folded = instructions
         .into_iter()
-        .map(|instr| {
-            if let TackyInstr::Label(_) = &instr {
-                const_map.clear();
-                return instr;
+        .map(|mut instr| {
+            if arguments.is_some() {
+                match &mut instr {
+                    TackyInstr::FunCall { args, .. } => {
+                        for arg in args {
+                            *arg = resolve_val(arg, &const_map);
+                        }
+                    }
+                    TackyInstr::InlineAsm(asm) => {
+                        for operand in &mut asm.operands {
+                            if operand.kind == TackyAsmOperandKind::Imm {
+                                operand.val = resolve_val(&operand.val, &const_map);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if is_constant_folding_barrier(&instr) {
+            if matches!(instr, TackyInstr::Label(_)) || is_constant_folding_barrier(&instr) {
                 const_map.clear();
+                if !params.is_empty() {
+                    const_map.clone_from(&params);
+                }
+                if matches!(instr, TackyInstr::Label(_)) {
+                    return instr;
+                }
             }
 
             let src_type_hint = match &instr {
@@ -1424,7 +1469,7 @@ fn integer_all_ones_constant(dst_type: CType) -> TackyVal {
     integer_tacky_constant(cast_integer_constant_wide(-1, dst_type), dst_type)
 }
 
-fn is_integer_scalar_type(ty: CType) -> bool {
+pub(super) fn is_integer_scalar_type(ty: CType) -> bool {
     !matches!(
         ty,
         CType::Void

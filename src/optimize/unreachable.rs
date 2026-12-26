@@ -75,6 +75,27 @@ fn unreachable_code_pass(
         }
     }
 
+    // Fallthrough-only labels needlessly break constant propagation, e.g.
+    // the loop header in a do { ... } while (0) assertion macro.
+    if !result.iter().any(|i| {
+        matches!(
+            i,
+            TackyInstr::JumpIndirect(_) | TackyInstr::BuiltinSetjmp { .. }
+        )
+    }) {
+        for instr in &result {
+            if let TackyInstr::Jump(label)
+            | TackyInstr::JumpIfZero(_, label)
+            | TackyInstr::JumpIfNotZero(_, label)
+            | TackyInstr::NonlocalJump(label) = instr
+            {
+                addressed.insert(label.clone());
+            }
+        }
+        let before = result.len();
+        result.retain(|i| !matches!(i, TackyInstr::Label(label) if !addressed.contains(label)));
+        changed |= result.len() != before;
+    }
     let (cleaned, cleaned_changed) = remove_redundant_fallthrough_jumps(result);
     (cleaned, changed || cleaned_changed || threaded_changed)
 }

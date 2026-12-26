@@ -1120,13 +1120,7 @@ fn unreachable_cleanup_threads_jump_chain_and_drops_middle_block() {
         &HashSet::new(),
     );
 
-    assert_eq!(
-        func.body,
-        vec![
-            TackyInstr::Label("end".to_string()),
-            TackyInstr::Return(TackyVal::Constant(3))
-        ]
-    );
+    assert_eq!(func.body, vec![TackyInstr::Return(TackyVal::Constant(3))]);
 }
 
 #[test]

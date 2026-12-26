@@ -145,7 +145,6 @@ struct Resolver {
     continue_labels: Vec<String>,
     functions: HashMap<String, FunctionSignature>,
     var_full_types: HashMap<String, FullType>,
-    struct_members: HashMap<String, Vec<MemberDeclaration>>,
     struct_defs: IndexMap<String, StructDef>,
     transparent_unions: HashMap<String, FullType>,
     implicit_functions: HashMap<String, FunctionSignature>,
@@ -195,7 +194,6 @@ impl Resolver {
             continue_labels: Vec::new(),
             functions: HashMap::new(),
             var_full_types: HashMap::new(),
-            struct_members: HashMap::new(),
             struct_defs: IndexMap::new(),
             transparent_unions: HashMap::new(),
             implicit_functions: HashMap::new(),
@@ -299,10 +297,6 @@ impl Resolver {
 
     fn record_var_full_type(&mut self, name: &str, full_type: FullType) {
         self.var_full_types.insert(name.to_string(), full_type);
-    }
-
-    fn record_struct_members(&mut self, tag: String, members: Vec<MemberDeclaration>) {
-        self.struct_members.insert(tag, members);
     }
 
     fn record_struct_def(&mut self, declaration: &StructDeclaration) -> ResolveResult<()> {
@@ -791,7 +785,6 @@ impl Resolver {
                     &resolved_body,
                     &mut cases,
                     &self.var_full_types,
-                    &self.struct_members,
                     &self.struct_defs,
                 )?;
                 Statement::Switch {
@@ -955,7 +948,6 @@ impl Resolver {
                             }
                         })
                         .collect();
-                    self.record_struct_members(unique_tag.clone(), resolved_members.clone());
                     let resolved_decl = StructDeclaration {
                         tag: unique_tag,
                         members: resolved_members,
@@ -1135,7 +1127,6 @@ fn collect_cases(
     stmt: &Statement,
     cases: &mut Vec<SwitchCase>,
     var_full_types: &HashMap<String, FullType>,
-    struct_members: &HashMap<String, Vec<MemberDeclaration>>,
     struct_defs: &IndexMap<String, StructDef>,
 ) -> ResolveResult<()> {
     match stmt {
@@ -1145,20 +1136,15 @@ fn collect_cases(
             body,
             label,
         } => {
-            let val = eval_integer_constant_value_with_type_context(
-                value,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .map(switch_case_value_from_integer_constant)
-            .ok_or_else(|| Diagnostic::resolve(DiagnosticKind::NonConstantCaseValue))?;
+            let val =
+                eval_integer_constant_value_with_type_context(value, var_full_types, struct_defs)
+                    .map(switch_case_value_from_integer_constant)
+                    .ok_or_else(|| Diagnostic::resolve(DiagnosticKind::NonConstantCaseValue))?;
             let end_val = if let Some(end_value) = end_value {
                 Some(
                     eval_integer_constant_value_with_type_context(
                         end_value,
                         var_full_types,
-                        struct_members,
                         struct_defs,
                     )
                     .map(switch_case_value_from_integer_constant)
@@ -1172,7 +1158,7 @@ fn collect_cases(
                 end_value: end_val,
                 label: label.clone(),
             });
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?;
+            collect_cases(body, cases, var_full_types, struct_defs)?;
         }
         Statement::Default { body, label } => {
             cases.push(SwitchCase {
@@ -1180,33 +1166,25 @@ fn collect_cases(
                 end_value: None,
                 label: label.clone(),
             });
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?;
+            collect_cases(body, cases, var_full_types, struct_defs)?;
         }
         Statement::Block(items) => {
             for item in items {
                 if let BlockItem::Statement(s) = item {
-                    collect_cases(s, cases, var_full_types, struct_members, struct_defs)?;
+                    collect_cases(s, cases, var_full_types, struct_defs)?;
                 }
             }
         }
         Statement::If(_, then_s, else_s) => {
-            collect_cases(then_s, cases, var_full_types, struct_members, struct_defs)?;
+            collect_cases(then_s, cases, var_full_types, struct_defs)?;
             if let Some(e) = else_s {
-                collect_cases(e, cases, var_full_types, struct_members, struct_defs)?;
+                collect_cases(e, cases, var_full_types, struct_defs)?;
             }
         }
-        Statement::While { body, .. } => {
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?
-        }
-        Statement::DoWhile { body, .. } => {
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?
-        }
-        Statement::For { body, .. } => {
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?
-        }
-        Statement::Label(_, body) => {
-            collect_cases(body, cases, var_full_types, struct_members, struct_defs)?
-        }
+        Statement::While { body, .. } => collect_cases(body, cases, var_full_types, struct_defs)?,
+        Statement::DoWhile { body, .. } => collect_cases(body, cases, var_full_types, struct_defs)?,
+        Statement::For { body, .. } => collect_cases(body, cases, var_full_types, struct_defs)?,
+        Statement::Label(_, body) => collect_cases(body, cases, var_full_types, struct_defs)?,
         Statement::Switch { .. } => {}
         _ => {}
     }
@@ -1366,7 +1344,7 @@ fn constant_type_alignment(ft: &FullType) -> Option<usize> {
 fn expression_full_type_with_context(
     exp: &Exp,
     var_full_types: &HashMap<String, FullType>,
-    struct_members: &HashMap<String, Vec<MemberDeclaration>>,
+    struct_defs: &IndexMap<String, StructDef>,
 ) -> Option<FullType> {
     match exp {
         Exp::Var(name) => var_full_types.get(name).cloned(),
@@ -1391,46 +1369,42 @@ fn expression_full_type_with_context(
         }
         Exp::Cast(ctype, None, _) => Some(FullType::Scalar(*ctype)),
         Exp::Unary(UnaryOp::AddrOf, inner) => Some(FullType::Pointer(Box::new(
-            expression_full_type_with_context(inner, var_full_types, struct_members)?,
+            expression_full_type_with_context(inner, var_full_types, struct_defs)?,
         ))),
         Exp::Unary(UnaryOp::Deref, inner) => {
-            match expression_full_type_with_context(inner, var_full_types, struct_members)? {
+            match expression_full_type_with_context(inner, var_full_types, struct_defs)? {
                 FullType::Pointer(pointee) => Some(*pointee),
                 _ => None,
             }
         }
         Exp::Subscript(arr, _) => {
-            match expression_full_type_with_context(arr, var_full_types, struct_members)? {
+            match expression_full_type_with_context(arr, var_full_types, struct_defs)? {
                 FullType::Array { elem, .. } => Some(*elem),
                 FullType::Pointer(pointee) => Some(*pointee),
                 _ => None,
             }
         }
         Exp::Dot(inner, member) => {
-            let tag =
-                match expression_full_type_with_context(inner, var_full_types, struct_members)? {
-                    FullType::Struct(tag) => tag,
-                    _ => return None,
-                };
-            struct_members
+            let tag = match expression_full_type_with_context(inner, var_full_types, struct_defs)? {
+                FullType::Struct(tag) => tag,
+                _ => return None,
+            };
+            struct_defs
                 .get(&tag)?
-                .iter()
-                .find(|m| m.name == *member)
+                .find_member(member)
                 .map(|m| m.member_full_type.clone())
         }
         Exp::Arrow(inner, member) => {
-            let tag =
-                match expression_full_type_with_context(inner, var_full_types, struct_members)? {
-                    FullType::Pointer(pointee) => match *pointee {
-                        FullType::Struct(tag) => tag,
-                        _ => return None,
-                    },
+            let tag = match expression_full_type_with_context(inner, var_full_types, struct_defs)? {
+                FullType::Pointer(pointee) => match *pointee {
+                    FullType::Struct(tag) => tag,
                     _ => return None,
-                };
-            struct_members
+                },
+                _ => return None,
+            };
+            struct_defs
                 .get(&tag)?
-                .iter()
-                .find(|m| m.name == *member)
+                .find_member(member)
                 .map(|m| m.member_full_type.clone())
         }
         _ => None,
@@ -1440,13 +1414,11 @@ fn expression_full_type_with_context(
 fn eval_integer_constant_value_with_type_context(
     exp: &Exp,
     var_full_types: &HashMap<String, FullType>,
-    struct_members: &HashMap<String, Vec<MemberDeclaration>>,
     struct_defs: &IndexMap<String, StructDef>,
 ) -> Option<IntegerConstantValue> {
     match exp {
         Exp::SizeOf(inner) => {
-            let full_type =
-                expression_full_type_with_context(inner, var_full_types, struct_members)?;
+            let full_type = expression_full_type_with_context(inner, var_full_types, struct_defs)?;
             if full_type.contains_vla_placeholder_with(struct_defs) {
                 return None;
             }
@@ -1467,39 +1439,27 @@ fn eval_integer_constant_value_with_type_context(
             CType::ULong,
         )),
         Exp::Cast(target, ft, inner) => {
-            let value = eval_integer_constant_value_with_type_context(
-                inner,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .or_else(|| eval_integer_constant_value(inner))?;
+            let value =
+                eval_integer_constant_value_with_type_context(inner, var_full_types, struct_defs)
+                    .or_else(|| eval_integer_constant_value(inner))?;
             Some(cast_integer_constant(
                 value,
                 ft.as_ref().map_or(*target, FullType::to_ctype),
             ))
         }
         Exp::Unary(op, inner) => {
-            let inner = eval_integer_constant_value_with_type_context(
-                inner,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .or_else(|| eval_integer_constant_value(inner))?;
+            let inner =
+                eval_integer_constant_value_with_type_context(inner, var_full_types, struct_defs)
+                    .or_else(|| eval_integer_constant_value(inner))?;
             eval_integer_constant_value(&Exp::Unary(
                 op.clone(),
                 Box::new(integer_constant_exp_from_value(inner)?),
             ))
         }
         Exp::Binary(op, left, right) => {
-            let left = eval_integer_constant_value_with_type_context(
-                left,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .or_else(|| eval_integer_constant_value(left))?;
+            let left =
+                eval_integer_constant_value_with_type_context(left, var_full_types, struct_defs)
+                    .or_else(|| eval_integer_constant_value(left))?;
             if (matches!(op, BinaryOp::LogicalAnd) && left.value == 0)
                 || (matches!(op, BinaryOp::LogicalOr) && left.value != 0)
             {
@@ -1508,13 +1468,9 @@ fn eval_integer_constant_value_with_type_context(
                     CType::Int,
                 ));
             }
-            let right = eval_integer_constant_value_with_type_context(
-                right,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .or_else(|| eval_integer_constant_value(right))?;
+            let right =
+                eval_integer_constant_value_with_type_context(right, var_full_types, struct_defs)
+                    .or_else(|| eval_integer_constant_value(right))?;
             eval_integer_constant_value(&Exp::Binary(
                 op.clone(),
                 Box::new(integer_constant_exp_from_value(left)?),
@@ -1522,18 +1478,13 @@ fn eval_integer_constant_value_with_type_context(
             ))
         }
         Exp::Conditional(cond, then_exp, else_exp) => {
-            let cond = eval_integer_constant_value_with_type_context(
-                cond,
-                var_full_types,
-                struct_members,
-                struct_defs,
-            )
-            .or_else(|| eval_integer_constant_value(cond))?;
+            let cond =
+                eval_integer_constant_value_with_type_context(cond, var_full_types, struct_defs)
+                    .or_else(|| eval_integer_constant_value(cond))?;
             let selected = if cond.value != 0 { then_exp } else { else_exp };
             let value = eval_integer_constant_value_with_type_context(
                 selected,
                 var_full_types,
-                struct_members,
                 struct_defs,
             )
             .or_else(|| eval_integer_constant_value(selected))?;
@@ -1811,7 +1762,6 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                             }
                         })
                         .collect();
-                    resolver.record_struct_members(unique_tag.clone(), resolved_members.clone());
                     let resolved_decl = StructDeclaration {
                         tag: unique_tag,
                         members: resolved_members,
@@ -1929,7 +1879,6 @@ mod tests {
         assert_eq!(constant_type_size(&oversized), None);
         assert!(eval_integer_constant_value_with_type_context(
             &Exp::SizeOfType(CType::ULong, oversized),
-            &HashMap::new(),
             &HashMap::new(),
             &IndexMap::new(),
         )

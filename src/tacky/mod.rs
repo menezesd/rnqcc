@@ -13,6 +13,7 @@ pub type TackyResult<T> = Result<T, String>;
 pub struct TackyOutput {
     pub program: TackyProgram,
     pub warnings: Vec<Warning>,
+    pub(crate) inline: generator::InlineInfo,
 }
 
 /// Generate TACKY IR with default options (host target, no instrumentation)

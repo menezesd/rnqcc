@@ -3806,6 +3806,7 @@ fn convert_function(
     program: &TackyProgram,
     long_double_consts: &mut Vec<(String, f64)>,
     no_coalescing: bool,
+    general_regs_only: bool,
 ) -> Result<AsmFunction, String> {
     let types = &program.symbol_types;
     let array_sizes = &program.array_sizes;
@@ -3839,7 +3840,24 @@ fn convert_function(
         slots: &raw_stack_slots,
         register_vars: &register_vars,
     };
-    let stack_size = stack_layout.local_stack_size;
+    let varargs = *target == Target::aarch64_linux()
+        && function
+            .body
+            .iter()
+            .any(|i| matches!(i, TackyInstr::VaStart { .. }));
+    // Keep a pristine va_list header followed by the saved GP and SIMD
+    // arguments. Each va_start receives a fresh copy of the header.
+    let va_base = stack_layout.local_stack_size;
+    let va_size = if !varargs {
+        0
+    } else if general_regs_only {
+        96
+    } else {
+        224
+    };
+    let stack_size = va_base
+        .checked_add(va_size)
+        .ok_or("AArch64 va_list frame overflow")?;
     let saves_link_register = function.body.iter().any(|instr| match instr {
         TackyInstr::FunCall { .. } => true,
         TackyInstr::Binary {
@@ -3905,6 +3923,25 @@ fn convert_function(
     }
     if let Some(offset) = link_register_offset {
         instructions.push(AsmInstr::AArch64SaveLink(offset));
+    }
+    let va_slot = |offset: i32| AsmOperand::Stack(i64::from(va_base + offset));
+    if varargs {
+        for (index, reg) in ARG_REGS.into_iter().enumerate() {
+            instructions.push(AsmInstr::Mov(
+                AsmType::Quadword,
+                AsmOperand::Reg(reg),
+                va_slot(32 + index as i32 * 8),
+            ));
+        }
+        if !general_regs_only {
+            for (index, reg) in FP_ARG_REGS.into_iter().enumerate() {
+                instructions.push(AsmInstr::Mov(
+                    AsmType::Double,
+                    AsmOperand::Xmm(reg),
+                    va_slot(96 + index as i32 * 16),
+                ));
+            }
+        }
     }
     for local in &stack_layout.large_locals {
         let Some((base_slot, base_offset)) = large_local_offsets.get(&local.name).copied() else {
@@ -4116,6 +4153,27 @@ fn convert_function(
     }
     let va_start_stack_offset =
         stack_byte_offset(frame_size, align_stack_slots(stack_param_bytes, 8)?)?;
+    if varargs {
+        instructions.push(AsmInstr::Lea(
+            AsmOperand::Stack(i64::from(va_start_stack_offset)),
+            va_slot(0),
+        ));
+        instructions.push(AsmInstr::Lea(va_slot(96), va_slot(8)));
+        instructions.push(AsmInstr::Lea(va_slot(va_size), va_slot(16)));
+        let gr_offs = (gp_param_count as i64 - 8) * 8;
+        let vr_offs = if general_regs_only {
+            0
+        } else {
+            (fp_param_count as i64 - 8) * 16
+        };
+        for (off, val) in [(24, gr_offs), (28, vr_offs)] {
+            instructions.push(AsmInstr::Mov(
+                AsmType::Longword,
+                AsmOperand::Imm(val),
+                va_slot(off),
+            ));
+        }
+    }
     let i128_ctx = Aarch64I128Context {
         function_name: &function.name,
         types,
@@ -5772,7 +5830,11 @@ fn convert_function(
             }
             TackyInstr::VaStart { dst } => {
                 instructions.push(AsmInstr::Lea(
-                    AsmOperand::Stack(i64::from(va_start_stack_offset)),
+                    if varargs {
+                        va_slot(0)
+                    } else {
+                        AsmOperand::Stack(i64::from(va_start_stack_offset))
+                    },
                     val_operand(dst, &stack_slots, global_vars)?,
                 ));
             }
@@ -6574,6 +6636,15 @@ pub fn gen(
     target: &Target,
     no_coalescing: bool,
 ) -> Result<AsmProgram, String> {
+    gen_with_options(program, target, no_coalescing, false)
+}
+
+pub(crate) fn gen_with_options(
+    program: &TackyProgram,
+    target: &Target,
+    no_coalescing: bool,
+    general_regs_only: bool,
+) -> Result<AsmProgram, String> {
     let mut top_level = Vec::with_capacity(program.top_level.len());
     let mut long_double_consts = Vec::with_capacity(program.top_level.len());
     for item in &program.top_level {
@@ -6585,6 +6656,7 @@ pub fn gen(
                     program,
                     &mut long_double_consts,
                     no_coalescing,
+                    general_regs_only,
                 )?;
                 rewrite_tls_operands(&mut function, &program.thread_local_vars);
                 top_level.push(AsmTopLevel::Function(function));

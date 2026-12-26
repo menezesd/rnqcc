@@ -1551,6 +1551,32 @@ impl TackyGen {
             }
             (FullType::Array { elem, size }, Exp::ArrayInit(elems)) => {
                 self.reject_flexible_array_struct_array_initializer(base_ft)?;
+                // A designated initializer may extend a trailing flexible
+                // member. The builder records its actual end including gaps.
+                if *size == 0 && elems.iter().any(|e| matches!(e, Exp::DesignatedInit(..))) {
+                    let mut next = 0usize;
+                    let mut bound = 0usize;
+                    for item in elems {
+                        if let Exp::DesignatedInit(path, _) = item {
+                            if let Some(Designator::Index(i) | Designator::IndexRange(_, i)) =
+                                path.first()
+                            {
+                                next = Self::eval_designator_index(i)
+                                    .and_then(|v| usize::try_from(v).ok())
+                                    .ok_or_else(|| "invalid flexible array index".to_string())?;
+                            }
+                        }
+                        next = next
+                            .checked_add(1)
+                            .ok_or_else(|| "flexible array size overflow".to_string())?;
+                        bound = bound.max(next);
+                    }
+                    let complete = FullType::Array {
+                        elem: elem.clone(),
+                        size: bound,
+                    };
+                    return self.put_static_initializer(builder, &complete, init, base_offset);
+                }
                 // For a flexible member with one braced initializer per
                 // element, the outer braces already belong to the array.
                 // Give the list walker the actual bound so it preserves each
@@ -1768,27 +1794,6 @@ impl TackyGen {
                     .get(tag)
                     .cloned()
                     .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                if def.is_union && elems.len() == 1 && matches!(elems[0], Exp::ArrayInit(_)) {
-                    let Exp::ArrayInit(inner_elems) = &elems[0] else {
-                        return Err("internal error: expected nested array initializer".to_string());
-                    };
-                    let mut index = 0usize;
-                    for mem in &def.members {
-                        if index >= inner_elems.len() {
-                            break;
-                        }
-                        self.put_static_initializer_list(
-                            builder,
-                            &mem.member_full_type,
-                            inner_elems,
-                            &mut index,
-                            base_offset.checked_add(mem.offset).ok_or_else(|| {
-                                "static initializer offset is too large".to_string()
-                            })?,
-                        )?;
-                    }
-                    return Ok(());
-                }
                 if !elems
                     .iter()
                     .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
@@ -1877,6 +1882,27 @@ impl TackyGen {
                             .ok_or_else(|| "static initializer offset is too large".to_string())?,
                     )?;
                 }
+            }
+            (FullType::Scalar(ctype), Exp::Conditional(cond, yes, no))
+                if ctype.size() == 8
+                    && !ctype.is_floating()
+                    && [yes, no].iter().any(|arm| {
+                        matches!(arm.as_ref(), Exp::Cast(CType::Long | CType::ULong, _, _))
+                    }) =>
+            {
+                let take_yes = eval_static_condition(
+                    cond,
+                    &self.struct_defs,
+                    &self.full_types,
+                    &self.static_const_values,
+                )
+                .ok_or_else(|| non_constant_static_initializer(init))?;
+                self.put_static_initializer(
+                    builder,
+                    base_ft,
+                    if take_yes { yes } else { no },
+                    base_offset,
+                )?;
             }
             // `(intptr_t)"str"` / `(long)&object`: an address constant cast to a
             // pointer-sized integer is a relocatable static initializer in
@@ -2042,6 +2068,15 @@ impl TackyGen {
         init: &Option<Exp>,
         target: CType,
     ) -> TackyResult<StaticScalarValue> {
+        if let Some(Exp::ArrayInit(items)) = init {
+            match items.as_slice() {
+                [] => return Ok(StaticScalarValue::integer(0)),
+                [item] => {
+                    return self.eval_static_scalar_init_for_type(&Some(item.clone()), target)
+                }
+                _ => {}
+            }
+        }
         if target.is_floating() {
             if let Some(exp) = init {
                 if matches!(
@@ -2436,6 +2471,16 @@ impl TackyGen {
             let total_bytes = full_type.byte_size_with(&self.struct_defs);
             self.register_var(&vd.name, full_type.clone());
             self.array_sizes.insert(vd.name.clone(), total_bytes);
+            // Block scope controls visibility, not storage. Even an
+            // incomplete extern array decays to a link-time address.
+            if vd
+                .storage_class
+                .as_ref()
+                .is_some_and(StorageClass::is_extern)
+            {
+                self.extern_vars.push(vd.name);
+                return Ok(());
+            }
             let scalar_type = {
                 let mut t = &full_type;
                 while let FullType::Array { elem, .. } = t {

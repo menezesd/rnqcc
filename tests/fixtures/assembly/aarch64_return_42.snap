@@ -1,8 +1,10 @@
 	.text
 	.globl main
+	.type main, %function
 main:
 	movz w0, #42
 	ret
 	mov w0, wzr
 	ret
+	.size main, .-main
 	.section .note.GNU-stack,"",@progbits

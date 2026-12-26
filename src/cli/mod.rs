@@ -1189,6 +1189,9 @@ pub struct CompileInvocation<'a> {
     permissive: bool,
     gnu_inline_mode: bool,
     no_builtin: bool,
+    freestanding: bool,
+    general_regs_only: bool,
+    short_wchar: bool,
     keep_temps: bool,
     cleanup_preprocessed: bool,
     dumps: compile::DumpOptions,
@@ -1229,6 +1232,9 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
                 permissive: invocation.permissive,
                 gnu_inline_mode: invocation.gnu_inline_mode,
                 no_builtin: invocation.no_builtin,
+                freestanding: invocation.freestanding,
+                general_regs_only: invocation.general_regs_only,
+                short_wchar: invocation.short_wchar,
             },
             dumps: invocation.dumps,
             warnings: invocation.warnings,
@@ -1930,6 +1936,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             instrument_functions,
             permissive,
             gnu_inline_mode: gnu89_inline_semantics(&extra_preprocessor_args),
+            short_wchar: short_wchar_enabled(&extra_preprocessor_args),
+            general_regs_only: extra_preprocessor_args
+                .iter()
+                .any(|arg| arg == "-mgeneral-regs-only"),
+            freestanding: extra_preprocessor_args
+                .iter()
+                .any(|arg| arg == "-ffreestanding"),
             no_builtin: extra_preprocessor_args
                 .iter()
                 .filter_map(|arg| arg.to_str())

@@ -1,6 +1,9 @@
 use crate::types::*;
 use std::collections::HashSet;
 
+mod bits;
+mod specialize;
+pub(crate) use specialize::{needs_asm_constant, specialize_inline};
 mod constant_folding;
 mod cse;
 mod inline;
@@ -86,6 +89,15 @@ impl OptimizationFlags {
 }
 
 pub fn optimize_program(program: &mut TackyProgram, flags: &OptimizationFlags) {
+    optimize_with_linkage(program, flags, false, &Default::default());
+}
+
+pub(crate) fn optimize_with_linkage(
+    program: &mut TackyProgram,
+    flags: &OptimizationFlags,
+    freestanding: bool,
+    owners: &std::collections::HashMap<String, String>,
+) {
     if !flags.any_enabled() {
         return;
     }
@@ -146,6 +158,58 @@ pub fn optimize_program(program: &mut TackyProgram, flags: &OptimizationFlags) {
     for top in &mut program.top_level {
         if let TackyTopLevel::Function(func) = top {
             optimize_function(func, flags, types, &static_var_names, &external_labels);
+        }
+    }
+
+    // Local folding can turn a feature query into a single return. Revisit
+    // just its callers, including chains of queries made constant in turn.
+    if flags.interprocedural_constant_propagation && flags.fold_constants {
+        let mut propagated = HashSet::new();
+        for _ in 0..MAX_CLEANUP_ITERATIONS {
+            let constants = ipcp::constant_returns(&program.top_level, freestanding, &propagated);
+            if constants.is_empty() {
+                break;
+            }
+            propagated.extend(constants.keys().cloned());
+            let mut changed = false;
+            for item in &mut program.top_level {
+                let TackyTopLevel::Function(f) = item else {
+                    continue;
+                };
+                let replaced = ipcp::propagate_returns(f, &constants);
+                if replaced {
+                    changed = true;
+                    run_post_transform_cleanup(f, flags, types, &external_labels);
+                    if flags.propagate_copies && !f.body.is_empty() {
+                        let statics = referenced_static_vars(&f.body, &static_var_names);
+                        let aliased = function_aliased_vars(f, &statics);
+                        for _ in 0..MAX_CLEANUP_ITERATIONS {
+                            let len = f.body.len();
+                            run_copy_propagation(f, types, &aliased);
+                            run_post_transform_cleanup(f, flags, types, &external_labels);
+                            if flags.eliminate_dead_stores && !f.body.is_empty() {
+                                run_dead_store_elimination(f, &aliased, &statics);
+                            }
+                            if f.body.len() == len || f.body.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    if flags.interprocedural_constant_propagation && flags.fold_constants && freestanding {
+        let changed = bits::propagate(program, &static_var_names, owners);
+        for item in &mut program.top_level {
+            if let TackyTopLevel::Function(f) = item {
+                if changed.contains(&f.name) {
+                    run_post_transform_cleanup(f, flags, &program.symbol_types, &external_labels);
+                }
+            }
         }
     }
 }
@@ -244,7 +308,12 @@ fn function_aliased_vars(func: &TackyFunction, static_vars: &HashSet<String>) ->
     // example, an aggregate parameter and a pointer parameter can refer to
     // the same object). Keep memory-sensitive optimizations conservative even
     // when the callee contains no direct GetAddress instruction.
-    aliased.extend(func.params.iter().cloned());
+    if !func.struct_param_groups.is_empty()
+        || !func.memory_param_blocks.is_empty()
+        || !func.hfa_param_groups.is_empty()
+    {
+        aliased.extend(func.params.iter().cloned());
+    }
     aliased
 }
 

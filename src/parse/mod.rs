@@ -25,6 +25,7 @@ struct MemberAttributes {
 
 #[derive(Debug, Clone, Default)]
 struct DeclarationAttributes {
+    stack_pointer: bool,
     alignment: Option<std::num::NonZeroUsize>,
     noreturn: bool,
     vector_size: Option<usize>,
@@ -152,6 +153,7 @@ pub struct Parser {
     last_struct_tag: Option<String>,
     /// Scoped typedef table: each scope maps typedef names to their resolved type info.
     typedef_scopes: Vec<std::collections::HashMap<String, TypedefInfo>>,
+    local_labels: Vec<std::collections::HashMap<String, String>>,
     /// Struct/union definitions encountered during type specifier parsing
     pending_struct_decls: Vec<StructDeclaration>,
     /// Parser-time struct/union layouts for constant-expression helpers like offsetof.
@@ -190,6 +192,7 @@ pub struct Parser {
     pending_transparent_union: bool,
     /// GNU alias attribute collected for the next object declaration.
     pending_alias: Option<String>,
+    pending_weakref: Option<String>,
     /// GNU cleanup attribute collected for the next object declaration.
     pending_cleanup: Option<String>,
     /// GNU constructor/destructor attribute (true = destructor) for the next function.
@@ -350,6 +353,14 @@ impl Parser {
             },
         );
 
+        if target == Target::aarch64_linux() {
+            for name in ["__builtin_va_list", "__gnuc_va_list"] {
+                let info = builtin_typedefs.get_mut(name).unwrap();
+                info.base_type = CType::Struct;
+                info.full_type = FullType::Struct("__rnqcc_va_list".to_owned());
+                info.struct_tag = Some("__rnqcc_va_list".to_owned());
+            }
+        }
         Parser {
             optimization_facts: None,
             tokens,
@@ -357,6 +368,7 @@ impl Parser {
             target,
             last_struct_tag: None,
             typedef_scopes: vec![builtin_typedefs],
+            local_labels: vec![Default::default()],
             pending_struct_decls: Vec::new(),
             struct_defs: IndexMap::new(),
             last_typedef_full_type: None,
@@ -377,6 +389,7 @@ impl Parser {
             pending_deprecated_param: None,
             pending_transparent_union: false,
             pending_alias: None,
+            pending_weakref: None,
             pending_cleanup: None,
             pending_init_function: None,
             pending_symbol_attributes: Vec::new(),
@@ -405,6 +418,7 @@ impl Parser {
     }
 
     fn push_typedef_scope(&mut self) {
+        self.local_labels.push(Default::default());
         self.typedef_scopes.push(std::collections::HashMap::new());
         self.enum_types.push(Default::default());
         self.enum_scopes.push(std::collections::HashMap::new());
@@ -415,6 +429,7 @@ impl Parser {
     }
 
     fn pop_typedef_scope(&mut self) {
+        self.local_labels.pop();
         self.typedef_scopes.pop();
         self.enum_types.pop();
         self.enum_scopes.pop();
@@ -424,6 +439,9 @@ impl Parser {
     }
 
     fn add_typedef(&mut self, name: String, info: TypedefInfo) -> ParseResult<()> {
+        if self.typedef_scopes.len() == 1 && info.full_type.contains_vla_placeholder() {
+            return Err(self.format_error("variable-length array typedef at file scope"));
+        }
         let Some(scope) = self.typedef_scopes.last_mut() else {
             return Err(self.format_error("parser typedef scope stack is empty"));
         };
@@ -1229,6 +1247,13 @@ impl Parser {
                 ))
             }
             Exp::Cast(target, _, inner) => {
+                if *target == CType::Bool {
+                    if let Exp::DoubleConstant(value) | Exp::LongDoubleConstant(value) =
+                        inner.as_ref()
+                    {
+                        return Some(IntegerConstantValue::signed(i64::from(*value != 0.0)));
+                    }
+                }
                 let value = self.eval_integer_constant_value_with_layout(inner)?;
                 Some(Self::cast_integer_constant(value, *target))
             }
@@ -1517,7 +1542,7 @@ impl Parser {
     }
 
     /// Marker object carrying the text of a file-scope `asm(...)`.
-    fn toplevel_asm_marker(index: usize, template: String) -> Declaration {
+    fn toplevel_asm_marker(index: impl std::fmt::Display, template: String) -> Declaration {
         let size = template.len() + 1;
         Declaration::VarDecl(VarDeclaration {
             name: format!("__rnqcc_toplevel_asm_{index}"),
@@ -1538,9 +1563,8 @@ impl Parser {
 
     /// Marker object telling the backends which attribute applies to `symbol`.
     fn symbol_marker(attribute: SymbolAttribute, symbol: &str) -> Declaration {
-        let prefix = attribute.marker_prefix();
         Declaration::VarDecl(VarDeclaration {
-            name: format!("{prefix}{symbol}"),
+            name: attribute.marker_name(symbol),
             var_type: CType::Int,
             ptr_info: None,
             array_dims: None,
@@ -2223,6 +2247,10 @@ impl Parser {
                     self.advance()?;
                     self.pending_no_instrument_function = true;
                 }
+                Some(Token::AsmStackPointer(arch)) => {
+                    attrs.stack_pointer = arch == self.target.arch;
+                    self.advance()?;
+                }
                 Some(Token::AttributeAlias(target)) => {
                     self.advance()?;
                     self.pending_alias = Some(target);
@@ -2234,6 +2262,11 @@ impl Parser {
                 Some(Token::AttributeInitFunction(is_destructor)) => {
                     self.advance()?;
                     self.pending_init_function = Some(is_destructor);
+                }
+                Some(Token::AttributeWeakRef(target)) => {
+                    self.pending_weakref = Some(target);
+                    self.advance()?;
+                    continue;
                 }
                 Some(Token::AttributeSymbol(attribute)) => {
                     self.advance()?;
@@ -2381,6 +2414,7 @@ impl Parser {
 
     fn typeof_expression(&self, exp: &Exp) -> ParseResult<FullType> {
         match exp {
+            Exp::LabelAddress(_) => Ok(FullType::Pointer(Box::new(FullType::Scalar(CType::Void)))),
             Exp::Constant(_) => Ok(FullType::Scalar(CType::Int)),
             Exp::LongConstant(_) => Ok(FullType::Scalar(CType::Long)),
             Exp::Int128Constant(_) => Ok(FullType::Scalar(CType::Int128)),
@@ -2479,6 +2513,7 @@ impl Parser {
                     };
                 }
                 if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                    let (left_type, right_type) = (left_type.decay(), right_type.decay());
                     if matches!(left_type, FullType::Pointer(_))
                         && matches!(right_type, FullType::Pointer(_))
                     {
@@ -2497,8 +2532,30 @@ impl Parser {
                 )))
             }
             Exp::Conditional(_, then_expr, else_expr) => {
-                let then_type = self.typeof_expression(then_expr)?;
-                let else_type = self.typeof_expression(else_expr)?;
+                let then_type = Self::generic_decay_type(&self.typeof_expression(then_expr)?);
+                let else_type = Self::generic_decay_type(&self.typeof_expression(else_expr)?);
+                // A null pointer constant cast to void* retains the other
+                // pointer's type. A runtime void* instead yields void*.
+                for (expr, ty, other) in [
+                    (then_expr, &then_type, &else_type),
+                    (else_expr, &else_type, &then_type),
+                ] {
+                    if other.is_pointer() {
+                        let void_ptr = matches!(ty, FullType::Pointer(t) if **t == FullType::Scalar(CType::Void));
+                        let test = match expr.as_ref() {
+                            Exp::Cast(_, _, inner) if void_ptr => inner.as_ref(),
+                            value => value,
+                        };
+                        if (void_ptr || ty.is_scalar())
+                            && self.eval_integer_constant_exp_with_layout(test) == Some(0)
+                        {
+                            return Ok(other.clone());
+                        }
+                        if void_ptr {
+                            return Ok(ty.clone());
+                        }
+                    }
+                }
                 if then_type == else_type {
                     return Ok(match then_type {
                         FullType::Scalar(ctype) if ctype.is_small_integer() => {
@@ -2805,6 +2862,20 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> ParseResult<Program> {
         let mut declarations = Vec::new();
+        // AAPCS64 va_list is passed by value as a 32-byte aggregate. Make
+        // its layout visible to sizeof, the resolver and ABI classification.
+        if self.target == Target::aarch64_linux() && self.tokens.iter().any(|t| matches!(t, Token::Identifier(n) if n=="__builtin_va_list" || n=="__gnuc_va_list")) {
+            let sd = StructDeclaration {
+                tag: "__rnqcc_va_list".to_owned(),
+                members: ["__stack", "__gr_top", "__vr_top", "__gr_offs", "__vr_offs"].into_iter().enumerate().map(|(i,name)|{
+                    let ft=if i<3 {FullType::Pointer(Box::new(FullType::Scalar(CType::Void)))} else {FullType::Scalar(CType::Int)};
+                    MemberDeclaration{name:name.into(),member_type:ft.to_ctype(),member_full_type:ft,bit_width:None,flexible_array:false,alignment:None,packed:false}
+                }).collect(),
+                is_union:false,transparent_union:false,packed:false,alignment:None,reverse_storage_order:false,
+            };
+            self.record_struct_definition(&sd)?;
+            declarations.push(Declaration::StructDecl(sd));
+        }
         while self.peek().is_some() {
             if matches!(self.peek(), Some(Token::AsmStatement { .. })) {
                 // File-scope asm goes into the output verbatim (micropython
@@ -2988,6 +3059,11 @@ impl Parser {
                 }
                 Some(Token::AttributeInitFunction(is_destructor)) => {
                     self.pending_init_function = Some(is_destructor);
+                    self.advance()?;
+                    continue;
+                }
+                Some(Token::AttributeWeakRef(target)) => {
+                    self.pending_weakref = Some(target);
                     self.advance()?;
                     continue;
                 }

@@ -25,7 +25,30 @@ int rn_complex(double a, double b, double c, double d, double e, double f, doubl
                _Complex float z, float tail) {
     return a+b+c+d+e+f+g == 28 && __real__ z == 8 && __imag__ z == 9 && tail == 10;
 }
+long host_read_list(__builtin_va_list);
+int host_variadic(int, ...);
+
+long rn_read_list(__builtin_va_list ap) {
+    long sum = 0;
+    for (int i = 0; i < 10; ++i) sum += __builtin_va_arg(ap, long);
+    return sum;
+}
+
+int rn_variadic(int first, ...) {
+    __builtin_va_list ap, copy;
+    __builtin_va_start(ap, first);
+    __builtin_va_copy(copy, ap);
+    long sum = host_read_list(ap);
+    double d = __builtin_va_arg(ap, double);
+    long x = __builtin_va_arg(ap, long);
+    long y = __builtin_va_arg(copy, long);
+    __builtin_va_end(copy);
+    __builtin_va_end(ap);
+    return sizeof(ap) == 32 && first == 7 && sum == 55 && x == 1 && y == 1 && d == 2.5;
+}
+
 int main(void) {
+    if (!host_variadic(7, 1L, 2.5, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L)) return 27;
     __int128 w = ((__int128)1 << 100) | 42;
     struct pair p = {1, 2, 3};
     struct big b = {1, 2, 3};

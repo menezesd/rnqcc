@@ -385,6 +385,24 @@ impl TackyGen {
             self.emit(TackyInstr::BuiltinLongjmp { buf, value });
             return Ok((TackyVal::Constant(0), CType::Void));
         }
+        if self.target == Target::aarch64_linux() && !args.is_empty() {
+            let source = match name.as_str() {
+                "__builtin_va_start" | "__builtin_c23_va_start" => {
+                    let dst = self.fresh_tmp(CType::Pointer);
+                    self.emit(TackyInstr::VaStart { dst: dst.clone() });
+                    Some(dst)
+                }
+                "__builtin_va_copy" | "__va_copy" if args.len() == 2 => {
+                    Some(self.va_address(args[1].clone())?)
+                }
+                _ => None,
+            };
+            if let Some(src) = source {
+                let dst = self.va_address(args[0].clone())?;
+                self.emit_struct_copy_ptr_to_ptr(src, dst, 32);
+                return Ok((TackyVal::Constant(0), CType::Void));
+            }
+        }
         if matches!(
             name.as_str(),
             "__builtin_va_start" | "__builtin_c23_va_start"
@@ -573,6 +591,9 @@ impl TackyGen {
             }
             let tag = self.resolve_struct_tag_name(tag);
             let ft = FullType::Struct(tag.to_string());
+            if self.target == Target::aarch64_linux() {
+                return self.aapcs_va_arg(args[0].clone(), ft);
+            }
             let struct_size = ft.byte_size_with(&self.struct_defs);
             let indirect = self.target.arch == Arch::AArch64
                 && self.target.os == crate::target::TargetOs::MacOs
@@ -651,6 +672,9 @@ impl TackyGen {
         {
             if args.len() != 1 {
                 return Err("__builtin_va_arg requires one va_list argument".to_string());
+            }
+            if self.target == Target::aarch64_linux() {
+                return self.aapcs_va_arg(args[0].clone(), FullType::Scalar(arg_type));
             }
             let (slot_ptr, ap_store) = match &args[0] {
                 Exp::Var(ap_name) => (
@@ -1327,7 +1351,8 @@ impl TackyGen {
                 })
                 .unwrap_or_default()
         };
-        let param_full_types = self.canonical_param_full_types(&param_full_types);
+        let declared_params = param_full_types;
+        let param_full_types = self.canonical_param_full_types(&declared_params);
         let param_types = if param_full_types.is_empty() {
             param_types
         } else {
@@ -1361,7 +1386,10 @@ impl TackyGen {
             if let Some(expected_ft) = param_full_types.get(i) {
                 let context = format!("function call to {} argument {}", name, i + 1);
                 self.assert_assignable_exp_full_type(
-                    expected_ft,
+                    declared_params
+                        .get(i)
+                        .filter(|declared| **declared == val_ft)
+                        .unwrap_or(expected_ft),
                     &val_ft,
                     &arg_for_type,
                     &context,
@@ -1750,7 +1778,8 @@ impl TackyGen {
             .as_ref()
             .map(|signature| signature.params.clone())
             .unwrap_or_default();
-        let param_full_types = self.canonical_param_full_types(&param_full_types);
+        let declared_params = param_full_types;
+        let param_full_types = self.canonical_param_full_types(&declared_params);
         let param_types = if param_full_types.is_empty() {
             param_types
         } else {
@@ -1812,7 +1841,10 @@ impl TackyGen {
                 });
             if let Some(expected_ft) = param_full_types.get(i) {
                 self.assert_assignable_exp_full_type(
-                    expected_ft,
+                    declared_params
+                        .get(i)
+                        .filter(|declared| **declared == val_ft)
+                        .unwrap_or(expected_ft),
                     &val_ft,
                     &arg_for_type,
                     "function pointer call",
@@ -2144,6 +2176,9 @@ impl TackyGen {
     }
 
     pub(super) fn emit_addr_of(&mut self, inner: Exp) -> TackyResult<(TackyVal, CType)> {
+        if matches!(&inner, Exp::Var(name) if self.stack_pointer_vars.contains(name)) {
+            return Err("cannot take the address of a register variable".into());
+        }
         if let Exp::Unary(UnaryOp::Deref, ptr_exp) = inner {
             return self.emit_exp(*ptr_exp);
         }
@@ -2381,11 +2416,12 @@ impl TackyGen {
     ) -> TackyResult<(TackyVal, CType)> {
         // A struct read through `->`/`*` is carried as a pointer to the object,
         // so decide "struct-valued" from the arms' static types, not the value.
-        let arms_are_struct =
-            self.typeof_exp(&then_exp).is_struct() && self.typeof_exp(&else_exp).is_struct();
+        let then_ft = self.typeof_exp(&then_exp);
+        let arms_are_struct = then_ft.is_struct() && self.typeof_exp(&else_exp).is_struct();
         // `c ? NULL : (T *)p` has type `T *`; type the result from the whole
         // expression rather than from whichever arm is emitted first.
-        let null_then_arm_type = Self::is_c_null_pointer_constant(&then_exp)
+        let null_then_arm_type = self
+            .is_c_null_pointer_constant(&then_exp, &then_ft)
             .then(|| self.typeof_exp(&else_exp))
             .filter(FullType::is_pointer);
         let cond_val = self.emit_condition_value(cond)?;
@@ -3171,6 +3207,9 @@ impl TackyGen {
 
     pub(super) fn emit_lvalue(&self, exp: Exp) -> TackyResult<TackyVal> {
         match exp {
+            Exp::Var(name) if self.stack_pointer_vars.contains(&name) => {
+                Err("writing the stack pointer register is unsupported".into())
+            }
             Exp::Var(name) => Ok(TackyVal::Var(name)),
             _ => Err("Expression is not a simple lvalue".to_string()),
         }
@@ -5055,6 +5094,11 @@ impl TackyGen {
         if is_shift {
             let promoted = l_type.promote();
             let l_conv = self.convert_to(l, l_type, promoted);
+            let r = if matches!(r, TackyVal::Constant(_)) {
+                r
+            } else {
+                self.convert_to(r, r_type, self.shift_count_type(promoted, r_type))
+            };
             let dst = self.fresh_tmp(promoted);
             let tacky_op = Self::convert_binop(op)?;
             self.emit(TackyInstr::Binary {

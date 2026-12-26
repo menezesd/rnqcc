@@ -112,7 +112,7 @@ fn inline_asm_operand_text(
             Some('w') => AsmType::Word,
             Some('k') => AsmType::Longword,
             Some('q') => AsmType::Quadword,
-            None => ty,
+            Some('P') | None => ty,
             Some(other) => {
                 return invalid_input(format!(
                     "unsupported inline asm modifier '%{other}' for a register"
@@ -1717,9 +1717,18 @@ fn fused_setcc_branch(instrs: &[AsmInstr], index: usize) -> Option<(CondCode, St
     Some((cc, label.clone()))
 }
 
-fn emit_function(w: &mut dyn Write, func: &AsmFunction, platform: &Target) -> std::io::Result<()> {
+fn emit_function(
+    w: &mut dyn Write,
+    func: &AsmFunction,
+    platform: &Target,
+    section: Option<&String>,
+) -> std::io::Result<()> {
     let label = platform.show_symbol(&func.name);
-    writeln!(w, "\t.text")?;
+    if let Some(section) = section {
+        writeln!(w, "\t.section {section},\"ax\",@progbits")?;
+    } else {
+        writeln!(w, "\t.text")?;
+    }
     if func.global {
         writeln!(w, "\t.globl {}", label)?;
     }
@@ -1843,7 +1852,12 @@ fn emit_macho_tls_static_var(
     writeln!(w, "\t.quad {}", init_label)
 }
 
-fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, platform: &Target) -> std::io::Result<()> {
+fn emit_static_var(
+    w: &mut dyn Write,
+    sv: &AsmStaticVar,
+    platform: &Target,
+    section: Option<&String>,
+) -> std::io::Result<()> {
     let label = platform.show_symbol(&sv.name);
     let all_zero = sv
         .init_values
@@ -1898,6 +1912,8 @@ fn emit_static_var(w: &mut dyn Write, sv: &AsmStaticVar, platform: &Target) -> s
             (TargetOs::MacOs, true) => writeln!(w, "\t.bss")?,
             (TargetOs::MacOs, false) => writeln!(w, "\t.data")?,
         }
+    } else if let Some(section) = section {
+        crate::backend::common::emit_elf_data_section(w, section)?;
     } else if all_zero {
         writeln!(w, "\t.bss")?;
     } else {
@@ -2119,25 +2135,18 @@ fn emit_stack_note(w: &mut dyn Write, platform: &Target) -> std::io::Result<()> 
 pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std::io::Result<()> {
     let file = std::fs::File::create(assembly_file)?;
     let mut w = std::io::BufWriter::new(file);
-    let defined = crate::backend::common::defined_symbols(program);
     let elf_weak = crate::backend::common::elf_weak_symbols(program, platform);
-    for item in &program.top_level {
-        if let AsmTopLevel::StaticVar(sv) = item {
-            if let Some(directive) =
-                crate::backend::common::symbol_marker_directive(&sv.name, &defined, platform)
-            {
-                w.write_all(directive.as_bytes())?;
-            }
-        }
-    }
+    let sections = crate::backend::common::emit_symbol_directives(&mut w, program, platform)?;
     for tl in &program.top_level {
         match tl {
             AsmTopLevel::Function(func) if elf_weak.contains(&func.name) => {
                 let mut func = func.clone();
                 func.global = false;
-                emit_function(&mut w, &func, platform)?;
+                emit_function(&mut w, &func, platform, sections.get(func.name.as_str()))?;
             }
-            AsmTopLevel::Function(func) => emit_function(&mut w, func, platform)?,
+            AsmTopLevel::Function(func) => {
+                emit_function(&mut w, func, platform, sections.get(func.name.as_str()))?
+            }
             AsmTopLevel::StaticVar(sv) => {
                 // Symbol markers were emitted ahead of the definitions.
                 if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
@@ -2145,9 +2154,9 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std
                 } else if elf_weak.contains(&sv.name) {
                     let mut sv = sv.clone();
                     sv.global = false;
-                    emit_static_var(&mut w, &sv, platform)?;
+                    emit_static_var(&mut w, &sv, platform, sections.get(sv.name.as_str()))?;
                 } else if SymbolAttribute::from_marker(&sv.name).is_none() {
-                    emit_static_var(&mut w, sv, platform)?;
+                    emit_static_var(&mut w, sv, platform, sections.get(sv.name.as_str()))?;
                 }
             }
             AsmTopLevel::StaticConstant(sc) => emit_static_constant(&mut w, sc, platform)?,
@@ -2189,7 +2198,7 @@ mod tests {
             instructions: instrs,
         };
         let mut out = Vec::new();
-        emit_function(&mut out, &func, &Target::x86_64_linux()).unwrap();
+        emit_function(&mut out, &func, &Target::x86_64_linux(), None).unwrap();
         String::from_utf8(out).unwrap()
     }
 

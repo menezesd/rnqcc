@@ -1,6 +1,6 @@
 use crate::types::{
     universal_character_escape_error, universal_character_name_error,
-    validate_universal_character_value, SymbolAttribute, Token,
+    validate_universal_character_value, Arch, SymbolAttribute, Token,
 };
 use std::collections::VecDeque;
 
@@ -408,6 +408,15 @@ impl Lexer {
         let tokens = names.iter().filter_map(|name| match name.as_str() {
             "constructor" => Some(Token::AttributeInitFunction(false)),
             "destructor" => Some(Token::AttributeInitFunction(true)),
+            "section" => {
+                let section = Self::parse_symbol_target(text, "section")?;
+                (!section.is_empty()
+                    && section
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+                .then_some(Token::AttributeSymbol(SymbolAttribute::Section(section)))
+            }
+            "error" => Some(Token::AttributeSymbol(SymbolAttribute::Error)),
             "weak" => Some(Token::AttributeSymbol(SymbolAttribute::Weak)),
             "used" | "retain" => Some(Token::AttributeSymbol(SymbolAttribute::Used)),
             "gnu_inline" => Some(Token::AttributeGnuInline),
@@ -449,12 +458,12 @@ impl Lexer {
         None
     }
 
-    fn parse_alias_attribute(text: &str) -> Option<String> {
+    fn parse_symbol_target(text: &str, attribute: &str) -> Option<String> {
         let chars: Vec<char> = text.chars().collect();
         let mut pos = 0;
         while pos < chars.len() {
             if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
-                if !matches!(name.as_str(), "alias" | "__alias__") {
+                if name.trim_matches('_') != attribute {
                     continue;
                 }
                 while pos < chars.len() && chars[pos].is_whitespace() {
@@ -470,14 +479,23 @@ impl Lexer {
                 if chars.get(pos) != Some(&'"') {
                     continue;
                 }
-                pos += 1;
-                let alias_start = pos;
-                while pos < chars.len() && chars[pos] != '"' {
+                // Section macros often concatenate a prefix and a suffix.
+                let mut value = String::new();
+                while chars.get(pos) == Some(&'"') {
                     pos += 1;
+                    while pos < chars.len() && chars[pos] != '"' {
+                        value.push(chars[pos]);
+                        pos += 1;
+                    }
+                    if pos == chars.len() {
+                        return None;
+                    }
+                    pos += 1;
+                    while pos < chars.len() && chars[pos].is_whitespace() {
+                        pos += 1;
+                    }
                 }
-                if pos < chars.len() {
-                    return Some(chars[alias_start..pos].iter().collect());
-                }
+                return Some(value);
             } else {
                 pos += 1;
             }
@@ -1209,6 +1227,7 @@ impl Lexer {
                 Some('b') => Ok('\x08'),
                 Some('f') => Ok('\x0C'),
                 Some('v') => Ok('\x0B'),
+                Some('e' | 'E') => Ok('\x1b'),
                 Some(c) => Err(format!("unknown escape sequence: \\{}", c)),
                 None => Err("unexpected end of input in escape sequence".to_string()),
             },
@@ -1476,6 +1495,13 @@ impl Lexer {
                         self.pending_tokens.extend(tokens);
                         return Ok(first);
                     }
+                    if !self.at_statement_start && !asm_volatile {
+                        match text.trim() {
+                            "\"sp\"" => return Ok(Token::AsmStackPointer(Arch::AArch64)),
+                            "\"rsp\"" => return Ok(Token::AsmStackPointer(Arch::X86_64)),
+                            _ => {}
+                        }
+                    }
                     if nonempty_template && (extended || asm_volatile || self.at_statement_start) {
                         // Re-lex the parenthesized operands as ordinary tokens.
                         self.pos = open_paren;
@@ -1514,8 +1540,11 @@ impl Lexer {
                 if let Some(cleanup) = Self::parse_cleanup_attribute(&text) {
                     return Ok(Token::AttributeCleanup(cleanup));
                 }
-                if let Some(alias) = Self::parse_alias_attribute(&text) {
+                if let Some(alias) = Self::parse_symbol_target(&text, "alias") {
                     return Ok(Token::AttributeAlias(alias));
+                }
+                if let Some(target) = Self::parse_symbol_target(&text, "weakref") {
+                    return Ok(Token::AttributeWeakRef(target));
                 }
                 if let Some(mode) = Self::parse_mode_attribute(&text) {
                     return Ok(Token::AttributeMode(mode));

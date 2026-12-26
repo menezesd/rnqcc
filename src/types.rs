@@ -1442,6 +1442,29 @@ pub enum StaticInit {
     LabelDiffInit(String, String, usize), // left - right → .long/.quad label difference
 }
 
+impl StaticInit {
+    pub(crate) fn byte_size(&self) -> usize {
+        match self {
+            StaticInit::CharInit(_) | StaticInit::UCharInit(_) => 1,
+            StaticInit::ShortInit(_) | StaticInit::UShortInit(_) => 2,
+            StaticInit::IntInit(_) | StaticInit::UIntInit(_) => 4,
+            StaticInit::LongInit(_)
+            | StaticInit::ULongInit(_)
+            | StaticInit::DoubleInit(_)
+            | StaticInit::PointerInit(_)
+            | StaticInit::PointerInitOffset(_, _) => 8,
+            StaticInit::LabelDiffInit(_, _, bytes) => *bytes,
+            StaticInit::Int128Init(_) | StaticInit::UInt128Init(_) => 16,
+            StaticInit::FloatInit(_) => 4,
+            StaticInit::LongDoubleInit(_) => 16,
+            StaticInit::ZeroInit(n) => *n,
+            StaticInit::StringInit(s, null_terminated) => {
+                c_string_byte_len(s) + if *null_terminated { 1 } else { 0 }
+            }
+        }
+    }
+}
+
 // ============================================================
 // Tokens
 // ============================================================
@@ -2063,6 +2086,12 @@ pub enum TackyAsmOperandKind {
     Mem,
     /// A compile-time constant (`i`, `n`, ...); the value is a constant.
     Imm,
+    /// A GNU `i` input also accepts a link-time constant.
+    Relocatable,
+    /// Fixed register variable in a read/write constraint.
+    StackPointer,
+    /// The operand names an ELF symbol plus this byte offset.
+    Symbol(i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]

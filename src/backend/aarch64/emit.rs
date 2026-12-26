@@ -1,3 +1,4 @@
+use crate::backend::common::static_init_total_size;
 use crate::types::*;
 use std::io::{self, Write};
 
@@ -111,6 +112,8 @@ fn inline_asm_operand_text(
                 ))
             }
         },
+        InlineAsmArg::StackPointer => "sp".to_string(),
+        InlineAsmArg::Symbol(..) => return invalid_input("x86-64 asm symbol used on AArch64"),
         InlineAsmArg::X86Rbx { .. } => {
             return invalid_input("x86-64 register constraint used on AArch64")
         }
@@ -3164,39 +3167,6 @@ fn emit_string_init(w: &mut dyn Write, s: &str, null_terminated: bool) -> std::i
             writeln!(w, "\t.ascii \"{}\"", escaped)
         }
     }
-}
-
-fn static_init_size(init: &StaticInit) -> usize {
-    match init {
-        StaticInit::CharInit(_) | StaticInit::UCharInit(_) => 1,
-        StaticInit::ShortInit(_) | StaticInit::UShortInit(_) => 2,
-        StaticInit::IntInit(_) | StaticInit::UIntInit(_) => 4,
-        StaticInit::LongInit(_)
-        | StaticInit::ULongInit(_)
-        | StaticInit::DoubleInit(_)
-        | StaticInit::PointerInit(_)
-        | StaticInit::PointerInitOffset(_, _) => 8,
-        StaticInit::LabelDiffInit(_, _, bytes) => *bytes,
-        StaticInit::Int128Init(_) | StaticInit::UInt128Init(_) | StaticInit::LongDoubleInit(_) => {
-            16
-        }
-        StaticInit::FloatInit(_) => 4,
-        StaticInit::ZeroInit(n) => *n,
-        StaticInit::StringInit(s, null_terminated) => {
-            c_string_byte_len(s) + usize::from(*null_terminated)
-        }
-    }
-}
-
-fn static_init_total_size(init_values: &[StaticInit]) -> io::Result<usize> {
-    init_values.iter().try_fold(0usize, |size, init| {
-        size.checked_add(static_init_size(init)).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "static initializer size overflows",
-            )
-        })
-    })
 }
 
 fn alignment_log2(alignment: usize) -> io::Result<usize> {

@@ -101,7 +101,16 @@ impl Parser {
                 if self.eat(&Token::Ellipsis) {
                     let end = self.parse_expression()?;
                     self.expect_token(Token::CloseBracket)?;
-                    designators.push(Designator::IndexRange(Box::new(index), Box::new(end)));
+                    // Preserve the layout context for sizeof(member) in range bounds.
+                    let fold_bound = |e| {
+                        self.eval_integer_constant_exp_with_layout(&e)
+                            .map(Exp::LongConstant)
+                            .unwrap_or(e)
+                    };
+                    designators.push(Designator::IndexRange(
+                        Box::new(fold_bound(index)),
+                        Box::new(fold_bound(end)),
+                    ));
                     continue;
                 }
                 self.expect_token(Token::CloseBracket)?;
@@ -3386,6 +3395,30 @@ impl Parser {
                             );
                         }
                         return Ok(Exp::Cast(CType::Void, None, Box::new(Exp::Constant(0))));
+                    }
+                    // Endian conversion macros occur in switch cases and enums.
+                    if let [arg] = args.as_slice() {
+                        let ty = match name.as_str() {
+                            "__builtin_bswap16" => Some(CType::UShort),
+                            "__builtin_bswap32" => Some(CType::UInt),
+                            "__builtin_bswap64" => Some(CType::ULong),
+                            _ => None,
+                        };
+                        if let Some(ty) = ty {
+                            if let Some(n) = self.eval_integer_constant_exp_with_layout(arg) {
+                                return Ok(match ty {
+                                    CType::UShort => Exp::Cast(
+                                        ty,
+                                        None,
+                                        Box::new(Exp::Constant((n as u16).swap_bytes().into())),
+                                    ),
+                                    CType::UInt => {
+                                        Exp::UIntConstant((n as u32).swap_bytes().into())
+                                    }
+                                    _ => Exp::ULongConstant(n.swap_bytes()),
+                                });
+                            }
+                        }
                     }
                     // Fold integer bit counts before array bounds, static
                     // assertions and designated initializers are evaluated.

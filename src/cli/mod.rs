@@ -1191,6 +1191,7 @@ pub struct CompileInvocation<'a> {
     no_builtin: bool,
     freestanding: bool,
     general_regs_only: bool,
+    kernel_code_model: bool,
     short_wchar: bool,
     keep_temps: bool,
     cleanup_preprocessed: bool,
@@ -1234,6 +1235,7 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
                 no_builtin: invocation.no_builtin,
                 freestanding: invocation.freestanding,
                 general_regs_only: invocation.general_regs_only,
+                kernel_code_model: invocation.kernel_code_model,
                 short_wchar: invocation.short_wchar,
             },
             dumps: invocation.dumps,
@@ -1937,6 +1939,11 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             permissive,
             gnu_inline_mode: gnu89_inline_semantics(&extra_preprocessor_args),
             short_wchar: short_wchar_enabled(&extra_preprocessor_args),
+            kernel_code_model: extra_preprocessor_args
+                .iter()
+                .rev()
+                .find(|arg| arg.to_string_lossy().starts_with("-mcmodel="))
+                .is_some_and(|arg| arg == "-mcmodel=kernel"),
             general_regs_only: extra_preprocessor_args
                 .iter()
                 .any(|arg| arg == "-mgeneral-regs-only"),

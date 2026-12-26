@@ -3,8 +3,20 @@
 // ============================================================
 // These types are shared between x86_64 and AArch64 backends.
 
-use crate::types::{AsmProgram, AsmTopLevel, SymbolAttribute, TackyInstr, TackyVal};
+use crate::types::{AsmProgram, AsmTopLevel, StaticInit, SymbolAttribute, TackyInstr, TackyVal};
 use std::collections::HashSet;
+use std::io;
+
+pub(crate) fn static_init_total_size(init_values: &[StaticInit]) -> io::Result<usize> {
+    init_values.iter().try_fold(0usize, |size, init| {
+        size.checked_add(init.byte_size()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "static initializer size overflows",
+            )
+        })
+    })
+}
 
 /// Split a signed 128-bit integer into low and high 64-bit halves.
 pub fn i128_parts_signed(value: i128) -> (i64, i64) {
@@ -209,6 +221,8 @@ pub enum InlineAsmArg {
     /// Memory operand whose address is held in the register.
     Mem(Reg),
     Imm(i64),
+    Symbol(String, i64),
+    StackPointer,
     /// x86-64 `b` constraint: the value travels through `scratch` and the
     /// emitter swaps it into the callee-saved `%rbx` around the template.
     X86Rbx {
@@ -647,6 +661,17 @@ pub fn lower_inline_asm(
             ClobberedRegister::Gp(reg) => gp_free.retain(|free| *free != reg),
             ClobberedRegister::Xmm(reg) => fp_free.retain(|free| *free != reg),
             ClobberedRegister::Saved(name) => {
+                if target.is_x86 {
+                    gp_free.retain(|reg| {
+                        !matches!(
+                            (reg, name.as_str()),
+                            (Reg::R12, "r12")
+                                | (Reg::R13, "r13")
+                                | (Reg::R14, "r14")
+                                | (Reg::R15, "r15")
+                        )
+                    });
+                }
                 if !saved_clobbers.contains(&name) {
                     saved_clobbers.push(name);
                 }
@@ -773,10 +798,21 @@ pub fn lower_inline_asm(
                 TackyAsmOperandKind::Mem if !pass_specific => {
                     InlineAsmArg::Mem(take_gp(&mut gp_free)?)
                 }
-                TackyAsmOperandKind::Imm if !pass_specific => match &operand.val {
-                    TackyVal::Constant(value) => InlineAsmArg::Imm(*value),
-                    _ => return Err("inline asm immediate operand is not a constant".to_string()),
-                },
+                TackyAsmOperandKind::StackPointer if !pass_specific => InlineAsmArg::StackPointer,
+                TackyAsmOperandKind::Symbol(offset) if !pass_specific => {
+                    let TackyVal::Var(name) = &operand.val else {
+                        return Err("inline asm symbol operand lost its symbol".to_owned());
+                    };
+                    InlineAsmArg::Symbol(name.clone(), offset)
+                }
+                TackyAsmOperandKind::Imm | TackyAsmOperandKind::Relocatable if !pass_specific => {
+                    match &operand.val {
+                        TackyVal::Constant(value) => InlineAsmArg::Imm(*value),
+                        _ => {
+                            return Err("inline asm immediate operand is not a constant".to_string())
+                        }
+                    }
+                }
                 _ => continue,
             };
             args[index] = Some(arg);
@@ -791,7 +827,10 @@ pub fn lower_inline_asm(
             if let InlineAsmArg::X86Rbx { input, .. } = tied {
                 *input = true;
             }
-            if matches!(tied, InlineAsmArg::Mem(_) | InlineAsmArg::Imm(_)) {
+            if matches!(
+                tied,
+                InlineAsmArg::Mem(_) | InlineAsmArg::Imm(_) | InlineAsmArg::Symbol(..)
+            ) {
                 return Err(
                     "inline asm matching constraint must name a register output".to_string()
                 );
@@ -809,7 +848,7 @@ pub fn lower_inline_asm(
             InlineAsmArg::Reg(reg, _) | InlineAsmArg::Mem(reg) => Some(AsmOperand::Reg(*reg)),
             InlineAsmArg::X86Rbx { scratch, .. } => Some(AsmOperand::Reg(*scratch)),
             InlineAsmArg::Xmm(reg, _) => Some(AsmOperand::Xmm(*reg)),
-            InlineAsmArg::Imm(_) => None,
+            InlineAsmArg::Imm(_) | InlineAsmArg::Symbol(..) | InlineAsmArg::StackPointer => None,
         }
     };
     let mut reads = Vec::new();

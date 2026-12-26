@@ -1994,6 +1994,18 @@ impl TackyGen {
                 }
             }
             (FullType::Scalar(ctype), _) => {
+                // An integer field may hold an address plus a byte offset, even
+                // when the enclosing initializer is a nested aggregate.
+                if matches!(init, Exp::Binary(BinaryOp::Add | BinaryOp::Sub, _, _))
+                    && self.has_static_address_base(init)
+                {
+                    if let Some(address) =
+                        self.static_symbol_offset_integer_initializer(init, *ctype)
+                    {
+                        builder.put(base_offset, address)?;
+                        return Ok(());
+                    }
+                }
                 if let Some(label_diff) = self.static_label_diff_initializer(init, *ctype) {
                     builder.put(base_offset, label_diff)?;
                     return Ok(());

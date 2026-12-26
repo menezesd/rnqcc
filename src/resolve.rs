@@ -842,7 +842,13 @@ impl Resolver {
                 ..vd
             });
         }
-        let unique_name = if is_vla_bound_variable(&vd.name) {
+        // Block-local section markers follow their declarations. Bind the
+        // marker to the resolved symbol, including any shadowing suffix.
+        let unique_name = if let Some((attr @ SymbolAttribute::Section(_), name)) =
+            SymbolAttribute::from_marker(&vd.name)
+        {
+            attr.marker_name(&self.resolve_var(name)?)
+        } else if is_vla_bound_variable(&vd.name) {
             self.current_scope_mut()?
                 .insert(vd.name.clone(), vd.name.clone());
             vd.name.clone()

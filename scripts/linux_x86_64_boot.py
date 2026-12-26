@@ -6,11 +6,13 @@ link. See docs/codegen-checks.md for the steps and configuration.
 """
 
 import argparse
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from linux_kbuild import ROOT, build, run
+from linux_kbuild import ROOT, build, compile_flags, run
 
 FIXTURE = ROOT / "tests/fixtures/linux_x86_64"
 
@@ -19,7 +21,7 @@ def assemble(src, out):
     run("clang", "--target=x86_64-linux-gnu", "-c", src, "-o", out)
 
 
-def compile_c(cc, src, out, optimize):
+def compile_c(cc, src, out, optimize, kernel=False):
     asm = out.with_suffix(".s")
     run(
         cc,
@@ -27,6 +29,7 @@ def compile_c(cc, src, out, optimize):
         "x86_64-linux",
         "-ffreestanding",
         "-fshort-wchar",
+        *(["-mcmodel=kernel"] if kernel else []),
         *(["--optimize"] if optimize else []),
         "-S",
         src,
@@ -84,6 +87,63 @@ def boot(tree, tmp, cc, image, qemu):
         raise RuntimeError("x86-64 PID 1 or reboot check failed")
 
 
+def extra_objects(tree):
+    # The timestamp is linked after vmlinux.a. The vDSO and decompressor
+    # have their own links. Exclude the -m16 setup program and host tools.
+    yield Path("init/version-timestamp.o")
+    for directory in ("arch/x86/entry/vdso", "arch/x86/boot/compressed"):
+        for path in (tree / directory).glob("*.o"):
+            obj = path.relative_to(tree)
+            if path.with_suffix(".c").is_file() and "-m64" in compile_flags(tree, obj):
+                yield obj
+
+
+def compile_objects(tree, tmp, cc, objects, jobs):
+    def compile_member(cc, src, out, optimize):
+        flags = compile_flags(tree, out.relative_to(tmp))
+        # vDSO flags can override the earlier kernel model with -mcmodel=small.
+        model = next((f for f in reversed(flags) if f.startswith("-mcmodel=")), None)
+        compile_c(cc, src, out, optimize, model == "-mcmodel=kernel")
+
+    if len(build(tree, tmp, cc, objects, jobs, True, compile_member)) != len(objects):
+        raise SystemExit(1)
+
+
+def relink(tree, tmp, cc, objects, jobs):
+    # The vDSO link regenerates vdso-image-64.c. In turn, vmlinux changes
+    # the offsets used by the decompressor. Recompile any replaced objects
+    # using the refreshed inputs and verify every final object byte for byte.
+    pending = objects
+    for attempt in range(4):
+        if attempt:
+            print("Rebuilding regenerated objects", *pending, flush=True)
+            compile_objects(tree, tmp, cc, pending, jobs)
+        for obj in pending:
+            shutil.copyfile(tmp / obj, tree / obj)
+        subprocess.run(
+            [
+                os.environ.get("MAKE", "make"),
+                "ARCH=x86_64",
+                "LLVM=1",
+                f"-j{jobs}",
+                "bzImage",
+            ],
+            cwd=tree,
+            check=True,
+        )
+        pending = [
+            obj
+            for obj in objects
+            if (tree / obj).read_bytes() != (tmp / obj).read_bytes()
+        ]
+        if not pending:
+            print(f"Verified {len(objects)} rnqcc objects after Kbuild", flush=True)
+            return
+    raise RuntimeError(
+        f"Kbuild keeps replacing {pending}. Check KBUILD_BUILD_TIMESTAMP and KBUILD_BUILD_VERSION."
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tree", type=Path)
@@ -91,7 +151,17 @@ def main():
     parser.add_argument("--rnqcc", type=Path, default=ROOT / "target/release/rnqcc")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("-j", type=int, default=4)
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="include all kernel, vDSO and compressed boot C objects",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--relink",
+        type=Path,
+        help="install a previous --all output into a disposable build tree and relink it",
+    )
     mode.add_argument(
         "--output", type=Path, help="write selected objects to a new directory"
     )
@@ -102,6 +172,8 @@ def main():
     args = parser.parse_args()
     if args.j < 1 or (args.objects and not args.output):
         parser.error("use positive -j and pass object names only with --output")
+    if args.all and (args.objects or args.kernel or args.relink):
+        parser.error("--all requires --probe or --output without individual objects")
     tree = args.tree.resolve()
     cc = args.rnqcc.resolve()
     with tempfile.TemporaryDirectory(prefix="rnqcc-x86-") as directory:
@@ -114,9 +186,18 @@ def main():
             for p in run("llvm-ar", "t", archive, cwd=tree).splitlines()
             if (tree / Path(p).with_suffix(".c")).is_file()
         }
+        if args.all or args.relink:
+            available.update(extra_objects(tree))
+        if args.relink:
+            out = args.relink.resolve()
+            if out == tree or not all((out / obj).is_file() for obj in available):
+                parser.error(
+                    "--relink needs a separate complete --all output directory"
+                )
+            return relink(tree, out, cc, sorted(available), args.j)
         objects = (
             sorted(available)
-            if args.probe
+            if args.probe or args.all
             else args.objects
             or [Path(f"lib/{name}.o") for name in ("sort", "list_sort", "bsearch")]
         )
@@ -125,8 +206,7 @@ def main():
         if args.output:
             tmp = args.output.resolve()
             tmp.mkdir(parents=True, exist_ok=False)
-        if len(build(tree, tmp, cc, objects, args.j, True, compile_c)) != len(objects):
-            raise SystemExit(1)
+        compile_objects(tree, tmp, cc, objects, args.j)
 
 
 if __name__ == "__main__":

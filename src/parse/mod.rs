@@ -140,6 +140,7 @@ struct CompatTypeMeta {
 pub(crate) struct OptimizationFacts {
     pub inline_definitions: std::collections::HashSet<String>,
     pub readonly_functions: std::collections::HashSet<String>,
+    pub constant_arrays: std::collections::HashSet<String>,
     pub constant_scalars: std::collections::HashSet<String>,
     pub volatile_functions: std::collections::HashSet<String>,
 }
@@ -587,6 +588,13 @@ impl Parser {
             if self.current_function_name.is_none() {
                 self.pending_declarations
                     .push(Self::symbol_marker(attribute, &name));
+            } else if sc == Some(StorageClass::Static)
+                && matches!(attribute, SymbolAttribute::Section(_))
+            {
+                self.pending_block_items
+                    .push(BlockItem::Declaration(Self::symbol_marker(
+                        attribute, &name,
+                    )));
             }
         }
         let array_dims = Self::extract_array_dims(full_type);
@@ -2930,6 +2938,18 @@ impl Parser {
                         });
                         if specs.into_iter().any(|t| matches!(t, Token::KWConst)) {
                             facts.constant_scalars.insert(vd.name.clone());
+                            // A pointer to const data does not make an array of
+                            // pointers immutable. Only accept direct array declarations.
+                            if vd.array_dims.is_some()
+                                && vd.storage_class == Some(StorageClass::Static)
+                                && vd.alias.is_none()
+                                && !tokens
+                                    .iter()
+                                    .take_while(|t| **t != Token::Assign)
+                                    .any(|t| *t == Token::Star)
+                            {
+                                facts.constant_arrays.insert(vd.name.clone());
+                            }
                         }
                     }
                     _ => {}

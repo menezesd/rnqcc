@@ -233,6 +233,12 @@ impl TackyGen {
                 class => {
                     let kind = match class {
                         ConstraintClass::Fp => TackyAsmOperandKind::Fp,
+                        ConstraintClass::Reg(None)
+                            if read_write
+                                && matches!(&output.expr, Exp::Var(n) if self.stack_pointer_vars.contains(n)) =>
+                        {
+                            TackyAsmOperandKind::StackPointer
+                        }
                         ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg { specific },
                         _ => unreachable!(),
                     };
@@ -280,7 +286,22 @@ impl TackyGen {
         }
 
         for input in asm.inputs {
-            let operand = match classify_constraint(&input.constraint, arch)? {
+            let class = if let Some(name) = input
+                .constraint
+                .strip_prefix('[')
+                .and_then(|c| c.strip_suffix(']'))
+            {
+                let index = operands[..num_outputs]
+                    .iter()
+                    .position(|op| op.name.as_deref() == Some(name))
+                    .ok_or_else(|| {
+                        format!("asm matching constraint names unknown output '{name}'")
+                    })?;
+                ConstraintClass::Tied(index)
+            } else {
+                classify_constraint(&input.constraint, arch)?
+            };
+            let operand = match class {
                 ConstraintClass::Tied(target) => {
                     let Some(output) = operands.get(target).filter(|_| target < num_outputs) else {
                         return Err(format!(
@@ -320,7 +341,14 @@ impl TackyGen {
                     };
                     TackyAsmOperand {
                         name: input.name,
-                        kind: TackyAsmOperandKind::Imm,
+                        kind: if input.constraint == "i"
+                            && self.target.os == TargetOs::Linux
+                            && arch == Arch::X86_64
+                        {
+                            TackyAsmOperandKind::Relocatable
+                        } else {
+                            TackyAsmOperandKind::Imm
+                        },
                         val,
                         tied_to: None,
                         early_clobber: false,
@@ -329,6 +357,14 @@ impl TackyGen {
                 class => {
                     let kind = match class {
                         ConstraintClass::Fp => TackyAsmOperandKind::Fp,
+                        // A "p" input supplies the effective address itself.
+                        // Unlike "m", it is already a pointer, so no lvalue
+                        // address calculation is needed before formatting it.
+                        ConstraintClass::Reg(None)
+                            if arch == Arch::X86_64 && input.constraint == "p" =>
+                        {
+                            TackyAsmOperandKind::Mem
+                        }
                         ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg { specific },
                         _ => unreachable!(),
                     };

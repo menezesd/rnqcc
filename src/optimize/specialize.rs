@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(crate) fn needs_asm_constant(func: &TackyFunction) -> bool {
     func.body.iter().any(|i| {
         matches!(i, TackyInstr::InlineAsm(asm)
-        if asm.operands.iter().any(|op| op.kind == TackyAsmOperandKind::Imm
+        if asm.operands.iter().any(|op| matches!(op.kind,TackyAsmOperandKind::Imm | TackyAsmOperandKind::Relocatable)
             && !matches!(op.val, TackyVal::Constant(_))))
     })
 }
@@ -56,6 +56,7 @@ pub(crate) fn specialize_inline(
     inline: &mut HashSet<String>,
     types: &IndexMap<String, CType>,
     selectors: Option<&HashMap<String, String>>,
+    is_symbol: impl Fn(&str) -> bool,
 ) -> bool {
     // An error attribute must be unreachable after optimization. Follow
     // internal forwarding calls to find the constant arguments that decide
@@ -174,7 +175,10 @@ pub(crate) fn specialize_inline(
             return;
         }
         let known = known.unwrap_or_default();
-        let (analysis, _) = fold_with_arguments(f.body.clone(), types, Some(&known));
+        let (mut analysis, _) = fold_with_arguments(f.body.clone(), types, Some(&known));
+        if !optional && needs_asm_constant(f) {
+            super::addresses::fold_asm_symbols(&mut analysis, types, &is_symbol);
+        }
         for (instr, mut folded) in f.body.iter_mut().zip(analysis) {
             match (&mut *instr, &mut folded) {
                 (
@@ -244,6 +248,22 @@ pub(crate) fn specialize_inline(
                 _ if specialized => *instr = folded,
                 _ => {}
             }
+        }
+        if !optional
+            && !specialized
+            && !f.body.iter().any(|i| {
+                matches!(
+                    i,
+                    TackyInstr::JumpIndirect(_)
+                        | TackyInstr::BuiltinSetjmp { .. }
+                        | TackyInstr::LoadLabelAddress(..)
+                )
+            })
+        {
+            // An unspecialized inline fallback can refer to an immediate-only
+            // helper exclusively in an unreachable constant-predicate branch.
+            let (folded, _) = fold_with_arguments(f.body.clone(), types, None);
+            f.body = unreachable_code_elimination(folded, &HashSet::new()).0;
         }
         if specialized {
             f.body = unreachable_code_elimination(std::mem::take(&mut f.body), &HashSet::new()).0;

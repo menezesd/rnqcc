@@ -303,22 +303,20 @@ inputs, Clang-assembled objects, musl startup files and libc, and libgcc.
 The test accepts a prebuilt BusyBox too. Install `mke2fs` and use QEMU
 with user networking, PCI, VirtIO, xHCI and USB keyboard support.
 
-All 1,062 kernel C inputs compiled separately. The all-rnqcc link still
-has unresolved build assertions in IPv6 ICMP callback registration and
-the DRM EDID timing table. The following mixed build explicitly keeps
-those two Clang objects. Every other C object and the vDSO must build
-with rnqcc. Run from the compiler repository.
+The expanded build uses rnqcc for all 1,062 kernel C objects and the
+separately linked vDSO C input. This includes the IPv6 ICMP callbacks
+and DRM EDID timing tables. The link resolves their compile-time checks
+without substitute definitions. Run from the compiler repository.
 
 ```sh
-python3 scripts/linux_arm64_boot.py "$LINUX_DEVICES" --optimize --smp 2 \
-    --keep-clang net/ipv6/icmp.o --keep-clang drivers/gpu/drm/drm_edid.o \
+python3 scripts/linux_arm64_boot.py "$LINUX_DEVICES" --all --optimize --smp 2 \
     --output target/linux-arm64-devices
 python3 scripts/linux_arm64_devices.py "$LINUX_DEVICES" \
     target/linux-arm64-devices/Image "$BUSYBOX"
 ```
 
-The mixed kernel booted on two CPUs with 1,060 rnqcc kernel C objects
-plus the vDSO. The second command creates a temporary ext4 disk and listens on an
+The kernel booted on both CPUs and passed the PID 1 and vDSO checks.
+The second command creates a temporary ext4 disk and listens on an
 ephemeral loopback port. The guest verifies data after unmount and remount,
 pings the QEMU gateway, exchanges a TCP message with the host, writes a page
 to the VirtIO GPU framebuffer and reads a USB key injected by the QEMU
@@ -333,6 +331,7 @@ settings on a Linux host with the usual kernel build dependencies.
 
 ```sh
 export ARCH=x86_64 LLVM=1
+export KBUILD_BUILD_VERSION=1 KBUILD_BUILD_TIMESTAMP="2026-01-01 00:00:00 UTC"
 make tinyconfig
 scripts/config -e 64BIT -e PRINTK -e TTY -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
     -e EARLY_PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e BINFMT_SCRIPT \
@@ -353,42 +352,45 @@ line and `KAFLAGS=-DVALIDATE_UNRET_BEGIN=` for the resulting build without
 objtool. This leaves objtool validation untested. Configuration and object
 counts can differ on Linux. Keep the same Kbuild settings for the relink.
 
-From rnqcc, use `--probe` to compile and assemble C members of the three
-kernel archives. This is a partial port. The probe exits nonzero if any
-member fails. It excludes the compressed boot stub and separately linked
-vDSO code.
+Keep the version and timestamp fixed so that Kbuild can reuse the
+generated version headers. From the compiler repository, run the following
+commands with LLVM 19, GNU Make and qemu-system-x86_64 on PATH.
 
 ```sh
-python3 scripts/linux_x86_64_boot.py "$LINUX_X86" --probe
-```
-
-On the Darwin-hosted build, 527 of 585 objects compiled and assembled.
-Of the 58 failures, 43 required an inline assembly immediate and 11
-required a constant case value. Two static initializers, a range
-designator and a named matching asm constraint account for the other four.
-
-To test a mixed kernel, compile selected objects into a fresh directory.
-The copy step below replaces generated objects in the disposable tree.
-Kbuild relinks the image, then `cmp` checks that Kbuild retained each
-replacement. These commands use Bash arrays and brace expansion.
-
-```bash
-objects=(init/initramfs.o
-    lib/{sort,bsearch,list_sort,base64,bcd,bitmap,bitrev,clz_ctz,cmdline}.o
-    lib/{crc32,ctype,earlycpio,errseq,find_bit,hexdump,kfifo,kstrtox,llist}.o
-    lib/{memweight,parser,rbtree,string_helpers,uuid,xxhash}.o
-    lib/math/{div64,gcd,int_log,int_pow,int_sqrt,lcm,reciprocal_div}.o)
 out=target/linux-x86_64
-python3 scripts/linux_x86_64_boot.py "$LINUX_X86" "${objects[@]}" --output "$out"
-for obj in "${objects[@]}"; do cp "$out/$obj" "$LINUX_X86/$obj" || exit 1; done
-make -C "$LINUX_X86" ARCH=x86_64 LLVM=1 -j6 bzImage
-for obj in "${objects[@]}"; do cmp "$out/$obj" "$LINUX_X86/$obj" || exit 1; done
+python3 scripts/linux_x86_64_boot.py "$LINUX_X86" --all --output "$out" -j6
+python3 scripts/linux_x86_64_boot.py "$LINUX_X86" --relink "$out" -j6
 python3 scripts/linux_x86_64_boot.py "$LINUX_X86" \
     --kernel "$LINUX_X86/arch/x86/boot/bzImage"
 ```
 
-The final command compiles the x86-64 PID 1, packs a fresh initramfs and
-boots the supplied image under QEMU. It verifies the process ID, both
-outcomes of a compare-and-exchange flag output, serial output and reboot.
-The 32-object mixed kernel passed twice. The rest of the kernel, including
-the compressed boot code, came from the reference build.
+The first command writes a separate object tree. The second overwrites
+the corresponding build products in the disposable Linux tree. Set
+`MAKE` to a GNU Make executable or a wrapper that repeats the original
+host settings. The script rebuilds any C objects replaced by Kbuild
+during the vDSO and kernel links and compares all final objects byte
+for byte with the rnqcc outputs. Use `--probe` alone to check the archive
+members without installing anything, or `--probe --all` to include the
+other x86-64 inputs.
+
+The tested configuration has 585 C archive members, one version timestamp
+object, two additional vDSO C inputs and nine C inputs in the compressed
+boot code. Clang preprocesses each file and assembles rnqcc output.
+Kbuild still supplies host tools, linker scripts, assembly objects and
+the 20 separate `-m16` real-mode setup C objects. The kernel uses
+`-mcmodel=kernel` and the vDSO and decompressor use the small code model.
+On x86-64 Linux, `-ffreestanding` assumes that variadic functions in
+other translation units use rnqcc's stack-based argument layout. Build
+both ends of those calls with the same compiler.
+
+The last command builds an rnqcc PID 1, packs a fresh initramfs and
+boots the supplied image under QEMU. In the tested build, all 597
+x86-64 C objects matched after the final link. PID 1 verified its
+process ID and both outcomes of a compare-and-exchange flag output.
+The serial log included the following lines before QEMU exited.
+
+```text
+rnqcc: x86_64 PID 1 passed
+reboot: Restarting system
+reboot: machine restart
+```

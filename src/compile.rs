@@ -35,6 +35,7 @@ pub struct CompatibilityOptions {
     pub no_builtin: bool,
     pub freestanding: bool,
     pub general_regs_only: bool,
+    pub kernel_code_model: bool,
     pub short_wchar: bool,
 }
 
@@ -500,8 +501,8 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         return Ok(());
     }
 
-    if let Some(facts) = facts {
-        optimize::source::simplify(&mut resolved_ast, &facts, !compatibility.no_builtin);
+    if let Some(facts) = &facts {
+        optimize::source::simplify(&mut resolved_ast, facts, !compatibility.no_builtin);
     }
 
     // Generate TACKY IR
@@ -547,6 +548,7 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         opt_flags,
         compatibility.freestanding,
         &inline.owners,
+        facts.as_ref().map(|f| &f.constant_arrays),
     );
     if opt_flags.eliminate_unreachable_code || opt_flags.inline_functions {
         inline.prune(&mut tacky_program);
@@ -556,9 +558,15 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         eprintln!("{:#?}", tacky_program);
     }
 
+    if compatibility.freestanding && target.os == crate::target::TargetOs::Linux {
+        tacky::generator::place_private_helpers(&mut tacky_program);
+    }
+
     // Generate assembly IR and emit
     let asm_program = if compatibility.general_regs_only && *target == Target::aarch64_linux() {
         backend::aarch64::codegen::gen_with_options(&tacky_program, target, no_coalescing, true)?
+    } else if compatibility.freestanding && *target == Target::x86_64_linux() {
+        backend::x86_64::codegen::gen_with_options(&tacky_program, target, no_coalescing, true)?
     } else {
         backend::codegen(&tacky_program, target, no_coalescing)?
     };
@@ -578,7 +586,12 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     let temporary_asm_filename = temporary_assembly_filename(&asm_filename)?;
     let temporary_asm_guard = crate::tempfile::TempFile::new(&temporary_asm_filename);
     let emit_result = (|| -> Result<(), String> {
-        backend::emit(&temporary_asm_filename, &asm_program, target)?;
+        backend::emit_with_options(
+            &temporary_asm_filename,
+            &asm_program,
+            target,
+            compatibility.kernel_code_model,
+        )?;
         if dumps.source_comments {
             prepend_source_comment(&temporary_asm_filename, src_file)?;
         }

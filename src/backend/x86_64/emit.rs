@@ -1,3 +1,4 @@
+use crate::backend::common::static_init_total_size;
 use crate::types::*;
 use std::io::{self, Write};
 
@@ -126,6 +127,19 @@ fn inline_asm_operand_text(
         InlineAsmArg::X86Rbx { ty, .. } => sized_reg(Reg::BX, *ty),
         InlineAsmArg::Xmm(reg, _) => Ok(xmm_name(reg).to_string()),
         InlineAsmArg::Mem(reg) => Ok(format!("({})", reg_name(reg, AsmType::Quadword)?)),
+        InlineAsmArg::StackPointer => sized_reg(Reg::SP, AsmType::Quadword),
+        InlineAsmArg::Symbol(name, offset) => {
+            let prefix = match modifier {
+                Some('c' | 'P' | 'p') => "",
+                None => "$",
+                _ => return invalid_input("unsupported x86-64 asm symbol modifier"),
+            };
+            if *offset == 0 {
+                Ok(format!("{prefix}{name}"))
+            } else {
+                Ok(format!("{prefix}{name}{offset:+}"))
+            }
+        }
         InlineAsmArg::Imm(value) => Ok(match modifier {
             Some('c' | 'P' | 'p') => value.to_string(),
             _ => format!("${value}"),
@@ -136,6 +150,7 @@ fn inline_asm_operand_text(
 fn emit_inline_asm(
     w: &mut dyn Write,
     asm: &crate::backend::common::InlineAsmInstr,
+    direct_memory: Option<&str>,
 ) -> io::Result<()> {
     use crate::backend::common::{
         next_inline_asm_id, parse_inline_asm_template, InlineAsmArg, TemplatePiece,
@@ -173,7 +188,11 @@ fn emit_inline_asm(
                 TemplatePiece::Text(chunk) => text.push_str(chunk),
                 TemplatePiece::UniqueId => text.push_str(&id.to_string()),
                 TemplatePiece::Operand { modifier, index } => {
-                    text.push_str(&inline_asm_operand_text(&asm.args[index], modifier)?)
+                    if let Some(address) = direct_memory {
+                        text.push_str(address);
+                    } else {
+                        text.push_str(&inline_asm_operand_text(&asm.args[index], modifier)?);
+                    }
                 }
             }
         }
@@ -621,7 +640,12 @@ fn show_cc(cc: &CondCode) -> &'static str {
     }
 }
 
-fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> std::io::Result<()> {
+fn emit_instruction(
+    w: &mut dyn Write,
+    instr: &AsmInstr,
+    platform: &Target,
+    kernel_code_model: bool,
+) -> std::io::Result<()> {
     match instr {
         AsmInstr::Mov(t, src, dst) => {
             if platform.os == TargetOs::MacOs {
@@ -1174,6 +1198,17 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
                 )
             }
         }
+        // The kernel can execute through a physical alias before the switch
+        // to its linked virtual address. A RIP-relative LEA would give the
+        // alias, whereas the sign-extended immediate preserves the link value.
+        AsmInstr::Lea(AsmOperand::Data(name), dst) if kernel_code_model => {
+            writeln!(
+                w,
+                "\tmovq ${}, {}",
+                platform.show_data_label_expr(name),
+                show_operand(dst, AsmType::Quadword, platform)?
+            )
+        }
         AsmInstr::Lea(src, dst) => {
             if let AsmOperand::TlsData(name, offset) = src {
                 return emit_tls_address(w, name, *offset, dst, platform);
@@ -1363,7 +1398,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, platform: &Target) -> s
             writeln!(w, "\tmovb ${}, %al", count)
         }
         AsmInstr::AtomicFence => writeln!(w, "\tmfence"),
-        AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm),
+        AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm, None),
         AsmInstr::Jmp(label) => writeln!(w, "\tjmp {}", platform.local_label(label)),
         AsmInstr::NonlocalJmp(label) => {
             writeln!(w, "\tmovq %rbp, %rsp")?;
@@ -1722,6 +1757,7 @@ fn emit_function(
     func: &AsmFunction,
     platform: &Target,
     section: Option<&String>,
+    kernel_code_model: bool,
 ) -> std::io::Result<()> {
     let label = platform.show_symbol(&func.name);
     if let Some(section) = section {
@@ -1743,11 +1779,29 @@ fn emit_function(
     let mut idx = start;
     while idx < instrs.len() {
         let instr = &instrs[idx];
+        // An asm "m" operand denotes a memory access, just like a normal
+        // load. Fold its address into the instruction so the access stays
+        // RIP-relative even when a pointer value needs an absolute relocation.
+        if kernel_code_model && idx > 0 {
+            if let (
+                AsmInstr::Lea(src @ AsmOperand::Data(_), AsmOperand::Reg(reg)),
+                AsmInstr::InlineAsm(asm),
+            ) = (&instrs[idx - 1], instr)
+            {
+                if matches!(asm.args.as_slice(), [crate::backend::common::InlineAsmArg::Mem(r)] if r == reg)
+                {
+                    let address = show_operand(src, AsmType::Quadword, platform)?;
+                    emit_inline_asm(w, asm, Some(&address))?;
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
         if let Some((cc, label)) = fused_setcc_branch(instrs, idx) {
-            emit_instruction(w, instr, platform)?;
-            emit_instruction(w, &instrs[idx + 1], platform)?;
-            emit_instruction(w, &instrs[idx + 2], platform)?;
-            emit_instruction(w, &AsmInstr::JmpCC(cc, label), platform)?;
+            emit_instruction(w, instr, platform, kernel_code_model)?;
+            emit_instruction(w, &instrs[idx + 1], platform, kernel_code_model)?;
+            emit_instruction(w, &instrs[idx + 2], platform, kernel_code_model)?;
+            emit_instruction(w, &AsmInstr::JmpCC(cc, label), platform, kernel_code_model)?;
             idx += 5;
             continue;
         }
@@ -1764,42 +1818,10 @@ fn emit_function(
                 continue;
             }
         }
-        emit_instruction(w, instr, platform)?;
+        emit_instruction(w, instr, platform, kernel_code_model)?;
         idx += 1;
     }
     Ok(())
-}
-
-fn static_init_size(init: &StaticInit) -> usize {
-    match init {
-        StaticInit::CharInit(_) | StaticInit::UCharInit(_) => 1,
-        StaticInit::ShortInit(_) | StaticInit::UShortInit(_) => 2,
-        StaticInit::IntInit(_) | StaticInit::UIntInit(_) | StaticInit::FloatInit(_) => 4,
-        StaticInit::LongInit(_)
-        | StaticInit::ULongInit(_)
-        | StaticInit::DoubleInit(_)
-        | StaticInit::PointerInit(_)
-        | StaticInit::PointerInitOffset(_, _) => 8,
-        StaticInit::LabelDiffInit(_, _, bytes) => *bytes,
-        StaticInit::Int128Init(_) | StaticInit::UInt128Init(_) | StaticInit::LongDoubleInit(_) => {
-            16
-        }
-        StaticInit::ZeroInit(n) => *n,
-        StaticInit::StringInit(s, null_terminated) => {
-            c_string_byte_len(s) + usize::from(*null_terminated)
-        }
-    }
-}
-
-fn static_init_total_size(init_values: &[StaticInit]) -> io::Result<usize> {
-    init_values.iter().try_fold(0usize, |size, init| {
-        size.checked_add(static_init_size(init)).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "static initializer size overflows",
-            )
-        })
-    })
 }
 
 fn alignment_log2(alignment: usize) -> io::Result<usize> {
@@ -1921,6 +1943,16 @@ fn emit_static_var(
     }
     if sv.global {
         writeln!(w, "\t.globl {}", label)?;
+    }
+    if platform.os == TargetOs::Linux {
+        // ELF table consumers (including the kernel's sorttable) locate
+        // objects by their symbol type, not solely by their name.
+        writeln!(w, "\t.type {label}, @object")?;
+        writeln!(
+            w,
+            "\t.size {label}, {}",
+            static_init_total_size(&sv.init_values)?
+        )?;
     }
     writeln!(w, "\t.balign {}", sv.alignment)?;
     writeln!(w, "{}:", label)?;
@@ -2132,7 +2164,16 @@ fn emit_stack_note(w: &mut dyn Write, platform: &Target) -> std::io::Result<()> 
     }
 }
 
-pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std::io::Result<()> {
+pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> io::Result<()> {
+    emit_with_options(assembly_file, program, platform, false)
+}
+
+pub(crate) fn emit_with_options(
+    assembly_file: &str,
+    program: &AsmProgram,
+    platform: &Target,
+    kernel_code_model: bool,
+) -> std::io::Result<()> {
     let file = std::fs::File::create(assembly_file)?;
     let mut w = std::io::BufWriter::new(file);
     let elf_weak = crate::backend::common::elf_weak_symbols(program, platform);
@@ -2142,11 +2183,21 @@ pub fn emit(assembly_file: &str, program: &AsmProgram, platform: &Target) -> std
             AsmTopLevel::Function(func) if elf_weak.contains(&func.name) => {
                 let mut func = func.clone();
                 func.global = false;
-                emit_function(&mut w, &func, platform, sections.get(func.name.as_str()))?;
+                emit_function(
+                    &mut w,
+                    &func,
+                    platform,
+                    sections.get(func.name.as_str()),
+                    kernel_code_model,
+                )?;
             }
-            AsmTopLevel::Function(func) => {
-                emit_function(&mut w, func, platform, sections.get(func.name.as_str()))?
-            }
+            AsmTopLevel::Function(func) => emit_function(
+                &mut w,
+                func,
+                platform,
+                sections.get(func.name.as_str()),
+                kernel_code_model,
+            )?,
             AsmTopLevel::StaticVar(sv) => {
                 // Symbol markers were emitted ahead of the definitions.
                 if let Some(text) = crate::backend::common::toplevel_asm_text(sv) {
@@ -2187,7 +2238,7 @@ mod tests {
 
     fn emit_one(instr: AsmInstr) -> String {
         let mut out = Vec::new();
-        emit_instruction(&mut out, &instr, &Target::x86_64_linux()).unwrap();
+        emit_instruction(&mut out, &instr, &Target::x86_64_linux(), false).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -2198,7 +2249,7 @@ mod tests {
             instructions: instrs,
         };
         let mut out = Vec::new();
-        emit_function(&mut out, &func, &Target::x86_64_linux(), None).unwrap();
+        emit_function(&mut out, &func, &Target::x86_64_linux(), None, false).unwrap();
         String::from_utf8(out).unwrap()
     }
 

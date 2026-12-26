@@ -25,7 +25,7 @@ def run(*args, cwd=None, timeout=90):
     return result.stdout
 
 
-def preprocess(tree, obj, out, include=None, suffix=".c"):
+def compile_flags(tree, obj, suffix=".c"):
     # Replay the per-file macros and includes, without writing dependencies
     # or replacing any files in the Kbuild tree.
     cmd = tree / obj.with_name(f".{obj.name}.cmd")
@@ -35,7 +35,12 @@ def preprocess(tree, obj, out, include=None, suffix=".c"):
     src = str(obj.with_suffix(suffix))
     if not argv[0].endswith("clang") or argv[-4:] != ["-c", "-o", str(obj), src]:
         raise ValueError(f"unsupported Kbuild invocation in {cmd}")
-    flags = [a for a in argv[1:-4] if not a.startswith("-Wp,-M")]
+    return [a for a in argv[1:-4] if not a.startswith("-Wp,-M")]
+
+
+def preprocess(tree, obj, out, include=None, suffix=".c"):
+    flags = compile_flags(tree, obj, suffix)
+    src = str(obj.with_suffix(suffix))
     if include:
         flags.insert(0, f"-I{include}")
     run("clang", *flags, "-E", src, "-o", out, cwd=tree)

@@ -97,7 +97,12 @@ fn is_comparison(op: &TackyBinaryOp, is_unsigned: bool) -> Option<CondCode> {
     }
 }
 
-fn emit_float_comparison_result(out: &mut Vec<AsmInstr>, op: &TackyBinaryOp, dst: AsmOperand) {
+fn emit_float_comparison_result(
+    out: &mut Vec<AsmInstr>,
+    op: &TackyBinaryOp,
+    dst: AsmOperand,
+    result_type: AsmType,
+) {
     let cmp_cc = match op {
         TackyBinaryOp::Equal => CondCode::E,
         TackyBinaryOp::NotEqual => CondCode::NE,
@@ -107,11 +112,7 @@ fn emit_float_comparison_result(out: &mut Vec<AsmInstr>, op: &TackyBinaryOp, dst
         TackyBinaryOp::GreaterEqual => CondCode::AE,
         _ => unreachable!("not a floating comparison"),
     };
-    out.push(AsmInstr::Mov(
-        AsmType::Longword,
-        AsmOperand::Imm(0),
-        dst.clone(),
-    ));
+    out.push(AsmInstr::Mov(result_type, AsmOperand::Imm(0), dst.clone()));
     out.push(AsmInstr::SetCC(cmp_cc, dst.clone()));
     out.push(AsmInstr::SetCC(
         if matches!(op, TackyBinaryOp::NotEqual) {
@@ -1046,7 +1047,7 @@ struct InstructionContext<'a> {
 }
 
 /// Caller-saved registers given to inline asm operands.
-const X86_INLINE_ASM_GP_POOL: [Reg; 9] = [
+const X86_INLINE_ASM_GP_POOL: [Reg; 13] = [
     Reg::SI,
     Reg::DI,
     Reg::R8,
@@ -1056,6 +1057,12 @@ const X86_INLINE_ASM_GP_POOL: [Reg; 9] = [
     Reg::AX,
     Reg::R10,
     Reg::R11,
+    // Call-containing asm may clobber all caller-saved registers.
+    // Explicit moves make these visible to the prologue save pass.
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
 ];
 const X86_INLINE_ASM_FP_POOL: [XmmReg; 14] = [
     XmmReg::XMM0,
@@ -1574,7 +1581,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 out.push(AsmInstr::Cmp(t, AsmOperand::Imm(0), convert_val(src)));
             }
             out.push(AsmInstr::Mov(
-                AsmType::Longword,
+                val_type(dst, types),
                 AsmOperand::Imm(0),
                 dst_op.clone(),
             ));
@@ -3567,6 +3574,9 @@ fn convert_binary(
                 }
             }
         };
+        // An implicit _Bool conversion can write a one-byte spill slot.
+        // Clearing a full int before setcc would corrupt the adjacent local.
+        let result_type = val_type(dst, types);
         if cmp_type == AsmType::LongDouble {
             x87_load_val(out, right, types, static_doubles);
             x87_load_val(out, left, types, static_doubles);
@@ -3592,7 +3602,7 @@ fn convert_binary(
                     let (_, high) = i128_part_operands(value)?;
                     out.push(AsmInstr::Cmp(AsmType::Quadword, AsmOperand::Imm(0), high));
                     out.push(AsmInstr::Mov(
-                        AsmType::Longword,
+                        result_type,
                         AsmOperand::Imm(0),
                         convert_val(dst),
                     ));
@@ -3604,7 +3614,7 @@ fn convert_binary(
                 match op {
                     TackyBinaryOp::LessThan | TackyBinaryOp::GreaterEqual => {
                         out.push(AsmInstr::Mov(
-                            AsmType::Longword,
+                            result_type,
                             AsmOperand::Imm(if matches!(op, TackyBinaryOp::GreaterEqual) {
                                 1
                             } else {
@@ -3617,7 +3627,7 @@ fn convert_binary(
                     TackyBinaryOp::GreaterThan | TackyBinaryOp::LessEqual => {
                         emit_i128_zero_cmp(out, left)?;
                         out.push(AsmInstr::Mov(
-                            AsmType::Longword,
+                            result_type,
                             AsmOperand::Imm(0),
                             convert_val(dst),
                         ));
@@ -3638,7 +3648,7 @@ fn convert_binary(
                 match op {
                     TackyBinaryOp::GreaterThan | TackyBinaryOp::LessEqual => {
                         out.push(AsmInstr::Mov(
-                            AsmType::Longword,
+                            result_type,
                             AsmOperand::Imm(if matches!(op, TackyBinaryOp::LessEqual) {
                                 1
                             } else {
@@ -3651,7 +3661,7 @@ fn convert_binary(
                     TackyBinaryOp::GreaterEqual | TackyBinaryOp::LessThan => {
                         emit_i128_zero_cmp(out, right)?;
                         out.push(AsmInstr::Mov(
-                            AsmType::Longword,
+                            result_type,
                             AsmOperand::Imm(0),
                             convert_val(dst),
                         ));
@@ -3678,7 +3688,7 @@ fn convert_binary(
                 };
                 emit_i128_zero_cmp(out, value)?;
                 out.push(AsmInstr::Mov(
-                    AsmType::Longword,
+                    result_type,
                     AsmOperand::Imm(0),
                     convert_val(dst),
                 ));
@@ -3694,7 +3704,7 @@ fn convert_binary(
             let low_label = format!("i128_cmp_low.{}.{}", ctx.function_name, base);
             let end_label = format!("i128_cmp_end.{}.{}", ctx.function_name, base);
             out.push(AsmInstr::Mov(
-                AsmType::Longword,
+                result_type,
                 AsmOperand::Imm(0),
                 dst_op.clone(),
             ));
@@ -3713,7 +3723,7 @@ fn convert_binary(
                     out.push(AsmInstr::Jmp(end_label.clone()));
                 }
                 out.push(AsmInstr::Label(true_label));
-                out.push(AsmInstr::Mov(AsmType::Longword, AsmOperand::Imm(1), dst_op));
+                out.push(AsmInstr::Mov(result_type, AsmOperand::Imm(1), dst_op));
                 out.push(AsmInstr::Label(end_label));
                 return Ok(());
             }
@@ -3756,7 +3766,7 @@ fn convert_binary(
             out.push(AsmInstr::JmpCC(low_true, true_label.clone()));
             out.push(AsmInstr::Jmp(end_label.clone()));
             out.push(AsmInstr::Label(true_label));
-            out.push(AsmInstr::Mov(AsmType::Longword, AsmOperand::Imm(1), dst_op));
+            out.push(AsmInstr::Mov(result_type, AsmOperand::Imm(1), dst_op));
             out.push(AsmInstr::Label(end_label));
             return Ok(());
         }
@@ -3774,10 +3784,10 @@ fn convert_binary(
             cmp_type,
             AsmType::Float | AsmType::Double | AsmType::LongDouble
         ) {
-            emit_float_comparison_result(out, op, convert_val(dst));
+            emit_float_comparison_result(out, op, convert_val(dst), result_type);
         } else {
             out.push(AsmInstr::Mov(
-                AsmType::Longword,
+                result_type,
                 AsmOperand::Imm(0),
                 convert_val(dst),
             ));
@@ -5987,6 +5997,15 @@ pub fn gen(
     target: &Target,
     no_coalescing: bool,
 ) -> Result<AsmProgram, String> {
+    gen_with_options(program, target, no_coalescing, false)
+}
+
+pub fn gen_with_options(
+    program: &TackyProgram,
+    target: &Target,
+    no_coalescing: bool,
+    freestanding: bool,
+) -> Result<AsmProgram, String> {
     let static_vars = &program.global_vars;
     let types = &program.symbol_types;
     let array_sizes = &program.array_sizes;
@@ -6006,6 +6025,24 @@ pub fn gen(
     for tl in &program.top_level {
         if let TackyTopLevel::Function(tf) = tl {
             local_function_names.insert(tf.name.clone());
+            // A freestanding image provides its own variadic routines, including
+            // functions such as vsnprintf. Their callers and definitions must
+            // agree on rnqcc's stack-based va_list across translation units.
+            if freestanding {
+                for instr in &tf.body {
+                    if let TackyInstr::FunCall {
+                        name,
+                        indirect: false,
+                        variadic,
+                        ..
+                    } = instr
+                    {
+                        if *variadic || x86_64_libc_va_list_arg(name).is_some() {
+                            local_function_names.insert(name.clone());
+                        }
+                    }
+                }
+            }
         }
     }
     let mut top_level = Vec::with_capacity(program.top_level.len());
@@ -6119,6 +6156,42 @@ mod tests {
     use super::*;
     use crate::backend::regalloc::RegId;
     use std::collections::HashSet;
+
+    #[test]
+    fn comparison_stores_fit_a_spilled_bool() {
+        for input in [CType::Int, CType::Double, CType::Int128] {
+            let types = IndexMap::from([
+                ("value".to_owned(), input),
+                ("result".to_owned(), CType::Bool),
+            ]);
+            let mut out = Vec::new();
+            convert_binary(
+                &TackyBinaryOp::NotEqual,
+                &TackyVal::Var("value".into()),
+                &TackyVal::Constant(0),
+                &TackyVal::Var("result".into()),
+                &mut BinaryContext {
+                    types: &types,
+                    out: &mut out,
+                    static_doubles: &mut Vec::new(),
+                    static_floats: &mut Vec::new(),
+                    label_counter: &mut 0,
+                    function_name: "test",
+                },
+            )
+            .unwrap();
+            assert!(out
+                .iter()
+                .any(|i| matches!(i, AsmInstr::SetCC(_, AsmOperand::Pseudo(n)) if n == "result")));
+            for instr in out {
+                if let AsmInstr::Mov(width, _, AsmOperand::Pseudo(name)) = instr {
+                    if name == "result" {
+                        assert_eq!(width, AsmType::Byte);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pseudo_memory_offsets_reject_narrowing_and_addition_overflow() {

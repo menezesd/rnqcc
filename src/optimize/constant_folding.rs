@@ -182,7 +182,10 @@ pub(super) fn fold_with_arguments(
                     }
                     TackyInstr::InlineAsm(asm) => {
                         for operand in &mut asm.operands {
-                            if operand.kind == TackyAsmOperandKind::Imm {
+                            if matches!(
+                                operand.kind,
+                                TackyAsmOperandKind::Imm | TackyAsmOperandKind::Relocatable
+                            ) {
                                 operand.val = resolve_val(&operand.val, &const_map);
                             }
                         }
@@ -325,6 +328,26 @@ pub(super) fn fold_with_arguments(
                         let dst_type = types.get(name).copied().unwrap_or(CType::Int);
                         if same_copy_type(constant.value_type, dst_type) {
                             const_map.insert(name.clone(), constant);
+                        } else if let TackyVal::Constant(n) = constant.value {
+                            // A same-width integer conversion can change signedness
+                            // before the value reaches an inline asm constraint.
+                            if is_integer_scalar_type(dst_type)
+                                && is_integer_scalar_type(constant.value_type)
+                                && dst_type.size() <= 8
+                                && dst_type.size() == constant.value_type.size()
+                            {
+                                const_map.insert(
+                                    name.clone(),
+                                    KnownConstant {
+                                        value: TackyVal::Constant(cast_integer_constant(
+                                            n, dst_type,
+                                        )),
+                                        value_type: dst_type,
+                                    },
+                                );
+                            } else {
+                                const_map.remove(name);
+                            }
                         } else {
                             const_map.remove(name);
                         }

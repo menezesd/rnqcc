@@ -51,6 +51,7 @@ impl InlineInfo {
             &mut self.functions,
             &program.symbol_types,
             Some(&self.selectors),
+            |_| false,
         ) {
             self.prune(program);
         }
@@ -65,6 +66,7 @@ impl InlineInfo {
     }
 }
 
+pub(crate) use prune::place_private_helpers;
 use static_eval::*;
 
 type BuiltinFunctionInfo = (&'static str, CType, FullType, Vec<CType>, Option<PtrInfo>);
@@ -236,7 +238,7 @@ impl StaticInitBuilder {
     }
 
     fn put(&mut self, offset: usize, init: StaticInit) -> TackyResult<()> {
-        let size = TackyGen::static_init_size(&init);
+        let size = StaticInit::byte_size(&init);
         if size == 0 {
             return Ok(());
         }
@@ -248,16 +250,18 @@ impl StaticInitBuilder {
             self.last_end = end;
             return Ok(());
         }
-        if let Some(pos) = self.pieces.iter().position(|piece| {
-            piece.offset == offset && TackyGen::static_init_size(&piece.init) == size
-        }) {
+        if let Some(pos) = self
+            .pieces
+            .iter()
+            .position(|piece| piece.offset == offset && StaticInit::byte_size(&piece.init) == size)
+        {
             self.pieces[pos] = StaticInitPiece { offset, init };
             return Ok(());
         }
         for piece in &self.pieces {
             let existing_end = piece
                 .offset
-                .checked_add(TackyGen::static_init_size(&piece.init))
+                .checked_add(StaticInit::byte_size(&piece.init))
                 .ok_or_else(|| "static initializer offset is too large".to_string())?;
             if offset < existing_end && piece.offset < end {
                 return Err("overlapping static initializer designators".to_string());
@@ -282,9 +286,11 @@ impl StaticInitBuilder {
             return Ok(());
         }
         if offset < self.last_end {
-            if let Some(pos) = self.pieces.iter().position(|piece| {
-                piece.offset == offset && TackyGen::static_init_size(&piece.init) == 1
-            }) {
+            if let Some(pos) = self
+                .pieces
+                .iter()
+                .position(|piece| piece.offset == offset && StaticInit::byte_size(&piece.init) == 1)
+            {
                 let current = Self::init_to_u8(&self.pieces[pos].init)
                     .ok_or_else(|| "cannot merge byte static initializer".to_string())?;
                 self.pieces[pos].init = StaticInit::UCharInit((current & !mask) | (value & mask));
@@ -349,7 +355,7 @@ impl StaticInitBuilder {
                 out.push(StaticInit::ZeroInit(piece.offset - cursor));
                 cursor = piece.offset;
             }
-            let size = TackyGen::static_init_size(&piece.init);
+            let size = StaticInit::byte_size(&piece.init);
             let end = cursor
                 .checked_add(size)
                 .ok_or_else(|| "static initializer size is too large".to_string())?;
@@ -662,6 +668,21 @@ impl TackyGen {
 
     fn declaration_is_pointer(vd: &VarDeclaration) -> bool {
         matches!(vd.decl_full_type, Some(FullType::Pointer(_))) || vd.var_type == CType::Pointer
+    }
+
+    // Distinguish a symbol address from the value of a scalar object in
+    // an integer initializer, even when casts and offsets surround it.
+    fn has_static_address_base(&self, exp: &Exp) -> bool {
+        match exp {
+            Exp::Unary(UnaryOp::AddrOf, _) => true,
+            Exp::Cast(_, _, inner) => self.has_static_address_base(inner),
+            Exp::Binary(BinaryOp::Add, lhs, rhs) => {
+                self.has_static_address_base(lhs) || self.has_static_address_base(rhs)
+            }
+            Exp::Binary(BinaryOp::Sub, lhs, _) => self.has_static_address_base(lhs),
+            Exp::Var(name) if self.function_symbols.contains(name) => true,
+            _ => matches!(self.static_exp_full_type(exp), Some(FullType::Array { .. })),
+        }
     }
 
     fn static_symbol_offset_integer_initializer(
@@ -2803,27 +2824,6 @@ impl TackyGen {
             _ => {}
         }
         Ok(())
-    }
-
-    fn static_init_size(v: &StaticInit) -> usize {
-        match v {
-            StaticInit::CharInit(_) | StaticInit::UCharInit(_) => 1,
-            StaticInit::ShortInit(_) | StaticInit::UShortInit(_) => 2,
-            StaticInit::IntInit(_) | StaticInit::UIntInit(_) => 4,
-            StaticInit::LongInit(_)
-            | StaticInit::ULongInit(_)
-            | StaticInit::DoubleInit(_)
-            | StaticInit::PointerInit(_)
-            | StaticInit::PointerInitOffset(_, _) => 8,
-            StaticInit::LabelDiffInit(_, _, bytes) => *bytes,
-            StaticInit::Int128Init(_) | StaticInit::UInt128Init(_) => 16,
-            StaticInit::FloatInit(_) => 4,
-            StaticInit::LongDoubleInit(_) => 16,
-            StaticInit::ZeroInit(n) => *n,
-            StaticInit::StringInit(s, null_terminated) => {
-                c_string_byte_len(s) + if *null_terminated { 1 } else { 0 }
-            }
-        }
     }
 
     /// Create a constant string in read-only data and return its label name
@@ -6518,7 +6518,7 @@ pub fn generate_with_target_options_and_warnings(
 
                 let mut init_values = gen.build_static_initializer(&ft, init_exp)?;
                 let initialized_bytes = init_values.iter().try_fold(0usize, |size, init| {
-                    size.checked_add(TackyGen::static_init_size(init))
+                    size.checked_add(StaticInit::byte_size(init))
                         .ok_or_else(|| "static initializer size is too large".to_string())
                 })?;
                 if initialized_bytes < total_bytes {
@@ -6750,6 +6750,10 @@ pub fn generate_with_target_options_and_warnings(
         &mut prunable_inline_functions,
         &gen.symbol_types,
         None,
+        |n| {
+            gen.function_symbols.contains(n)
+                || (global_vars.contains(n) && !thread_local_vars.contains(n))
+        },
     ) {
         prune::prune_unreferenced_inline_functions(
             &mut top_level,

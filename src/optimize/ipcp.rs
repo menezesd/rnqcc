@@ -32,7 +32,8 @@ pub(super) fn constant_returns(
             || propagated.contains(&f.name)
             || weak.contains(f.name.as_str())
             || !(super::constant_folding::is_integer_scalar_type(f.return_type)
-                || f.return_type == CType::Pointer)
+                || f.return_type == CType::Pointer
+                || (freestanding && f.return_type == CType::Void))
         {
             continue;
         }
@@ -47,6 +48,9 @@ pub(super) fn constant_returns(
                 TackyInstr::Return(_) => continue 'function,
                 _ => trivial = false,
             }
+        }
+        if f.return_type == CType::Void && !trivial {
+            continue;
         }
         if let Some(v) = result {
             results.insert(f.name.clone(), (v, trivial));

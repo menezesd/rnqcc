@@ -39310,11 +39310,16 @@ fn aarch64_darwin_complex_stack_arguments_interoperate_with_host() {
 
 /// Compiles `source` to assembly for `target`.
 fn assembly_for(name: &str, source: &str, target: &str) -> String {
+    assembly_with_flags(name, source, target, &[])
+}
+
+fn assembly_with_flags(name: &str, source: &str, target: &str, flags: &[&str]) -> String {
     let src = TempPath::new(name, "c");
     let asm = TempPath::new(name, "s");
     std::fs::write(src.path(), source).unwrap();
     let output = Command::new(rnqcc())
         .args(["--target", target, "-S"])
+        .args(flags)
         .arg(src.path())
         .arg("-o")
         .arg(asm.path())
@@ -40452,4 +40457,152 @@ fn x86_64_linux_preserves_flag_outputs_and_init_sections() {
     ] {
         assert!(asm.contains(expected), "missing {expected} in {asm}");
     }
+}
+
+#[test]
+fn kernel_constants_in_cases_ranges_and_nested_initializers() {
+    let source = r#"
+        static int values[3];
+        struct data { char bytes[4]; };
+        static int map[] = { [0 ... sizeof(((struct data *)0)->bytes) - 1] = 9 };
+        struct row { unsigned long address; };
+        static struct row rows[] = {{ (unsigned long)values + 4 }};
+        int main(void) {
+            if (rows[0].address != (unsigned long)&values[1]) return 1;
+            if (sizeof(map) != 16 || map[3] != 9) return 2;
+            switch (0x3412) {
+                case __builtin_bswap16(0x1234): break;
+                default: return 3;
+            }
+            return __builtin_bswap32(0x12345678) != 0x78563412 ||
+                   __builtin_bswap64(0x0123456789abcdefULL) != 0xefcdab8967452301ULL;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("kernel-constants", source, &["--optimize"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn kernel_callback_and_table_assertions_keep_dynamic_paths() {
+    let source = r#"
+        extern void missing(void);
+        static int calls;
+        static void callback(void) { calls += 1; }
+        static void other(void) { calls += 10; }
+        static void check(void (*fn)(void)) {
+            if (fn != callback) missing();
+            fn();
+        }
+        static int different(void (*fn)(void)) { return fn != callback; }
+        struct mode { unsigned short width; unsigned short height; };
+        static const struct mode modes[] = {{640,480}, {1280,720}};
+        static const struct mode *lookup(int n) {
+            if (n < 0 || n > 1) return 0;
+            return &modes[n];
+        }
+        int main(void) {
+            check(callback);
+            if (lookup(1)->height != 720 || lookup(0)->width != 640) missing();
+            if (different(callback) || !different(other)) return 2;
+            return calls != 1 || lookup(calls)->width != 1280;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run(
+            "kernel-assertions",
+            source,
+            &["--optimize", "-ffreestanding"]
+        ),
+        Some(0)
+    );
+}
+
+#[test]
+fn kernel_x86_addresses_and_memory_operands() {
+    let source = r#"
+        extern char text[];
+        int flag = 1;
+        static long descriptor;
+        static inline void load(long *p) { asm volatile("lgdt %0" :: "m"(*p)); }
+        void setup(void) { load(&descriptor); }
+        unsigned long base(void) { return (unsigned long)text; }
+    "#;
+    let asm = assembly_with_flags(
+        "kernel-model",
+        source,
+        "x86_64-linux",
+        &["--optimize", "-ffreestanding", "-mcmodel=kernel"],
+    );
+    for part in [
+        "movq $text,",
+        "lgdt descriptor(%rip)",
+        ".type flag, @object",
+        ".size flag, 4",
+    ] {
+        assert!(asm.contains(part), "missing {part} in {asm}");
+    }
+    let pic = assembly_for("small-model", source, "x86_64-linux");
+    assert!(pic.contains("leaq text(%rip)"), "{pic}");
+}
+
+#[test]
+fn kernel_x86_asm_allows_named_ties_and_relocated_immediates() {
+    let asm = assembly_with_flags(
+        "kernel-asm",
+        r##"
+        extern unsigned int bits[8];
+        unsigned add(unsigned a, unsigned b) {
+            unsigned sum;
+            asm ("addl %2,%[sum]" : [sum] "=r"(sum) : "[sum]"(a), "r"(b));
+            asm volatile("# data %P0" :: "i"(&bits[3]));
+            return sum;
+        }
+    "##,
+        "x86_64-linux",
+        &["--optimize", "-ffreestanding"],
+    );
+    assert!(
+        asm.contains("addl %") && asm.contains("# data bits+12"),
+        "{asm}"
+    );
+}
+
+#[test]
+fn kernel_x86_pointer_constraint_reads_the_addressed_memory() {
+    let asm = assembly_with_flags(
+        "percpu-load",
+        r#"
+        long get(long *p) {
+            long val;
+            asm("movq %P[ptr], %0" : "=r"(val) : [ptr] "p"(p));
+            return val;
+        }
+        "#,
+        "x86_64-linux",
+        &["--optimize", "-ffreestanding", "-mcmodel=kernel"],
+    );
+    assert!(asm.contains("movq (%r"), "{asm}");
+}
+
+#[test]
+fn kernel_x86_cross_file_varargs_use_the_same_layout_as_local_calls() {
+    let asm = assembly_with_flags(
+        "kernel-varargs",
+        r#"
+        extern int report(int n,...);
+        extern int vsnprintf(char *, unsigned long, const char *, __builtin_va_list);
+        int emit(int n) { return report(n, 37); }
+        int print(char *p, __builtin_va_list args) { return vsnprintf(p, 4, "%s", args); }
+        "#,
+        "x86_64-linux",
+        &["--optimize", "-ffreestanding"],
+    );
+    assert!(asm.contains("movl $37, 0(%rsp)"), "{asm}");
+    let print = asm.split_once("\nprint:\n").unwrap().1;
+    assert!(
+        print.contains("call vsnprintf") && !print.contains("(%rsp)"),
+        "{asm}"
+    );
 }

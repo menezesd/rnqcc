@@ -1,3 +1,4 @@
+mod addresses;
 use crate::types::*;
 use std::collections::HashSet;
 
@@ -89,7 +90,7 @@ impl OptimizationFlags {
 }
 
 pub fn optimize_program(program: &mut TackyProgram, flags: &OptimizationFlags) {
-    optimize_with_linkage(program, flags, false, &Default::default());
+    optimize_with_linkage(program, flags, false, &Default::default(), None);
 }
 
 pub(crate) fn optimize_with_linkage(
@@ -97,6 +98,7 @@ pub(crate) fn optimize_with_linkage(
     flags: &OptimizationFlags,
     freestanding: bool,
     owners: &std::collections::HashMap<String, String>,
+    constant_arrays: Option<&HashSet<String>>,
 ) {
     if !flags.any_enabled() {
         return;
@@ -203,7 +205,8 @@ pub(crate) fn optimize_with_linkage(
         }
     }
     if flags.interprocedural_constant_propagation && flags.fold_constants && freestanding {
-        let changed = bits::propagate(program, &static_var_names, owners);
+        let mut changed = bits::propagate(program, &static_var_names, owners);
+        changed.extend(addresses::propagate(program, constant_arrays));
         for item in &mut program.top_level {
             if let TackyTopLevel::Function(f) = item {
                 if changed.contains(&f.name) {

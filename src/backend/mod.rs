@@ -17,9 +17,23 @@ pub fn codegen(
 }
 
 pub fn emit(assembly_file: &str, program: &AsmProgram, target: &Target) -> Result<(), String> {
+    emit_with_options(assembly_file, program, target, false)
+}
+
+pub(crate) fn emit_with_options(
+    assembly_file: &str,
+    program: &AsmProgram,
+    target: &Target,
+    kernel_code_model: bool,
+) -> Result<(), String> {
     match target.arch {
-        Arch::X86_64 => x86_64::emit::emit(assembly_file, program, target)
-            .map_err(|err| format!("could not write {}: {}", assembly_file, err)),
+        Arch::X86_64 => x86_64::emit::emit_with_options(
+            assembly_file,
+            program,
+            target,
+            kernel_code_model && *target == Target::x86_64_linux(),
+        )
+        .map_err(|err| format!("could not write {}: {}", assembly_file, err)),
         Arch::AArch64 => aarch64::emit::emit(assembly_file, program, target)
             .map_err(|err| format!("could not write {}: {}", assembly_file, err)),
     }

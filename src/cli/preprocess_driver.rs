@@ -6973,7 +6973,15 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                     args.extend([OsString::from("-isystem"), dir.into_os_string()]);
                 }
             }
-            args.extend(invocation.extra_preprocessor_args.iter().cloned());
+            // A non-x86 host preprocessor rejects the x86 kernel code model.
+            for arg in invocation.extra_preprocessor_args {
+                if invocation.target.arch == Arch::X86_64 && arg == "-mcmodel=kernel" {
+                    args.push(OsString::from("-U__code_model_small__"));
+                    args.push(OsString::from("-D__code_model_kernel__=1"));
+                } else {
+                    args.push(arg.clone());
+                }
+            }
             args.extend(invocation.cli_macros.iter().flat_map(CliMacro::driver_args));
             args.push(OsString::from("-E"));
             if let Some(path) = &dependency_path {

@@ -149,3 +149,100 @@ pub(super) fn prune_unreferenced_inline_functions(
         keep
     });
 }
+
+/// An out-of-line private helper called exclusively from one named code
+/// section has that section's lifetime. Escaping functions and helpers
+/// shared across sections must keep their original placement.
+pub(crate) fn place_private_helpers(program: &mut TackyProgram) {
+    let mut sections = HashMap::new();
+    let mut private = HashSet::new();
+    let mut escaped = HashSet::new();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for item in &program.top_level {
+        match item {
+            TackyTopLevel::StaticVar(s) => {
+                if let Some((attr, name)) = SymbolAttribute::from_marker(&s.name) {
+                    match attr {
+                        SymbolAttribute::Section(section) => {
+                            sections.insert(name, section);
+                        }
+                        SymbolAttribute::Used | SymbolAttribute::Weak => {
+                            escaped.insert(name.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                for init in &s.init_values {
+                    static_init_references(init, &mut |n| {
+                        escaped.insert(n.to_string());
+                    });
+                }
+            }
+            TackyTopLevel::Alias { target, .. } => {
+                escaped.insert(target.clone());
+            }
+            TackyTopLevel::Function(f) => {
+                if !f.global {
+                    private.insert(f.name.as_str());
+                }
+                for i in &f.body {
+                    match i {
+                        TackyInstr::GetAddress {
+                            src: TackyVal::Var(n),
+                            ..
+                        } => {
+                            escaped.insert(n.clone());
+                        }
+                        TackyInstr::FunCall {
+                            name,
+                            indirect: false,
+                            ..
+                        } => {
+                            callers.entry(name).or_default().push(&f.name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TackyTopLevel::StaticConstant(c) => static_init_references(&c.init, &mut |n| {
+                escaped.insert(n.to_string());
+            }),
+        }
+    }
+    let mut markers = Vec::new();
+    loop {
+        let before = sections.len();
+        for (&callee, uses) in &callers {
+            if !private.contains(callee)
+                || sections.contains_key(callee)
+                || escaped.contains(callee)
+            {
+                continue;
+            }
+            let Some(section) = sections.get(uses[0]) else {
+                continue;
+            };
+            if !section.split('.').any(|part| part == "text")
+                || !uses
+                    .iter()
+                    .all(|caller| sections.get(caller) == Some(section))
+            {
+                continue;
+            }
+            let section = section.clone();
+            sections.insert(callee, section.clone());
+            markers.push(TackyTopLevel::StaticVar(TackyStaticVar {
+                name: SymbolAttribute::Section(section).marker_name(callee),
+                global: false,
+                thread_local: false,
+                alignment: 1,
+                init_values: vec![],
+                tentative: false,
+            }));
+        }
+        if sections.len() == before {
+            break;
+        }
+    }
+    program.top_level.extend(markers);
+}

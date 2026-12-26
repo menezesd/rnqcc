@@ -42,7 +42,7 @@ fn classify_constraint(constraint: &str, arch: Arch) -> Result<ConstraintClass, 
             }
             (Arch::X86_64, 'q' | 'Q' | 'R' | 'l' | 'U') => has_reg = true,
             (Arch::X86_64, 'x' | 'v' | 'Y') => has_fp = true,
-            (Arch::AArch64, 'w' | 'x' | 'y') => has_fp = true,
+            (Arch::AArch64, 'w'..='y') => has_fp = true,
             (Arch::AArch64, 'Q' | 'U' | 'm' | 'o' | 'V' | 'Z')
             | (Arch::X86_64, 'm' | 'o' | 'V') => has_mem = true,
             (

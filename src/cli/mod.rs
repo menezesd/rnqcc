@@ -1766,6 +1766,35 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     let mut compiled = Vec::new();
     let mut deferred_stdout_dependency = None;
 
+    // Preprocessed assembly goes straight to the host driver, bypassing
+    // the C preprocessing stage. Preserve its search paths and macro order.
+    let assembly_cpp_args = || {
+        let mut args =
+            preprocess_driver::include_args(&include_paths, &macro_includes, &forced_includes);
+        args.extend(extra_preprocessor_args.iter().cloned());
+        args.extend(
+            cli_macros
+                .iter()
+                .flat_map(preprocess_driver::CliMacro::driver_args),
+        );
+        if dependency_options.side_effect {
+            args.push(OsString::from(if dependency_options.user_only {
+                "-MMD"
+            } else {
+                "-MD"
+            }));
+            if let Some(file) = &dependency_options.file {
+                args.extend(["-MF".into(), file.into()]);
+            }
+            for target in &dependency_options.targets {
+                args.extend(["-MT".into(), target.into()]);
+            }
+            if dependency_options.phony_targets {
+                args.push("-MP".into());
+            }
+        }
+        args
+    };
     for (index, src) in sources.iter().enumerate() {
         let kind = input_kinds[index];
         if is_linker_input(kind) {
@@ -2020,13 +2049,27 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             let assembler_output = stdout_object
                 .as_ref()
                 .map_or(obj_file.as_str(), |(path, _)| path.as_str());
-            let mut args = gcc_arch_args(&target);
-            args.extend(assembler_args.iter().filter_map(|arg| arg.to_str()));
+            let mut args: Vec<OsString> =
+                gcc_arch_args(&target).into_iter().map(Into::into).collect();
+            args.extend(assembler_args.iter().cloned());
             let ext = extension(&artifact.path);
-            if !matches!(ext, "s" | "S") {
-                args.extend(["-x", "assembler"]);
+            if !artifact.generated
+                && (language == Some("assembler-with-cpp") || (language.is_none() && ext == "S"))
+            {
+                args.extend(assembly_cpp_args());
+                if let Some(root) = sysroot {
+                    args.extend(["-isysroot".into(), root.into()]);
+                }
+                args.extend(["-x".into(), "assembler-with-cpp".into()]);
+            } else if !matches!(ext, "s" | "S") || language == Some("assembler") {
+                args.extend(["-x".into(), "assembler".into()]);
             }
-            args.extend(["-c", artifact.path.as_str(), "-o", assembler_output]);
+            args.extend([
+                "-c".into(),
+                artifact.path.as_str().into(),
+                "-o".into(),
+                assembler_output.into(),
+            ]);
             if !debug && !keep_temps {
                 let result = run_command(cc, args);
                 if artifact.generated {
@@ -2050,6 +2093,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         // Like cc, an unnamed executable is `a.out` in the working directory
         // (makefiles such as onetrue-awk's expect it).
         let output_file = output.map_or_else(|| "a.out".to_string(), str::to_string);
+        let mut linker_args = linker_args;
+        if compiled
+            .iter()
+            .any(|item| !item.generated && extension(&item.path) == "S")
+        {
+            linker_args.extend(assembly_cpp_args());
+        }
         assemble_and_link(LinkInvocation {
             cc,
             inputs: &compiled,

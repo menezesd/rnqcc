@@ -39833,3 +39833,120 @@ fn quiet_make_cc_environment_recognizes_the_compiler_after_status_command() {
     assert!(output.status.success(), "{}", stderr(output));
     assert!(obj.path().is_file());
 }
+
+#[test]
+fn typedef_name_can_label_a_statement() {
+    let source = "typedef int again; int main(void) { again i = 0; again: if (++i < 2) goto again; return i - 2; }";
+    assert_eq!(compile_and_run("typedef-label", source, &[]), Some(0));
+}
+
+#[test]
+fn assembly_with_cpp_forwards_include_macro_and_dependency_options() {
+    let dir = TempPath::new("assembly-cpp", "d");
+    std::fs::create_dir_all(dir.path().join("inc")).unwrap();
+    std::fs::write(dir.path().join("inc/value.h"), "#define VALUE 7\n").unwrap();
+    std::fs::write(
+        dir.path().join("flags.S"),
+        "#include <value.h>\n#if N != VALUE\n#error Wrong macro\n#endif\n.data\n.long N\n",
+    )
+    .unwrap();
+    let out = Command::new(rnqcc())
+        .current_dir(dir.path())
+        .args([
+            "-Iinc", "-DN=2", "-UN", "-DN=7", "-MMD", "-MT", "custom", "-MF", "flags.d", "-c",
+            "flags.S", "-o", "flags.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deps = std::fs::read_to_string(dir.path().join("flags.d")).unwrap();
+    assert!(
+        deps.starts_with("custom:") && deps.contains("value.h"),
+        "{deps}"
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn dynamic_alloca_preserves_stack_arguments_and_alignment() {
+    let source = r#"
+        long last(int a,int b,int c,int d,int e,int f,int g,int h,long i) {return i;}
+        long check(int a,int b,int c,int d,int e,int f,int g,int h,long n) {
+            char *p = __builtin_alloca(n);
+            p[n-1] = 17;
+            short *q = (short*)alloca(2*n);
+            q[n-1] = 25;
+            unsigned long sp;
+            __asm__("mov %0, sp" : "=r"(sp));
+            if ((unsigned long)q != sp || ((unsigned long)p & 15)) return 1;
+            return last(1,2,3,4,5,6,7,8,p[n-1]+q[n-1]) - 42;
+        }
+        int main(void) {return check(1,2,3,4,5,6,7,8,37);}
+    "#;
+    for args in [&[][..], &["--optimize"][..]] {
+        assert_eq!(compile_and_run("dynamic-stack", source, args), Some(0));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_float_permutations_and_rounded_shifts() {
+    let source = r#"
+        #include <arm_neon.h>
+        int main(void) {
+            float32_t a[] = {1,2,3,4}, b[] = {5,6,7,8};
+            float32x4_t x = vld1q_f32(a), y = vld1q_f32(b);
+            float32x4x2_t t = vtrnq_f32(x,y);
+            float32x4_t lo = vzip1q_f32(x,y), hi = vzip2q_f32(x,y);
+            int32_t v[] = {-3, 5, 1, 7}, s[] = {-1, -1, 31, -32};
+            int32x4_t r = vrshlq_s32(vld1q_s32(v), vld1q_s32(s));
+            int16_t h[] = {1,2,3,4,5,6,7,8};
+            int16x8_t rev = vrev64q_s16(vld1q_s16(h));
+            return !(t.val[0][3]==7 && t.val[1][0]==2 && lo[2]==2 && hi[1]==7
+                && r[0]==-1 && r[1]==3 && (uint32_t)r[2]==0x80000000u && r[3]==0
+                && rev[0]==4 && rev[4]==8);
+        }
+    "#;
+    assert_eq!(compile_and_run("neon-permute", source, &[]), Some(0));
+}
+
+#[test]
+fn static_pointer_table_selects_string_address() {
+    let source = r#"
+        struct item { ; int id; const char *name; };
+        static const struct item table[] = {
+            {1, 0 < 0 ? (void *)0 : "one"},
+            {2, 1 ? "two" : (void *)0}
+        };
+        int main(void) { return table[0].name[0] != 'o' || table[1].name[1] != 'w'; }
+    "#;
+    assert_eq!(compile_and_run("pointer-table", source, &[]), Some(0));
+}
+
+#[test]
+fn old_style_function_parameter_decays_to_pointer() {
+    let source = "int inc(int i) { return i+1; } int apply(f) int f(); { return f(41); } int main(void) { return apply(inc) - 42; }";
+    assert_eq!(compile_and_run("kr-callback", source, &[]), Some(0));
+}
+
+#[test]
+fn indirect_calls_distinguish_unspecified_and_variadic_parameters() {
+    let source = r#"
+        int identity(int i) { return i; }
+        int first(...) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap);
+            return __builtin_va_arg(ap, int);
+        }
+        int main(void) {
+            int (*ordinary)() = identity;
+            int (*variadic)(...) = first;
+            return ordinary(11) != 11 || variadic(22) != 22;
+        }
+    "#;
+    assert_eq!(compile_and_run("indirect-abi", source, &[]), Some(0));
+}

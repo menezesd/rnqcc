@@ -96,3 +96,49 @@ The internal preprocessor compile run passed 1,975 cases and also skipped
 before the final incomplete-array pointer and AArch64 atomic fixes.
 See [the runner notes](c-subset.md#real-project-compatibility-work) for cases
 that stop after assembly generation.
+
+## Additional Apple Silicon project checks
+
+These are local release-build results on macOS arm64. The source trees and
+build products live outside rnqcc. The checks used the host preprocessor and
+the default optimization mode unless noted.
+
+| Project | Build and runtime check |
+| --- | --- |
+| libffi 3.4.6 | Configured with `gcc_cv_as_cfi_pseudo_op=no` and `--disable-shared` because the host assembler rejected CFI directives in `sysv.S`. Built both C and preprocessed assembly through rnqcc. All 33 selected call tests passed with both Clang and rnqcc callers and matching stdout. |
+| Box2D 3.1.1 | CMake with `BOX2D_SAMPLES=OFF`, default SIMD and host C++ for enkiTS. All unit tests passed, including determinism. |
+| Opus 1.5.2 | CMake with `OPUS_BUILD_TESTING=ON`, NEON sources enabled. All five tests passed with `SEED=12345 ctest -j4 --timeout 900`. A separate build with `OPUS_PRESUME_NEON=ON` and `OPUS_MAY_HAVE_NEON=OFF` encoded and decoded 20 mono frames of 960 samples at 48 kHz. The NEON header implements intrinsics using portable loops. |
+| Wren 0.4.0 | 862 tests passed with 3,855 expectations in each of default and optimized builds. |
+| Brotli 1.1.0 | Static CMake build, all 14 CTest cases passed. |
+| PCRE2 10.44 | CMake with `PCRE2_SUPPORT_JIT=ON`, all four CTest cases passed, including JIT. |
+| TinyCC 0.9.28rc (mob snapshot) | rnqcc built tcc. Compiled and ran Hello World and a sum loop. The upstream tests passed with `make -C tests CC=clang all` using Clang for reference programs. Compiling the reference program itself with rnqcc still encounters duplicate block-local labels in `statement_expr_test`. |
+| nginx 1.26.2 | Disabled the rewrite and gzip modules. Validated the configuration with `nginx -t` and served a static file on loopback with byte-identical contents. |
+| GNU Make 4.4.1 | Disabled NLS and Guile. All 1,418 tests passed in the physical build path with GNU ar. The test compiler wrapper set `CC=/usr/bin/clang` for host tools and `TMPDIR=/tmp` to keep the cached NEON header outside the harness's scratch directory. |
+| libxml2 2.12.9 | Static build without Python, zlib, lzma or dynamic modules. `make check` completed, including 288,722 API cases and 1,384 fuzz inputs. |
+
+For the libffi checks, compile each of the following upstream sources separately
+against the new static library from its configured build directory, first with
+Clang and then with rnqcc. Compare exit status and stdout.
+
+```sh
+for source in ../testsuite/libffi.call/struct*.c ../testsuite/libffi.call/float*.c \
+              ../testsuite/libffi.call/va_*.c ../testsuite/libffi.call/align_mixed.c \
+              ../testsuite/libffi.call/callback.c
+do
+    clang -I. -Iinclude -I../include "$source" .libs/libffi.a -o caller-clang || exit 1
+    "$RNQCC" -I. -Iinclude -I../include "$source" .libs/libffi.a -o caller-rnqcc || exit 1
+    ./caller-clang >clang.out && ./caller-rnqcc >rnqcc.out && cmp clang.out rnqcc.out || exit 1
+done
+```
+
+### Remaining build failures
+
+- Ruby 3.3.6 failed the configure probe for C99 stdbool.h. Forcing
+  `-include stdbool.h` allowed `main.c` and `ast.c` to compile. Parsing
+  `miniinit.c` still failed on a call involving `rb_cRubyVM`.
+- Linux 6.6.1 arm64 defconfig was a translation-unit check. Host tools
+  encountered macOS ELF header incompatibilities. With generated headers
+  and Clang 19 preprocessing, rnqcc emitted assembly for `lib/sort.c` that
+  Clang assembled into an AArch64 ELF object. `lib/list_sort.c` stopped at
+  an immediate inline assembly constraint. `lib/bsearch.c`, `lib/string.c`
+  and `lib/vsprintf.c` stopped at `__builtin_choose_expr` conditions.

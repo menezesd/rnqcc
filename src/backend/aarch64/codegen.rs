@@ -3640,17 +3640,24 @@ fn is_returned_local(
 fn replace_spilled_pseudos(
     function: &mut AsmFunction,
     stack_slots: &HashMap<String, i32>,
+    frame_base: Option<i64>,
 ) -> Result<(), String> {
-    fn replace_op(op: &mut AsmOperand, stack_slots: &HashMap<String, i32>) -> Result<(), String> {
-        if let AsmOperand::Pseudo(name) = op {
-            let offset = stack_slots
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("AArch64 backend missing spill slot for {}", name))?;
-            *op = AsmOperand::Stack(i64::from(offset));
-        }
-        Ok(())
-    }
+    // Dynamic alloca moves SP. Address fixed slots from the frame record,
+    // including spills and incoming arguments, but leave outgoing slots on SP.
+    let replace_op =
+        |op: &mut AsmOperand, stack_slots: &HashMap<String, i32>| -> Result<(), String> {
+            if let AsmOperand::Pseudo(name) = op {
+                let offset = stack_slots
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| format!("AArch64 backend missing spill slot for {}", name))?;
+                *op = AsmOperand::Stack(i64::from(offset));
+            }
+            if let (Some(base), AsmOperand::Stack(offset)) = (frame_base, &*op) {
+                *op = AsmOperand::Indirect(Reg::BP, *offset - base);
+            }
+            Ok(())
+        };
 
     let old_instructions = std::mem::take(&mut function.instructions);
     let mut new_instructions = Vec::with_capacity(old_instructions.len());
@@ -6543,7 +6550,13 @@ fn convert_function(
         no_coalescing,
     );
     debug_assert!(allocation.callee_saved.is_empty());
-    replace_spilled_pseudos(&mut asm_function, &raw_stack_slots)?;
+    // The 16-byte link save area holds the previous FP followed by LR.
+    let frame_base = if super::uses_dynamic_stack(&asm_function.instructions) {
+        Some(i64::from(link_register_offset.ok_or("alloca requires a frame record")?) - 8)
+    } else {
+        None
+    };
+    replace_spilled_pseudos(&mut asm_function, &raw_stack_slots, frame_base)?;
     if leaf && scalar_leaf(&asm_function.instructions, false) {
         asm_function.instructions.retain(|instr| {
             !matches!(
@@ -7000,7 +7013,7 @@ mod tests {
         let mut stack_slots = HashMap::new();
         stack_slots.insert("tmp".to_string(), 16);
 
-        replace_spilled_pseudos(&mut function, &stack_slots).unwrap();
+        replace_spilled_pseudos(&mut function, &stack_slots, None).unwrap();
 
         assert!(function.instructions.is_empty());
     }

@@ -326,6 +326,8 @@ pub enum FullType {
         return_type: Box<FullType>,
         params: Vec<FullType>,
         variadic: bool,
+        /// Distinguishes an explicit (...) from an unprototyped ().
+        zero_fixed_variadic: bool,
     },
     Array {
         elem: Box<FullType>,
@@ -349,13 +351,17 @@ impl PartialEq for FullType {
                     return_type: a_return,
                     params: a_params,
                     variadic: a_variadic,
+                    zero_fixed_variadic: az,
                 },
                 Self::Function {
                     return_type: b_return,
                     params: b_params,
                     variadic: b_variadic,
+                    zero_fixed_variadic: bz,
                 },
-            ) => a_return == b_return && a_params == b_params && a_variadic == b_variadic,
+            ) => {
+                a_return == b_return && a_params == b_params && a_variadic == b_variadic && az == bz
+            }
             (Self::Array { elem: a, size: m }, Self::Array { elem: b, size: n }) => {
                 (m == n || is_vla_length(*m) || is_vla_length(*n)) && a == b
             }

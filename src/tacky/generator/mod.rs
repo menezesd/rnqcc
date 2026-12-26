@@ -155,6 +155,7 @@ struct FunctionSignature {
     return_type: FullType,
     params: Vec<FullType>,
     variadic: bool,
+    zero_fixed_variadic: bool,
 }
 
 struct StaticInitPiece {
@@ -554,6 +555,10 @@ impl TackyGen {
             | Exp::LongConstant(_)
             | Exp::UIntConstant(_)
             | Exp::ULongConstant(_) => true,
+            Exp::Conditional(_, yes, no) => {
+                Self::static_address_constant_candidate(yes)
+                    || Self::static_address_constant_candidate(no)
+            }
             Exp::Cast(_, Some(_), inner) if matches!(inner.as_ref(), Exp::ArrayInit(_)) => true,
             Exp::FunctionCall(name, _) => name == "__builtin___CFStringMakeConstantString",
             Exp::Cast(_, _, inner)
@@ -791,6 +796,15 @@ impl TackyGen {
 
     fn static_address_constant(&mut self, exp: &Exp) -> Option<StaticAddressConstant> {
         match exp {
+            Exp::Conditional(cond, yes, no) => {
+                let take_yes = eval_static_condition(
+                    cond,
+                    &self.struct_defs,
+                    &self.full_types,
+                    &self.static_const_values,
+                )?;
+                self.static_address_constant(if take_yes { yes } else { no })
+            }
             Exp::Var(name) => Some(StaticAddressConstant {
                 base: Some(name.clone()),
                 offset: 0,
@@ -991,6 +1005,7 @@ impl TackyGen {
             return_type: Box::new(return_type),
             params,
             variadic: *variadic,
+            zero_fixed_variadic: self.zero_fixed_variadic_functions.contains(name),
         })
     }
 
@@ -1503,10 +1518,12 @@ impl TackyGen {
                 return_type,
                 params,
                 variadic,
+                zero_fixed_variadic,
             } => Some(FunctionSignature {
                 return_type: return_type.as_ref().clone(),
                 params: params.clone(),
                 variadic: *variadic,
+                zero_fixed_variadic: *zero_fixed_variadic,
             }),
             FullType::Pointer(inner) => Self::function_signature_from_full(inner),
             _ => None,
@@ -2134,21 +2151,26 @@ impl TackyGen {
                     return_type: dst_ret,
                     params: dst_params,
                     variadic: dst_variadic,
+                    zero_fixed_variadic: dst_zero,
                 },
                 FullType::Function {
                     return_type: src_ret,
                     params: src_params,
                     variadic: src_variadic,
+                    zero_fixed_variadic: src_zero,
                 },
             ) => {
                 self.compatible_full_types(dst_ret, src_ret)
                     && (*dst_variadic == *src_variadic
+                        && dst_zero == src_zero
                         && (dst_params == src_params
                             || self.canonical_param_full_types(dst_params)
                                 == self.canonical_param_full_types(src_params)
                             || Self::params_match_up_to_enum_signedness(dst_params, src_params))
-                        || Self::has_unspecified_function_params(dst_params, *dst_variadic)
-                        || Self::has_unspecified_function_params(src_params, *src_variadic))
+                        || (!dst_zero
+                            && Self::has_unspecified_function_params(dst_params, *dst_variadic))
+                        || (!src_zero
+                            && Self::has_unspecified_function_params(src_params, *src_variadic)))
             }
             (FullType::Pointer(dst_inner), FullType::Pointer(src_inner)) => {
                 Self::is_void_pointer(dst)
@@ -4598,6 +4620,7 @@ impl TackyGen {
                 return_type: Box::new(return_full_type),
                 params: param_full_types,
                 variadic,
+                zero_fixed_variadic: self.zero_fixed_variadic_functions.contains(&name),
             }));
             let ptr = self.fresh_tmp_full(&fn_ptr_type);
             self.emit(TackyInstr::GetAddress {
@@ -7921,6 +7944,7 @@ mod tests {
                 return_type: Box::new(FullType::Scalar(CType::Int)),
                 params: vec![FullType::Scalar(CType::Int)],
                 variadic: false,
+                zero_fixed_variadic: false,
             })),
         );
 
@@ -7986,6 +8010,7 @@ mod tests {
                 return_type: Box::new(FullType::Scalar(CType::Int)),
                 params: vec![FullType::Struct("pair".to_string())],
                 variadic: false,
+                zero_fixed_variadic: false,
             })),
         );
 
@@ -8060,6 +8085,7 @@ mod tests {
                 return_type: Box::new(FullType::Struct("big".to_string())),
                 params: Vec::new(),
                 variadic: false,
+                zero_fixed_variadic: false,
             })),
         );
 
@@ -8094,6 +8120,7 @@ mod tests {
                 return_type: Box::new(FullType::Scalar(CType::Int)),
                 params: vec![FullType::Scalar(CType::Int)],
                 variadic: false,
+                zero_fixed_variadic: false,
             })),
         );
 
@@ -8121,6 +8148,7 @@ mod tests {
                 return_type: Box::new(FullType::Scalar(CType::Int)),
                 params: vec![FullType::Scalar(CType::Int)],
                 variadic: false,
+                zero_fixed_variadic: false,
             })),
         );
 

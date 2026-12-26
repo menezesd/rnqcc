@@ -274,6 +274,30 @@ pub struct IncludePaths {
     pub(crate) use_standard_system: bool,
 }
 
+pub(super) fn include_args(
+    paths: &IncludePaths,
+    macros: &[PathBuf],
+    forced: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for (flag, dirs) in [
+        ("-iquote", paths.quote.as_slice()),
+        ("-I", &paths.user),
+        ("-isystem", &paths.system),
+        ("-idirafter", &paths.after),
+        ("-imacros", macros),
+        ("-include", forced),
+    ] {
+        for path in dirs {
+            args.extend([OsString::from(flag), path.as_os_str().to_owned()]);
+        }
+    }
+    if !paths.use_standard_system {
+        args.push(OsString::from("-nostdinc"));
+    }
+    args
+}
+
 impl Default for IncludePaths {
     fn default() -> Self {
         Self {
@@ -6855,165 +6879,139 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
     } else {
         temp_path_for(&actual_src, invocation.index, "i")?
     };
-    let preprocessing_result: Result<Vec<PathBuf>, String> =
-        if invocation.internal_cpp {
-            internal_preprocess(InternalPreprocessInvocation {
-                src: &actual_src,
-                from_stdin: invocation.src == "-",
-                output: &output,
-                include_paths: invocation.include_paths,
-                macro_includes: invocation.macro_includes,
-                forced_includes: invocation.forced_includes,
-                cli_macros: invocation.cli_macros,
-                target: invocation.target,
-                std_flags: invocation.extra_preprocessor_args,
-                user_dependencies_only: invocation.dependency_options.user_only,
-                missing_headers_generated: invocation.dependency_options.missing_headers_generated,
-                dump_macros: invocation.dump_macros,
-                suppress_preprocessed_output: invocation.suppress_preprocessed_output,
-                trace_includes: invocation.trace_includes,
-                line_markers: invocation.line_markers,
-                sysroot: invocation.sysroot,
-            })
-        } else {
-            (|| -> Result<Vec<PathBuf>, String> {
-                let dependency_path = if invocation.dependency_options.emit
-                    || invocation.dependency_options.side_effect
-                {
-                    Some(temp_path_for(&actual_src, invocation.index, "deps")?)
-                } else {
-                    None
+    let preprocessing_result: Result<Vec<PathBuf>, String> = if invocation.internal_cpp {
+        internal_preprocess(InternalPreprocessInvocation {
+            src: &actual_src,
+            from_stdin: invocation.src == "-",
+            output: &output,
+            include_paths: invocation.include_paths,
+            macro_includes: invocation.macro_includes,
+            forced_includes: invocation.forced_includes,
+            cli_macros: invocation.cli_macros,
+            target: invocation.target,
+            std_flags: invocation.extra_preprocessor_args,
+            user_dependencies_only: invocation.dependency_options.user_only,
+            missing_headers_generated: invocation.dependency_options.missing_headers_generated,
+            dump_macros: invocation.dump_macros,
+            suppress_preprocessed_output: invocation.suppress_preprocessed_output,
+            trace_includes: invocation.trace_includes,
+            line_markers: invocation.line_markers,
+            sysroot: invocation.sysroot,
+        })
+    } else {
+        (|| -> Result<Vec<PathBuf>, String> {
+            let dependency_path = if invocation.dependency_options.emit
+                || invocation.dependency_options.side_effect
+            {
+                Some(temp_path_for(&actual_src, invocation.index, "deps")?)
+            } else {
+                None
+            };
+            let _dependency_guard = dependency_path.as_ref().map(tempfile::TempFile::new);
+            let mut args: Vec<OsString> = if Target::host().os == TargetOs::MacOs {
+                gcc_arch_args(invocation.target)
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if invocation.src == "-" {
+                // GCC diagnoses changes to this predefined macro; do not
+                // turn our own stdin normalization into a -Werror failure.
+                args.push(OsString::from("-Wno-builtin-macro-redefined"));
+                args.push(OsString::from("-U__BASE_FILE__"));
+                args.push(OsString::from("-D__BASE_FILE__=\"<stdin>\""));
+            }
+            args.push(OsString::from("-U__SIZEOF_LONG_DOUBLE__"));
+            args.push(OsString::from(format!(
+                "-D__SIZEOF_LONG_DOUBLE__={}",
+                invocation.target.long_double_size()
+            )));
+            args.extend(external_cpp_target_macro_args(invocation.target));
+            args.extend(include_args(
+                invocation.include_paths,
+                invocation.macro_includes,
+                invocation.forced_includes,
+            ));
+            if let Some(sysroot) = invocation.sysroot {
+                args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
+            }
+            if invocation.target.arch == Arch::AArch64
+                && invocation.include_paths.use_standard_system
+            {
+                if let Some(dir) = neon_shim_include_dir() {
+                    args.extend([OsString::from("-isystem"), dir.into_os_string()]);
+                }
+            }
+            args.extend(invocation.extra_preprocessor_args.iter().cloned());
+            args.extend(invocation.cli_macros.iter().flat_map(CliMacro::driver_args));
+            args.push(OsString::from("-E"));
+            if let Some(path) = &dependency_path {
+                let dep_flag = match (
+                    invocation.dependency_options.emit,
+                    invocation.dependency_options.user_only,
+                ) {
+                    (true, true) => "-MM",
+                    (true, false) => "-M",
+                    (false, true) => "-MMD",
+                    (false, false) => "-MD",
                 };
-                let _dependency_guard = dependency_path.as_ref().map(tempfile::TempFile::new);
-                let mut args: Vec<OsString> = if Target::host().os == TargetOs::MacOs {
-                    gcc_arch_args(invocation.target)
-                        .into_iter()
-                        .map(OsString::from)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if invocation.src == "-" {
-                    // GCC diagnoses changes to this predefined macro; do not
-                    // turn our own stdin normalization into a -Werror failure.
-                    args.push(OsString::from("-Wno-builtin-macro-redefined"));
-                    args.push(OsString::from("-U__BASE_FILE__"));
-                    args.push(OsString::from("-D__BASE_FILE__=\"<stdin>\""));
-                }
-                args.push(OsString::from("-U__SIZEOF_LONG_DOUBLE__"));
-                args.push(OsString::from(format!(
-                    "-D__SIZEOF_LONG_DOUBLE__={}",
-                    invocation.target.long_double_size()
-                )));
-                args.extend(external_cpp_target_macro_args(invocation.target));
-                args.extend(
-                    invocation.include_paths.quote.iter().flat_map(|dir| {
-                        [OsString::from("-iquote"), dir.as_os_str().to_os_string()]
-                    }),
-                );
-                args.extend(
-                    invocation
-                        .include_paths
-                        .user
-                        .iter()
-                        .flat_map(|dir| [OsString::from("-I"), dir.as_os_str().to_os_string()]),
-                );
-                args.extend(
-                    invocation.include_paths.system.iter().flat_map(|dir| {
-                        [OsString::from("-isystem"), dir.as_os_str().to_os_string()]
-                    }),
-                );
-                args.extend(invocation.include_paths.after.iter().flat_map(|dir| {
-                    [OsString::from("-idirafter"), dir.as_os_str().to_os_string()]
-                }));
-                args.extend(invocation.macro_includes.iter().flat_map(|path| {
-                    [OsString::from("-imacros"), path.as_os_str().to_os_string()]
-                }));
-                args.extend(invocation.forced_includes.iter().flat_map(|path| {
-                    [OsString::from("-include"), path.as_os_str().to_os_string()]
-                }));
-                if !invocation.include_paths.use_standard_system {
-                    args.push(OsString::from("-nostdinc"));
-                }
-                if let Some(sysroot) = invocation.sysroot {
-                    args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
-                }
-                if invocation.target.arch == Arch::AArch64
-                    && invocation.include_paths.use_standard_system
-                {
-                    if let Some(dir) = neon_shim_include_dir() {
-                        args.extend([OsString::from("-isystem"), dir.into_os_string()]);
-                    }
-                }
-                args.extend(invocation.extra_preprocessor_args.iter().cloned());
-                args.extend(invocation.cli_macros.iter().flat_map(CliMacro::driver_args));
-                args.push(OsString::from("-E"));
-                if let Some(path) = &dependency_path {
-                    let dep_flag = match (
-                        invocation.dependency_options.emit,
-                        invocation.dependency_options.user_only,
-                    ) {
-                        (true, true) => "-MM",
-                        (true, false) => "-M",
-                        (false, true) => "-MMD",
-                        (false, false) => "-MD",
-                    };
-                    args.extend([
-                        OsString::from(dep_flag),
-                        OsString::from("-MF"),
-                        OsString::from(path),
-                        OsString::from("-MT"),
-                        OsString::from("__rnqcc_dependency_target__"),
-                    ]);
-                    if invocation.dependency_options.missing_headers_generated {
-                        args.push(OsString::from("-MG"));
-                    }
-                }
-                if !invocation.line_markers {
-                    args.push(OsString::from("-P"));
-                }
-                if invocation.dump_macros {
-                    if invocation.suppress_preprocessed_output {
-                        args.push(OsString::from("-dM"));
-                    } else {
-                        args.push(OsString::from("-dD"));
-                    }
-                }
-                if invocation.trace_includes {
-                    args.push(OsString::from("-H"));
-                }
-                if invocation.language == Some("c") {
-                    args.extend([OsString::from("-x"), OsString::from("c")]);
-                }
                 args.extend([
-                    OsString::from(if invocation.src == "-" {
-                        "-"
-                    } else {
-                        actual_src.as_str()
-                    }),
-                    OsString::from("-o"),
-                    OsString::from(output.as_str()),
+                    OsString::from(dep_flag),
+                    OsString::from("-MF"),
+                    OsString::from(path),
+                    OsString::from("-MT"),
+                    OsString::from("__rnqcc_dependency_target__"),
                 ]);
-                let stdin = if invocation.src == "-" {
-                    Some(
-                        std::fs::File::open(&actual_src)
-                            .map_err(|err| format!("could not read {}: {}", actual_src, err))?,
-                    )
+                if invocation.dependency_options.missing_headers_generated {
+                    args.push(OsString::from("-MG"));
+                }
+            }
+            if !invocation.line_markers {
+                args.push(OsString::from("-P"));
+            }
+            if invocation.dump_macros {
+                if invocation.suppress_preprocessed_output {
+                    args.push(OsString::from("-dM"));
                 } else {
-                    None
-                };
-                run_command_with_stdin(invocation.cc, args, stdin).and_then(|()| {
-                    if let Some(path) = &dependency_path {
-                        let contents = std::fs::read_to_string(path).map_err(|err| {
-                            format!("could not read dependency output {path}: {err}")
-                        })?;
-                        parse_external_dependencies(&contents)
-                    } else {
-                        Ok(Vec::new())
-                    }
-                })
-            })()
-        };
+                    args.push(OsString::from("-dD"));
+                }
+            }
+            if invocation.trace_includes {
+                args.push(OsString::from("-H"));
+            }
+            if invocation.language == Some("c") {
+                args.extend([OsString::from("-x"), OsString::from("c")]);
+            }
+            args.extend([
+                OsString::from(if invocation.src == "-" {
+                    "-"
+                } else {
+                    actual_src.as_str()
+                }),
+                OsString::from("-o"),
+                OsString::from(output.as_str()),
+            ]);
+            let stdin = if invocation.src == "-" {
+                Some(
+                    std::fs::File::open(&actual_src)
+                        .map_err(|err| format!("could not read {}: {}", actual_src, err))?,
+                )
+            } else {
+                None
+            };
+            run_command_with_stdin(invocation.cc, args, stdin).and_then(|()| {
+                if let Some(path) = &dependency_path {
+                    let contents = std::fs::read_to_string(path)
+                        .map_err(|err| format!("could not read dependency output {path}: {err}"))?;
+                    parse_external_dependencies(&contents)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        })()
+    };
     drop(stdin_temp_guard);
     let dependencies = match preprocessing_result {
         Ok(dependencies) => dependencies,

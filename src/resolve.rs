@@ -460,6 +460,7 @@ impl Resolver {
                 return_type,
                 params,
                 variadic,
+                zero_fixed_variadic,
             } => FullType::Function {
                 return_type: Box::new(self.resolve_struct_tags_in_ft(*return_type)),
                 params: params
@@ -467,6 +468,7 @@ impl Resolver {
                     .map(|p| self.resolve_struct_tags_in_ft(p))
                     .collect(),
                 variadic,
+                zero_fixed_variadic,
             },
             FullType::Array { elem, size } => FullType::Array {
                 elem: Box::new(self.resolve_struct_tags_in_ft(*elem)),

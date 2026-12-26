@@ -65,7 +65,7 @@ enum AbstractDecl {
     Base,
     Pointer(Box<AbstractDecl>),
     Array(Box<AbstractDecl>, usize),
-    Function(Vec<FullType>, bool, Box<AbstractDecl>),
+    Function(Vec<FullType>, bool, bool, Box<AbstractDecl>),
 }
 
 /// Parsed declarator tree
@@ -883,6 +883,7 @@ impl Parser {
             return_type: Box::new(return_type),
             params: info.param_full_types.clone(),
             variadic: info.variadic,
+            zero_fixed_variadic: info.zero_fixed_variadic,
         }
     }
 
@@ -1789,14 +1790,17 @@ impl Parser {
                     return_type: left_return,
                     params: left_params,
                     variadic: left_variadic,
+                    zero_fixed_variadic: lz,
                 },
                 FullType::Function {
                     return_type: right_return,
                     params: right_params,
                     variadic: right_variadic,
+                    zero_fixed_variadic: rz,
                 },
             ) => {
                 left_variadic == right_variadic
+                    && lz == rz
                     && Self::gnu_types_compatible(left_return, right_return)
                     && left_params.len() == right_params.len()
                     && left_params
@@ -3735,6 +3739,7 @@ impl Parser {
             return_type,
             params,
             variadic,
+            zero_fixed_variadic,
         } = full_type
         else {
             return (name.to_string(), full_type, None);
@@ -3754,7 +3759,7 @@ impl Parser {
                 )
             })
             .collect();
-        let zero_fixed_variadic = variadic && params.is_empty();
+
         (
             name.to_string(),
             *return_type,
@@ -3820,6 +3825,7 @@ impl Parser {
                         return_type: Box::new(base_ft),
                         params: pfts.clone(),
                         variadic: *variadic,
+                        zero_fixed_variadic: *zero_fixed_variadic,
                     };
                     Self::process_declarator_with_type(inner, fn_type)
                 }
@@ -3874,6 +3880,7 @@ impl Parser {
                         return_type: Box::new(current_type),
                         params: pfts.clone(),
                         variadic: *variadic,
+                        zero_fixed_variadic: *zero_fixed_variadic,
                     };
                     Self::process_declarator_with_type(inner, fn_type)
                 }
@@ -4064,9 +4071,9 @@ impl Parser {
 
         if self.at(&Token::OpenParen) {
             self.expect_token(Token::OpenParen)?;
-            let (_, param_fts, _, variadic, _, _, _) = self.parse_param_list()?;
+            let (_, param_fts, _, variadic, zero_fixed_variadic, _, _) = self.parse_param_list()?;
             self.expect_token(Token::CloseParen)?;
-            decl = AbstractDecl::Function(param_fts, variadic, Box::new(decl));
+            decl = AbstractDecl::Function(param_fts, variadic, zero_fixed_variadic, Box::new(decl));
         }
 
         // Trailing array dims
@@ -4097,11 +4104,12 @@ impl Parser {
                 };
                 Self::process_abstract_tree(inner, derived)
             }
-            AbstractDecl::Function(params, variadic, inner) => {
+            AbstractDecl::Function(params, variadic, zero_fixed_variadic, inner) => {
                 let derived = FullType::Function {
                     return_type: Box::new(current_type),
                     params: params.clone(),
                     variadic: *variadic,
+                    zero_fixed_variadic: *zero_fixed_variadic,
                 };
                 Self::process_abstract_tree(inner, derived)
             }

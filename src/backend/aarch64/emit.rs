@@ -402,6 +402,11 @@ fn emit_stack_address_into(
     }
 }
 
+fn frame_address(w: &mut dyn Write, dst: &'static str, offset: i64) -> io::Result<()> {
+    writeln!(w, "\tmov {dst}, x29")?;
+    emit_add_immediate(w, dst, stack_offset_i32(offset)?)
+}
+
 fn emit_load_stack(
     w: &mut dyn Write,
     ty: AsmType,
@@ -517,6 +522,9 @@ fn data_label_expr(target: &Target, name: &str) -> String {
 
 fn offset_operand(op: &AsmOperand, add: i32) -> std::io::Result<AsmOperand> {
     match op {
+        AsmOperand::Indirect(Reg::BP, offset) => {
+            Ok(AsmOperand::Indirect(Reg::BP, offset + i64::from(add)))
+        }
         AsmOperand::Stack(offset) => offset
             .checked_add(i64::from(add))
             .map(AsmOperand::Stack)
@@ -1198,6 +1206,10 @@ fn load_operand(
         }
         AsmOperand::Reg(reg) => return reg_name(*reg, ty),
         AsmOperand::Xmm(reg) => return fp_name_typed(*reg, ty),
+        AsmOperand::Indirect(Reg::BP, offset) => {
+            frame_address(w, "x16", *offset)?;
+            writeln!(w, "\t{} {}, [x16]", load_mnemonic(ty), reg)?;
+        }
         AsmOperand::Stack(offset) => {
             emit_load_stack(w, ty, reg, stack_offset_i32(*offset)?)?;
         }
@@ -1248,6 +1260,10 @@ fn store_operand(
             } else {
                 writeln!(w, "\tfmov {}, {}", dst_reg, src_reg)
             }
+        }
+        AsmOperand::Indirect(Reg::BP, offset) => {
+            frame_address(w, "x16", *offset)?;
+            writeln!(w, "\t{} {}, [x16]", store_mnemonic(ty), src_reg)
         }
         AsmOperand::Stack(offset) => emit_store_stack(w, ty, src_reg, stack_offset_i32(*offset)?),
         AsmOperand::Data(name) => emit_store_data(w, target, ty, src_reg, name),
@@ -1427,6 +1443,15 @@ fn emit_movsx(
     }
     let dst_reg = reg_name(Reg::R10, dst_ty)?;
     match src {
+        AsmOperand::Indirect(Reg::BP, offset) => {
+            frame_address(w, "x16", *offset)?;
+            writeln!(
+                w,
+                "\t{} {}, [x16]",
+                signed_load_mnemonic(src_ty, dst_ty)?,
+                dst_reg
+            )?;
+        }
         AsmOperand::Stack(offset) => {
             let mnemonic = signed_load_mnemonic(src_ty, dst_ty)?;
             let offset = stack_offset_i32(*offset)?;
@@ -2173,6 +2198,10 @@ fn emit_lea(
     };
     let addr_reg = direct_dst.unwrap_or("x9");
     match src {
+        AsmOperand::Indirect(Reg::BP, offset) => {
+            frame_address(w, addr_reg, *offset)?;
+            store_operand(w, target, AsmType::Quadword, addr_reg, dst)
+        }
         AsmOperand::Stack(offset) => {
             if *offset == 0 {
                 writeln!(w, "\tmov {}, sp", addr_reg)?;
@@ -2203,6 +2232,7 @@ fn emit_operand_address_into(
     dst_reg: &'static str,
 ) -> std::io::Result<()> {
     match src {
+        AsmOperand::Indirect(Reg::BP, offset) => frame_address(w, dst_reg, *offset),
         AsmOperand::Stack(offset) => {
             emit_stack_address_into(w, dst_reg, stack_offset_i32(*offset)?)
         }
@@ -2869,6 +2899,12 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             writeln!(w, "\tmov sp, x11")?;
             writeln!(w, "\tbr x12")
         }
+        AsmInstr::Call(name, _, _, false, _) if name == "__builtin_alloca" => {
+            writeln!(w, "\tadd x0, x0, #15")?;
+            writeln!(w, "\tand x0, x0, #-16")?;
+            writeln!(w, "\tsub sp, sp, x0")?;
+            writeln!(w, "\tmov x0, sp")
+        }
         AsmInstr::Call(name, _, _, false, _) if name == "__builtin_flt_rounds" => {
             writeln!(w, "\tmrs x0, fpcr")?;
             writeln!(w, "\tlsr w0, w0, #22")?;
@@ -2974,6 +3010,7 @@ fn emit_function(
     }
     writeln!(w, "{}:", name)?;
     let instructions = &function.instructions;
+    let dynamic_frame = super::uses_dynamic_stack(instructions);
     let mut index = 0;
     while index < instructions.len() {
         if emit_register_binary(w, &instructions[index..])? {
@@ -3035,7 +3072,19 @@ fn emit_function(
                 continue;
             }
         }
-        emit_instruction(w, &instructions[index], target)?;
+        match &instructions[index] {
+            AsmInstr::AArch64SaveLink(offset) if dynamic_frame => {
+                emit_store_stack(w, AsmType::Quadword, "x29", offset - 8)?;
+                emit_store_stack(w, AsmType::Quadword, "x30", *offset)?;
+                emit_stack_address_into(w, "x29", offset - 8)?;
+            }
+            AsmInstr::AArch64RestoreLink(offset) if dynamic_frame => {
+                frame_address(w, "x16", 8 - i64::from(*offset))?;
+                writeln!(w, "\tmov sp, x16")?;
+                writeln!(w, "\tldp x29, x30, [x29]")?;
+            }
+            instr => emit_instruction(w, instr, target)?,
+        }
         index += 1;
     }
     Ok(())

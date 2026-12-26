@@ -38,6 +38,7 @@ def gen():
     w("#define __RNQCC_ARM_NEON_H")
     w("#include <stdint.h>")
     w("#include <string.h>")
+    w("typedef float float32_t; typedef double float64_t;")
     w("typedef uint8_t poly8_t; typedef uint16_t poly16_t;")
     for suffix, ctype, dl, kind in ELEMS:
         for lanes in (dl, dl * 2):
@@ -121,6 +122,26 @@ def gen():
                 ot = vtype(other, olanes)
                 w(f"__RNQCC_NEON {ot} vreinterpret{q}_{other}_{suffix}({t} v) {{ {ot} r; memcpy(&r, &v, sizeof r); return r; }}")
     gen_extended(w)
+    # Floating-point permutations and multiply-accumulate (Box2D and Opus).
+    w("__RNQCC_NEON float32x4x2_t vtrnq_f32(float32x4_t a, float32x4_t b) { float32x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i+1] = b[i]; r.val[1][i] = a[i+1]; r.val[1][i+1] = b[i+1]; } return r; }")
+    for half in range(2):
+        w(f"__RNQCC_NEON float32x4_t vzip{half+1}q_f32(float32x4_t a, float32x4_t b) {{ float32x4_t r; for (int i = 0; i < 2; i++) {{ r[2*i] = a[i+{2*half}]; r[2*i+1] = b[i+{2*half}]; }} return r; }}")
+    w("__RNQCC_NEON float32x2_t vpadd_f32(float32x2_t a, float32x2_t b) { float32x2_t r; r[0] = a[0]+a[1]; r[1] = b[0]+b[1]; return r; }")
+    for op, lane in [("vmla", True), ("vfma", True), ("vfma", False)]:
+        param = "float32x2_t c, int n" if lane else "float32x4_t c"
+        c = "c[n]" if lane else "c[i]"
+        expr = f"fmaf(b[i], {c}, a[i])" if op == "vfma" else f"a[i] + b[i]*{c}"
+        decl = "extern float fmaf(float, float, float); " if op == "vfma" else ""
+        w(f"__RNQCC_NEON float32x4_t {op}q{'_lane' if lane else ''}_f32(float32x4_t a, float32x4_t b, {param}) {{ {decl}float32x4_t r; for (int i = 0; i < 4; i++) r[i] = {expr}; return r; }}")
+    w("__RNQCC_NEON int32x4_t vmlaq_lane_s32(int32x4_t a, int32x4_t b, int32x2_t c, int n) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)a[i] + (uint32_t)b[i]*(uint32_t)c[n]; return r; }")
+    w("__RNQCC_NEON int16x4_t vext_s16(int16x4_t a, int16x4_t b, int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = i+n < 4 ? a[i+n] : b[i+n-4]; return r; }")
+    for bits, lanes, q in [(16, 4, ""), (16, 8, "q"), (32, 4, "q")]:
+        t = f"int{bits}x{lanes}_t"
+        w(f"__RNQCC_NEON {t} vrev64{q}_s{bits}({t} a) {{ {t} r; for (int i = 0; i < {lanes}; i++) r[i] = a[i ^ {64//bits - 1}]; return r; }}")
+    for bits in (32, 64):
+        lanes = 128 // bits
+        t = f"int{bits}x{lanes}_t"
+        w(f"__RNQCC_NEON {t} vrshlq_s{bits}({t} a, {t} b) {{ {t} r; for (int i = 0; i < {lanes}; i++) {{ int s = (int8_t)b[i]; if (s >= {bits} || s <= -{bits}) r[i] = 0; else if (s >= 0) r[i] = (uint{bits}_t)a[i] << s; else r[i] = (a[i] >> -s) + ((a[i] >> (-s-1)) & 1); }} return r; }}")
     # Table lookups.
     w("__RNQCC_NEON uint8x16_t vqtbl1q_u8(uint8x16_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }")
     w("__RNQCC_NEON int8x16_t vqtbl1q_s8(int8x16_t t, uint8x16_t idx) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }")

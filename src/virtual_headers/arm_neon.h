@@ -3,6 +3,7 @@
 #define __RNQCC_ARM_NEON_H
 #include <stdint.h>
 #include <string.h>
+typedef float float32_t; typedef double float64_t;
 typedef uint8_t poly8_t; typedef uint16_t poly16_t;
 typedef int8_t int8x8_t __attribute__((vector_size(8)));
 typedef struct { int8x8_t val[2]; } int8x8x2_t;
@@ -1807,6 +1808,20 @@ __RNQCC_NEON uint8x8_t vqtbl3_u8(uint8x16x3_t t, uint8x8_t idx) { uint8x8_t r; f
 __RNQCC_NEON uint8x8_t vtbl4_u8(uint8x8x4_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 32 ? t.val[idx[i] / 8][idx[i] % 8] : 0; return r; }
 __RNQCC_NEON uint8x16_t vqtbl4q_u8(uint8x16x4_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 64 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
 __RNQCC_NEON uint8x8_t vqtbl4_u8(uint8x16x4_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 64 ? t.val[idx[i] / 16][idx[i] % 16] : 0; return r; }
+__RNQCC_NEON float32x4x2_t vtrnq_f32(float32x4_t a, float32x4_t b) { float32x4x2_t r; for (int i = 0; i < 4; i += 2) { r.val[0][i] = a[i]; r.val[0][i+1] = b[i]; r.val[1][i] = a[i+1]; r.val[1][i+1] = b[i+1]; } return r; }
+__RNQCC_NEON float32x4_t vzip1q_f32(float32x4_t a, float32x4_t b) { float32x4_t r; for (int i = 0; i < 2; i++) { r[2*i] = a[i+0]; r[2*i+1] = b[i+0]; } return r; }
+__RNQCC_NEON float32x4_t vzip2q_f32(float32x4_t a, float32x4_t b) { float32x4_t r; for (int i = 0; i < 2; i++) { r[2*i] = a[i+2]; r[2*i+1] = b[i+2]; } return r; }
+__RNQCC_NEON float32x2_t vpadd_f32(float32x2_t a, float32x2_t b) { float32x2_t r; r[0] = a[0]+a[1]; r[1] = b[0]+b[1]; return r; }
+__RNQCC_NEON float32x4_t vmlaq_lane_f32(float32x4_t a, float32x4_t b, float32x2_t c, int n) { float32x4_t r; for (int i = 0; i < 4; i++) r[i] = a[i] + b[i]*c[n]; return r; }
+__RNQCC_NEON float32x4_t vfmaq_lane_f32(float32x4_t a, float32x4_t b, float32x2_t c, int n) { extern float fmaf(float, float, float); float32x4_t r; for (int i = 0; i < 4; i++) r[i] = fmaf(b[i], c[n], a[i]); return r; }
+__RNQCC_NEON float32x4_t vfmaq_f32(float32x4_t a, float32x4_t b, float32x4_t c) { extern float fmaf(float, float, float); float32x4_t r; for (int i = 0; i < 4; i++) r[i] = fmaf(b[i], c[i], a[i]); return r; }
+__RNQCC_NEON int32x4_t vmlaq_lane_s32(int32x4_t a, int32x4_t b, int32x2_t c, int n) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = (uint32_t)a[i] + (uint32_t)b[i]*(uint32_t)c[n]; return r; }
+__RNQCC_NEON int16x4_t vext_s16(int16x4_t a, int16x4_t b, int n) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = i+n < 4 ? a[i+n] : b[i+n-4]; return r; }
+__RNQCC_NEON int16x4_t vrev64_s16(int16x4_t a) { int16x4_t r; for (int i = 0; i < 4; i++) r[i] = a[i ^ 3]; return r; }
+__RNQCC_NEON int16x8_t vrev64q_s16(int16x8_t a) { int16x8_t r; for (int i = 0; i < 8; i++) r[i] = a[i ^ 3]; return r; }
+__RNQCC_NEON int32x4_t vrev64q_s32(int32x4_t a) { int32x4_t r; for (int i = 0; i < 4; i++) r[i] = a[i ^ 1]; return r; }
+__RNQCC_NEON int32x4_t vrshlq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; for (int i = 0; i < 4; i++) { int s = (int8_t)b[i]; if (s >= 32 || s <= -32) r[i] = 0; else if (s >= 0) r[i] = (uint32_t)a[i] << s; else r[i] = (a[i] >> -s) + ((a[i] >> (-s-1)) & 1); } return r; }
+__RNQCC_NEON int64x2_t vrshlq_s64(int64x2_t a, int64x2_t b) { int64x2_t r; for (int i = 0; i < 2; i++) { int s = (int8_t)b[i]; if (s >= 64 || s <= -64) r[i] = 0; else if (s >= 0) r[i] = (uint64_t)a[i] << s; else r[i] = (a[i] >> -s) + ((a[i] >> (-s-1)) & 1); } return r; }
 __RNQCC_NEON uint8x16_t vqtbl1q_u8(uint8x16_t t, uint8x16_t idx) { uint8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }
 __RNQCC_NEON int8x16_t vqtbl1q_s8(int8x16_t t, uint8x16_t idx) { int8x16_t r; for (int i = 0; i < 16; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }
 __RNQCC_NEON uint8x8_t vqtbl1_u8(uint8x16_t t, uint8x8_t idx) { uint8x8_t r; for (int i = 0; i < 8; i++) r[i] = idx[i] < 16 ? t[idx[i]] : 0; return r; }

@@ -5,6 +5,38 @@
 
 use super::*;
 
+pub(super) fn eval_static_condition(
+    cond: &Exp,
+    struct_defs: &IndexMap<String, StructDef>,
+    full_types: &IndexMap<String, FullType>,
+    static_const_values: &IndexMap<String, StaticScalarValue>,
+) -> Option<bool> {
+    Some(
+        if matches!(
+            eval_static_integer_expr_ctype(cond, full_types),
+            Some(CType::Int128 | CType::UInt128)
+        ) {
+            !eval_static_wide_integer_constant_exp_with_context_and_values(
+                cond,
+                struct_defs,
+                full_types,
+                static_const_values,
+                &IndexMap::new(),
+            )?
+            .is_zero()
+        } else {
+            static_integer_constant_is_true(
+                eval_static_integer_constant_exp_with_context_and_values(
+                    cond,
+                    struct_defs,
+                    full_types,
+                    static_const_values,
+                )?,
+            )
+        },
+    )
+}
+
 fn static_integer_constant_is_true(value: StaticIntegerConstant) -> bool {
     if value.is_double {
         f64::from_bits(value.value as u64) != 0.0
@@ -873,28 +905,8 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             ))
         }
         Exp::Conditional(cond, then_exp, else_exp) => {
-            let condition_is_true = if matches!(
-                eval_static_integer_expr_ctype(cond, full_types),
-                Some(CType::Int128 | CType::UInt128)
-            ) {
-                !eval_static_wide_integer_constant_exp_with_context_and_values(
-                    cond,
-                    struct_defs,
-                    full_types,
-                    static_const_values,
-                    &IndexMap::new(),
-                )?
-                .is_zero()
-            } else {
-                static_integer_constant_is_true(
-                    eval_static_integer_constant_exp_with_context_and_values(
-                        cond,
-                        struct_defs,
-                        full_types,
-                        static_const_values,
-                    )?,
-                )
-            };
+            let condition_is_true =
+                eval_static_condition(cond, struct_defs, full_types, static_const_values)?;
             let selected = if condition_is_true {
                 then_exp
             } else {

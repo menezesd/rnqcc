@@ -149,6 +149,7 @@ impl Parser {
                 return_type,
                 params,
                 variadic,
+                zero_fixed_variadic,
             } => FullType::Function {
                 return_type: Box::new(Self::replace_scalar_struct(return_type, tag)),
                 params: params
@@ -156,6 +157,7 @@ impl Parser {
                     .map(|p| Self::replace_scalar_struct(p, tag))
                     .collect(),
                 variadic: *variadic,
+                zero_fixed_variadic: *zero_fixed_variadic,
             },
             FullType::Array { elem, size } => FullType::Array {
                 elem: Box::new(Self::replace_scalar_struct(elem, tag)),
@@ -205,6 +207,10 @@ impl Parser {
             }
             if self.at(&Token::KWStaticAssert) {
                 self.parse_static_assert_declaration()?;
+                continue;
+            }
+            // GNU C allows empty declarations between members.
+            if self.eat(&Token::Semicolon) {
                 continue;
             }
             let member_attrs = self.consume_member_attributes()?;
@@ -1355,11 +1361,11 @@ impl Parser {
                 let decl_tree = self.parse_declarator_tree()?;
                 let (name, full_type, decl_params) =
                     Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
-                if decl_params.is_some() {
-                    return Err(
-                        self.format_error("old-style function parameter cannot be a function")
-                    );
-                }
+                // Function parameters decay to pointers below, just as in a prototype.
+                let full_type = decl_params
+                    .as_ref()
+                    .map(|info| Self::function_full_type(full_type.clone(), info))
+                    .unwrap_or(full_type);
                 let full_type = if base_type == CType::Struct {
                     if let Some(ref tag) = base_struct_tag {
                         Self::replace_scalar_struct(&full_type, tag)
@@ -1723,7 +1729,10 @@ impl Parser {
 
     pub(super) fn parse_block_item(&mut self) -> ParseResult<BlockItem> {
         self.hoist_storage_class_after_tag_body();
-        if self.is_declaration_start() {
+        // Labels have a separate namespace, even when a typedef is visible.
+        let label = matches!(self.peek(), Some(Token::Identifier(_)))
+            && self.tokens.get(self.pos + 1) == Some(&Token::Colon);
+        if !label && self.is_declaration_start() {
             if self.at(&Token::KWStaticAssert) {
                 self.parse_static_assert_declaration()?;
                 return Ok(BlockItem::Declaration(Declaration::TypedefDecl));

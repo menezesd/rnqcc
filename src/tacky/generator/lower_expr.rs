@@ -1597,12 +1597,16 @@ impl TackyGen {
             }
         }
         if param_types.is_empty() {
-            fixed_flat_arg_count =
-                if variadic && !self.zero_fixed_variadic_functions.contains(&name) {
-                    tacky_args.len()
-                } else {
-                    0
-                };
+            fixed_flat_arg_count = if variadic
+                && !self.zero_fixed_variadic_functions.contains(&name)
+                && !pointer_sig
+                    .as_ref()
+                    .is_some_and(|sig| sig.zero_fixed_variadic)
+            {
+                tacky_args.len()
+            } else {
+                0
+            };
         }
 
         let uses_hidden_ptr = ret_ft
@@ -2039,8 +2043,15 @@ impl TackyGen {
                 fixed_flat_arg_count = tacky_args.len();
             }
         }
-        if param_types.is_empty() {
-            fixed_flat_arg_count = 0;
+        // Empty () needs default promotions, but unlike (...) its arguments
+        // still use normal registers on Darwin AArch64.
+        if param_types.is_empty()
+            && variadic
+            && !pointer_sig
+                .as_ref()
+                .is_some_and(|sig| sig.zero_fixed_variadic)
+        {
+            fixed_flat_arg_count = tacky_args.len();
         }
         let ret_type = ret_ft.to_ctype();
         let uses_hidden_ptr = self.return_requires_hidden_pointer(&ret_ft);
@@ -5648,11 +5659,30 @@ impl TackyGen {
         result
     }
 
-    /// `alloca(n)` with a run-time size. The backends address locals relative
-    /// to a fixed stack pointer, so the block comes from the heap: each one is
-    /// prefixed with a link to the previous block and the chain is freed on
-    /// every return (see [`TackyGen::release_dynamic_allocas`]).
+    /// Lower runtime-sized alloca. AArch64 uses a stable frame pointer.
+    /// The x86 backend still uses a linked chain freed at each return.
     fn emit_dynamic_alloca(&mut self, size: Exp) -> TackyResult<(TackyVal, CType)> {
+        let (size_val, size_type) = self.emit_exp(size)?;
+        let size_val = self.convert_to(size_val, size_type, CType::ULong);
+        if self.target.arch == Arch::AArch64 {
+            // Model a call so the allocator accounts for the size in x0 and
+            // the pointer result in x0, even without an alloca prototype.
+            let dst = self.fresh_tmp_full(&Self::void_pointer_type());
+            self.emit(TackyInstr::FunCall {
+                name: "__builtin_alloca".into(),
+                args: vec![size_val],
+                dst: dst.clone(),
+                stack_arg_indices: Default::default(),
+                memory_arg_blocks: vec![],
+                struct_arg_groups: vec![],
+                hfa_arg_groups: vec![],
+                variadic: false,
+                fixed_flat_arg_count: 1,
+                hidden_return: false,
+                indirect: false,
+            });
+            return Ok((dst, CType::Pointer));
+        }
         const HEADER: i64 = 16;
         let head = match &self.dynamic_alloca_head {
             Some(head) => head.clone(),
@@ -5663,8 +5693,6 @@ impl TackyGen {
                 head
             }
         };
-        let (size_val, size_type) = self.emit_exp(size)?;
-        let size_val = self.convert_to(size_val, size_type, CType::ULong);
         let total = self.fresh_tmp(CType::ULong);
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::Add,

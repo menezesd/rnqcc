@@ -41,7 +41,9 @@ fn collect_static_refs(
 ) {
     match instr {
         TackyInstr::Copy { src, dst }
-        | TackyInstr::Store { src, dst_ptr: dst }
+        | TackyInstr::Store {
+            src, dst_ptr: dst, ..
+        }
         | TackyInstr::BuiltinLongjmp {
             buf: src,
             value: dst,
@@ -63,7 +65,9 @@ fn collect_static_refs(
         | TackyInstr::UIntToFloat { src, dst }
         | TackyInstr::FloatToDouble { src, dst }
         | TackyInstr::DoubleToFloat { src, dst }
-        | TackyInstr::Load { src_ptr: src, dst }
+        | TackyInstr::Load {
+            src_ptr: src, dst, ..
+        }
         | TackyInstr::GetAddress { src, dst } => {
             collect_static_val_ref(src, static_var_names, referenced);
             collect_static_val_ref(dst, static_var_names, referenced);
@@ -161,6 +165,7 @@ fn collect_static_refs(
         | TackyInstr::NonlocalJump(_)
         | TackyInstr::Label(_)
         | TackyInstr::Unreachable
+        | TackyInstr::SourceLine(_)
         | TackyInstr::Nop => {}
     }
 }
@@ -322,7 +327,7 @@ pub(crate) fn for_each_instr_source_var(instr: &TackyInstr, mut f: impl FnMut(&s
             src_ptr: TackyVal::Var(name),
             ..
         } => f(name.as_str()),
-        TackyInstr::Store { src, dst_ptr } => {
+        TackyInstr::Store { src, dst_ptr, .. } => {
             push_val_var_ref(src, &mut f);
             push_val_var_ref(dst_ptr, &mut f);
         }

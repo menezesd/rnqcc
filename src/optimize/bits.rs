@@ -33,11 +33,17 @@ fn locals(
     blocked.extend(f.params.iter().cloned());
     // Only use a fact after considering every assignment, including back
     // edges and asm outputs. A new pass may learn more from the previous one.
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut next = args.clone();
         for i in &f.body {
             let bits = match i {
                 I::Copy { src, .. } | I::ZeroExtend { src, .. } => mask(src, &result),
+                // The retained masks below exclude the sign bit. Only
+                // extend a named value whose source width has been checked.
+                I::SignExtend {
+                    src: src @ V::Var(_),
+                    ..
+                } => mask(src, &result),
                 I::Binary {
                     op: Op::BitwiseOr,
                     left,
@@ -59,6 +65,10 @@ fn locals(
             });
         }
         next.retain(|name, bits| match types.get(name) {
+            Some(CType::Char | CType::UnsignedPlainChar | CType::SChar | CType::UChar) => {
+                *bits <= i8::MAX as u64
+            }
+            Some(CType::Short | CType::UShort) => *bits <= i16::MAX as u64,
             Some(CType::Int | CType::UInt) => *bits <= i32::MAX as u64,
             Some(CType::Bool) => *bits <= 1,
             Some(CType::ULong | CType::Long) => *bits <= i64::MAX as u64,

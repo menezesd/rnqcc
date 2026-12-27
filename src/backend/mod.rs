@@ -1,6 +1,12 @@
 pub mod aarch64;
+pub(crate) mod bit_count;
 pub mod common;
+pub(crate) mod dwarf;
+pub mod llvm;
+pub mod native;
 pub mod regalloc;
+pub(crate) mod schedule;
+pub(crate) mod simd;
 pub mod x86_64;
 
 use crate::types::*;
@@ -13,6 +19,10 @@ pub fn codegen(
     match target.arch {
         Arch::X86_64 => x86_64::codegen::gen(program, target, no_coalescing),
         Arch::AArch64 => aarch64::codegen::gen(program, target, no_coalescing),
+        _ => Err(format!(
+            "{} requires the cross backend",
+            target.triple_name()
+        )),
     }
 }
 
@@ -34,6 +44,10 @@ pub(crate) fn emit_with_options(
             kernel_code_model && *target == Target::x86_64_linux(),
         )
         .map_err(|err| format!("could not write {}: {}", assembly_file, err)),
+        Arch::I386 | Arch::Code16 | Arch::Riscv64 => Err(format!(
+            "{} requires the cross backend",
+            target.triple_name()
+        )),
         Arch::AArch64 => aarch64::emit::emit(assembly_file, program, target)
             .map_err(|err| format!("could not write {}: {}", assembly_file, err)),
     }

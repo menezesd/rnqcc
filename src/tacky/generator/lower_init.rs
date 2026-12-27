@@ -1143,25 +1143,32 @@ impl TackyGen {
                         out.push(item);
                         continue;
                     }
-                    if let BlockItem::Statement(stmt) = item {
-                        if let Some(pruned) = Self::prune_unreachable_prefix_to_label(stmt) {
-                            out.push(BlockItem::Statement(pruned));
-                            found = true;
+                    match item {
+                        BlockItem::Statement(stmt) => {
+                            if let Some(pruned) = Self::prune_unreachable_prefix_to_label(stmt) {
+                                out.push(BlockItem::Statement(pruned));
+                                found = true;
+                            }
                         }
+                        BlockItem::Declaration(mut decl) => {
+                            // A jump skips initializers, not lexical declarations.
+                            // The label may still use the object's type and storage.
+                            if let Declaration::VarDecl(v) = &mut decl {
+                                if v.storage_class.is_none() {
+                                    v.init = None;
+                                }
+                            }
+                            out.push(BlockItem::Declaration(decl));
+                        }
+                        BlockItem::SourceLine(_) => out.push(item),
                     }
                 }
                 found.then_some(Statement::Block(out))
             }
-            Statement::If(_, then_stmt, else_stmt) => {
-                Self::prune_unreachable_prefix_to_label(*then_stmt).or_else(|| {
-                    else_stmt
-                        .and_then(|else_stmt| Self::prune_unreachable_prefix_to_label(*else_stmt))
-                })
-            }
-            Statement::While { body, .. }
-            | Statement::DoWhile { body, .. }
-            | Statement::For { body, .. }
-            | Statement::Switch { body, .. } => Self::prune_unreachable_prefix_to_label(*body),
+            // Keep the containing flow for a label inside a loop, a switch
+            // or either arm of a nested conditional. Dropping the container
+            // also drops loop backedges and the targets of break/continue.
+            _ if Self::statement_contains_label(&stmt) => Some(stmt),
             _ => None,
         }
     }
@@ -1409,8 +1416,20 @@ impl TackyGen {
         init: &Exp,
         base_offset: usize,
     ) -> TackyResult<()> {
-        if base_ft.checked_byte_size_with(&self.struct_defs).is_none() {
-            return Err("static initializer object size is too large".to_string());
+        let size = base_ft
+            .checked_byte_size_with(&self.struct_defs)
+            .ok_or("static initializer object size is too large")?;
+        if (base_ft.is_struct() || base_ft.is_array())
+            && matches!(
+                init,
+                Exp::ArrayInit(_)
+                    | Exp::StringLiteral(_)
+                    | Exp::WideStringLiteral(_)
+                    | Exp::Utf16StringLiteral(_)
+                    | Exp::Utf32StringLiteral(_)
+            )
+        {
+            builder.clear_subobject(base_offset, size)?;
         }
         if base_ft.is_complex() {
             let (elem_type, elem_size) = match base_ft {
@@ -1517,6 +1536,29 @@ impl TackyGen {
             return self.put_static_initializer(builder, &target_ft, &target_value, target_offset);
         }
         if let Exp::Cast(_, cast_ft, inner) = init {
+            // A GNU union cast selects the matching member, including
+            // functions resolved to an address in a static test table.
+            if let FullType::Struct(tag) = base_ft {
+                if cast_ft.as_ref() == Some(base_ft) && !matches!(inner.as_ref(), Exp::ArrayInit(_))
+                {
+                    if let Some(def) = self.struct_defs.get(tag).filter(|def| def.is_union) {
+                        let source = self.typeof_exp(inner).decay();
+                        if let Some(member) = def
+                            .members
+                            .iter()
+                            .find(|m| m.member_full_type == source && m.bit_width.is_none())
+                        {
+                            let member_type = member.member_full_type.clone();
+                            return self.put_static_initializer(
+                                builder,
+                                &member_type,
+                                inner,
+                                base_offset,
+                            );
+                        }
+                    }
+                }
+            }
             // An array compound literal initializing a pointer is an address,
             // handled by the pointer arms below.
             let array_literal_to_pointer =
@@ -1577,14 +1619,19 @@ impl TackyGen {
                     };
                     return self.put_static_initializer(builder, &complete, init, base_offset);
                 }
-                // For a flexible member with one braced initializer per
-                // element, the outer braces already belong to the array.
+                // A braced list or compound literal initializes one whole
+                // struct element. The outer braces belong to the array.
                 // Give the list walker the actual bound so it preserves each
                 // element's field designators, including an empty last entry.
                 if *size == 0
                     && elem.is_struct()
                     && !elems.is_empty()
-                    && elems.iter().all(|e| matches!(e, Exp::ArrayInit(_)))
+                    && elems.iter().all(|e| {
+                        matches!(
+                            Self::static_aggregate_initializer(e),
+                            Some(Exp::ArrayInit(_))
+                        )
+                    })
                 {
                     let complete = FullType::Array {
                         elem: elem.clone(),
@@ -1908,9 +1955,9 @@ impl TackyGen {
             // pointer-sized integer is a relocatable static initializer in
             // GCC and Clang (git's OPT_* tables).
             (FullType::Scalar(ctype), Exp::Cast(cast_type, _, inner))
-                if ctype.size() == 8
+                if ctype.size() as usize == pointer_size()
                     && !ctype.is_floating()
-                    && cast_type.size() == 8
+                    && cast_type.size() as usize == pointer_size()
                     && !cast_type.is_floating()
                     && (matches!(inner.as_ref(), Exp::StringLiteral(_))
                         || matches!(
@@ -2031,6 +2078,9 @@ impl TackyGen {
                         ),
                     )?;
                     return Ok(());
+                }
+                if let Some(value) = self.wide_float_init(*ctype, init) {
+                    return builder.put(base_offset, value);
                 }
                 let v = self.eval_static_scalar_init_for_type(&Some(init.clone()), *ctype)?;
                 let cv = convert_init_value(v, *ctype);
@@ -2416,6 +2466,10 @@ impl TackyGen {
 
     /// Handle a variable declaration (arrays, scalars, static, etc.)
     pub(super) fn emit_var_decl(&mut self, vd: VarDeclaration) -> TackyResult<()> {
+        self.remember_volatile(&vd);
+        if let Some(StorageClass::ArgumentRegister(reg)) = vd.storage_class {
+            self.asm_registers.insert(vd.name.clone(), reg);
+        }
         if let Some(alignment) = vd.alignment {
             self.symbol_alignments
                 .insert(vd.name.clone(), alignment.get());
@@ -3037,7 +3091,12 @@ impl TackyGen {
                 std::cmp::max(vd.var_type.size() as usize, 1)
             };
             let align = vd.alignment.map_or(align, |a| a.get().max(align));
-            let init_v = if matches!(vd.var_type, CType::Int128 | CType::UInt128) {
+            let init_v = if let Some(exact) = init
+                .as_ref()
+                .and_then(|exp| self.wide_float_init(vd.var_type, exp))
+            {
+                exact
+            } else if matches!(vd.var_type, CType::Int128 | CType::UInt128) {
                 let value = if let Some(init) = init.as_ref() {
                     eval_static_wide_integer_constant_exp_with_context_and_values(
                         init,
@@ -3119,21 +3178,7 @@ impl TackyGen {
                 let (val, val_type) = self.emit_exp(init)?;
                 let val_ft = self.val_full_type(&val);
                 self.assert_assignable_exp_full_type(&ft, &val_ft, &init_for_type, "initializer")?;
-                if val_ft.is_complex() {
-                    let src_addr = self.get_struct_addr(val);
-                    self.emit_struct_copy_to(src_addr, &vd_name, size);
-                } else {
-                    let elem_type = match &ft {
-                        FullType::Vector { elem, .. } => elem.to_ctype(),
-                        _ => vd.var_type,
-                    };
-                    let real = self.convert_to(val, val_type, elem_type);
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: vd_name.clone(),
-                        offset: 0,
-                    });
-                }
+                self.emit_complex_value_to_offset(&vd_name, &ft, val, val_type, val_ft, 0)?;
                 return Ok(());
             }
             if ft.is_vector() {
@@ -3250,6 +3295,7 @@ impl TackyGen {
     fn emit_block_items(&mut self, block: Block) -> TackyResult<()> {
         for item in block {
             match item {
+                BlockItem::SourceLine(pos) => self.emit(TackyInstr::SourceLine(pos)),
                 BlockItem::Declaration(Declaration::VarDecl(vd)) => {
                     let cleanup = vd.cleanup.clone().map(|f| (f, vd.name.clone()));
                     self.emit_var_decl(vd)?;
@@ -3798,6 +3844,7 @@ impl TackyGen {
                 }
                 Self::collect_used_vars_exp(value, used);
             }
+            Exp::VaArg(ap, _) => Self::collect_used_vars_exp(ap, used),
             Exp::AtomicFetch { ptr, arg, .. } => {
                 Self::collect_used_vars_exp(ptr, used);
                 Self::collect_used_vars_exp(arg, used);
@@ -4445,6 +4492,7 @@ impl TackyGen {
                     Self::collect_escaped_function_refs_exp(arg, refs);
                 }
             }
+            Exp::VaArg(ap, _) => Self::collect_escaped_function_refs_exp(ap, refs),
             Exp::AtomicFetch { ptr, arg, .. } => {
                 Self::collect_escaped_function_refs_exp(ptr, refs);
                 Self::collect_escaped_function_refs_exp(arg, refs);
@@ -4746,6 +4794,13 @@ impl TackyGen {
         }
         let mut struct_param_fixups: Vec<(String, String, StructDef)> = Vec::new(); // (original_name, tag, def)
         for (i, (name, ptype, pi)) in func.params.iter().enumerate() {
+            if func.volatile_params.contains(&i) {
+                if *ptype == CType::Pointer {
+                    self.volatile_pointers.insert(name.clone());
+                } else if *ptype != CType::Struct {
+                    self.volatile_objects.insert(name.clone());
+                }
+            }
             let ft = if i < func.param_full_types.len() {
                 func.param_full_types[i].clone()
             } else {
@@ -4981,6 +5036,7 @@ impl TackyGen {
             struct_param_groups,
             hfa_param_groups,
             return_hfa,
+            variadic: func.variadic,
             hidden_return: ret_needs_hidden_ptr,
         }))
     }

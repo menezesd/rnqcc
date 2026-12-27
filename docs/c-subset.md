@@ -206,11 +206,10 @@ assembly/linking.
   modifiers over the existing `float`/`double` representation for header
   declarations; complex arithmetic and ABI-accurate complex object layout are
   not implemented.
-- `__builtin_va_list` and `__gnuc_va_list` are recognized as pointer-like typedefs
-  so common preprocessed headers can be parsed farther.
-  `stdarg.h` exposes `va_start`, `va_end`, `va_copy`, and `va_arg` compatibility
-  macros for compile probes; receiving variadic arguments inside rnqcc-compiled
-  functions is still not ABI-complete.
+- On x86-64 Linux and macOS, `__builtin_va_list` and `__gnuc_va_list` use
+  the SysV array of one 24-byte record. The compiler saves the low 64 bits
+  of each unnamed XMM register. Full-width vector varargs remain unsupported.
+  AArch64 Linux uses a 32-byte record and AArch64 macOS uses a stack cursor.
 - The internal preprocessor handles local and `-I` includes,
   object/function/variadic macros, stringification, token pasting,
   `__FILE__`, `__LINE__`, stateful/source builtins, common predefined ABI macros,

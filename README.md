@@ -2,6 +2,9 @@
 
 A not-quite-C compiler targeting x86-64 and AArch64 assembly.
 
+See the [compatibility roadmap](docs/roadmap.md) for the ARM64 Linux,
+musl and BusyBox build, the QEMU shell, and experimental direct ELF output.
+
 ## Targets
 
 Supported backend targets:

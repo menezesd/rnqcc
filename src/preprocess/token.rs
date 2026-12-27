@@ -26,6 +26,9 @@ pub enum PpTokenKind {
 pub struct PpToken {
     pub kind: PpTokenKind,
     pub span: PpSpan,
+    /// A macro name encountered during its own replacement stays disabled
+    /// through argument prescan and all subsequent rescans (C17 6.10.3.4).
+    pub(crate) no_expand: bool,
 }
 
 impl PpToken {
@@ -45,6 +48,7 @@ impl PpToken {
         Self {
             kind,
             span: self.span,
+            no_expand: false,
         }
     }
 }

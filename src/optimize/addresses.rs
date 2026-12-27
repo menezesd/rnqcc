@@ -1,4 +1,6 @@
 //! Follow symbol-plus-offset expressions through compiler temporaries.
+mod memory;
+mod tables;
 use super::constant_folding::fold_with_arguments;
 use super::instr_utils::for_each_instr_defined_var;
 use super::unreachable::unreachable_code_elimination;
@@ -7,10 +9,12 @@ use crate::types::{
     TackyInstr as I, TackyProgram, TackyTopLevel as Item, TackyVal as V,
 };
 use indexmap::IndexMap;
+pub(super) use memory::forward;
 use std::collections::{HashMap, HashSet};
+pub(super) use tables::fold_tables;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Address {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Address {
     name: String,
     offset: i64,
 }
@@ -66,6 +70,15 @@ impl Addresses {
                 right: V::Constant(k),
                 dst,
             } => self.offset(left, *k).map(|a| (dst, a)),
+            I::Binary {
+                op: Op::Sub,
+                left,
+                right: V::Constant(k),
+                dst,
+            } => k
+                .checked_neg()
+                .and_then(|bytes| self.offset(left, bytes))
+                .map(|a| (dst, a)),
             I::AddPtr {
                 ptr,
                 index: V::Constant(k),
@@ -94,25 +107,62 @@ impl Addresses {
     }
 }
 
+/// Resolve eligible ELF addresses both at an asm operand and at a call to
+/// a wrapper. Keep the caller's actual argument and its side effects intact.
 pub(super) fn fold_asm_symbols(
     body: &mut [I],
     types: &IndexMap<String, CType>,
+    params: &HashMap<String, Address>,
     is_symbol: &impl Fn(&str) -> bool,
-) {
-    let mut known = Addresses::default();
-    for i in body {
-        if let I::InlineAsm(asm) = i {
-            for op in &mut asm.operands {
-                if op.kind == Kind::Relocatable {
-                    if let Some(a) = known.get(&op.val).filter(|a| is_symbol(&a.name)) {
-                        op.kind = Kind::Symbol(a.offset);
-                        op.val = V::Var(a.name.clone());
+) -> HashMap<(usize, usize), Address> {
+    let escaped = crate::cfg::find_aliased_vars(body, &HashSet::new());
+    let mut known = Addresses(params.clone());
+    let mut calls = HashMap::new();
+    for (pos, i) in body.iter_mut().enumerate() {
+        let resolve = |v: &V| known.get(v).filter(|a| is_symbol(&a.name));
+        match i {
+            I::InlineAsm(asm) => {
+                for op in &mut asm.operands {
+                    if op.kind == Kind::Relocatable {
+                        if let Some(a) = resolve(&op.val) {
+                            op.kind = Kind::Symbol(a.offset);
+                            op.val = V::Var(a.name.clone());
+                        }
                     }
                 }
             }
+            I::FunCall {
+                args,
+                indirect: false,
+                ..
+            } => {
+                for (arg, v) in args.iter().enumerate() {
+                    if let Some(a) = resolve(v) {
+                        calls.insert((pos, arg), a.clone());
+                    }
+                }
+            }
+            _ => {}
         }
-        known.track(i, types);
+        if let I::FunCall { .. } = i {
+            // A nested call in a later argument cannot rewrite an
+            // unescaped pointer value already saved in a temporary.
+            known
+                .0
+                .retain(|name, _| params.contains_key(name) || !escaped.contains(name));
+            for_each_instr_defined_var(i, |n| {
+                known.0.remove(n);
+            });
+        } else {
+            known.track(i, types);
+        }
+        // Immutable parameters are valid on every path, even across a
+        // label or a call that invalidates the local expression cache.
+        if known.0.is_empty() && !params.is_empty() {
+            known.0.clone_from(params);
+        }
     }
+    calls
 }
 
 // Infer a pointer result only when constant propagation on a copy of the
@@ -343,6 +393,7 @@ pub(super) fn propagate(
                     }
                 }
                 I::Load {
+                    volatile: false,
                     src_ptr,
                     dst: dst @ V::Var(n),
                 } => addresses.get(src_ptr).and_then(|a| {

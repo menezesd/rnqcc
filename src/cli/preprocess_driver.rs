@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use rnqcc::preprocess::prefix::{escape_c_string, splice_continued_lines, strip_comments};
+use rnqcc::preprocess::prefix::{escape_c_string, splice_with_line_counts, strip_comments};
 use rnqcc::target::{universal_character_escape_error, validate_universal_character_value};
 use rnqcc::{compile, preprocess, tempfile};
 
@@ -34,6 +34,7 @@ pub fn is_ident_continue(ch: char) -> bool {
 pub struct PreprocessorState {
     counter: usize,
     base_file: String,
+    prefix_maps: Vec<(String, String)>,
     date: String,
     time: String,
 }
@@ -80,6 +81,14 @@ pub fn format_c_date_time(seconds: i64) -> (String, String) {
 }
 
 impl PreprocessorState {
+    fn quoted_path(&self, file: &str) -> String {
+        let mapped = self.prefix_maps.iter().rev().find_map(|(from, to)| {
+            file.strip_prefix(from)
+                .map(|suffix| format!("{to}{suffix}"))
+        });
+        format!("\"{}\"", escape_c_string(mapped.as_deref().unwrap_or(file)))
+    }
+
     fn new(base_file: String) -> Self {
         let seconds = std::env::var("SOURCE_DATE_EPOCH")
             .ok()
@@ -95,6 +104,7 @@ impl PreprocessorState {
         Self {
             counter: 0,
             base_file,
+            prefix_maps: Vec::new(),
             date,
             time,
         }
@@ -127,17 +137,21 @@ pub fn token_macro_table(
 ) -> Result<preprocess::macro_expand::MacroTable, String> {
     let mut table = preprocess::macro_expand::MacroTable::new();
     for (name, def) in macros {
-        table.insert(name.clone(), string_macro_def_to_token(def)?);
+        table.insert(
+            name.clone(),
+            string_macro_def_to_token(def, macros.contains_key("__ASSEMBLER__"))?,
+        );
     }
     Ok(table)
 }
 
-pub fn string_macro_def_to_token(
+fn string_macro_def_to_token(
     def: &MacroDef,
+    assembly: bool,
 ) -> Result<preprocess::macro_expand::MacroDef, String> {
     match def {
         MacroDef::Object(body) => Ok(preprocess::macro_expand::MacroDef::Object(
-            preprocess::lexer::lex(body)?,
+            preprocess::lexer::lex_for_language(body, assembly)?,
         )),
         MacroDef::Function {
             params,
@@ -146,7 +160,7 @@ pub fn string_macro_def_to_token(
         } => Ok(preprocess::macro_expand::MacroDef::Function {
             params: params.clone(),
             variadic: *variadic,
-            body: preprocess::lexer::lex(body)?,
+            body: preprocess::lexer::lex_for_language(body, assembly)?,
         }),
     }
 }
@@ -206,8 +220,12 @@ impl preprocess::macro_expand::MacroExpansionHooks for LiveMacroExpansionHooks<'
                 .line_number
                 .saturating_add(token.span.start.line.saturating_sub(1))
                 .to_string(),
-            "__FILE__" => format!("\"{}\"", escape_c_string(self.file)),
-            "__BASE_FILE__" => format!("\"{}\"", escape_c_string(&self.state.base_file)),
+            "__FILE__" => self.state.quoted_path(self.file),
+            "__BASE_FILE__" => self.state.quoted_path(&self.state.base_file),
+            "__FILE_NAME__" => {
+                let name = self.file.rsplit('/').next().unwrap_or(self.file);
+                format!("\"{}\"", escape_c_string(name))
+            }
             "__INCLUDE_LEVEL__" => self.include_level.to_string(),
             "__COUNTER__" => {
                 let value = self.state.counter.to_string();
@@ -889,10 +907,7 @@ pub fn starts_preprocessor_directive(trimmed: &str) -> bool {
 }
 
 pub fn raw_directive_name(trimmed: &str) -> Option<&str> {
-    let rest = trimmed
-        .strip_prefix('#')
-        .or_else(|| trimmed.strip_prefix("%:"))?
-        .trim_start();
+    let rest = trim_preprocessor_prefix(trimmed)?;
     let end = rest
         .char_indices()
         .find(|(_, ch)| !is_ident_continue(*ch))
@@ -1183,6 +1198,10 @@ pub fn emit_virtual_include(
     }
 }
 
+fn virtual_ilp32(macros: &HashMap<String, MacroDef>) -> bool {
+    matches!(macros.get("__SIZEOF_POINTER__"), Some(MacroDef::Object(value)) if value == "4")
+}
+
 pub fn virtual_size_t_typedef(macros: &mut HashMap<String, MacroDef>) -> &'static str {
     if macros.contains_key("__rnqcc_size_t_defined") {
         ""
@@ -1191,7 +1210,11 @@ pub fn virtual_size_t_typedef(macros: &mut HashMap<String, MacroDef>) -> &'stati
             "__rnqcc_size_t_defined".to_string(),
             MacroDef::Object("1".to_string()),
         );
-        "typedef unsigned long size_t;\n"
+        if virtual_ilp32(macros) {
+            "typedef unsigned int size_t;\n"
+        } else {
+            "typedef unsigned long size_t;\n"
+        }
     }
 }
 
@@ -1203,7 +1226,11 @@ pub fn virtual_ssize_t_typedef(macros: &mut HashMap<String, MacroDef>) -> &'stat
             "__rnqcc_ssize_t_defined".to_string(),
             MacroDef::Object("1".to_string()),
         );
-        "typedef long ssize_t;\n"
+        if virtual_ilp32(macros) {
+            "typedef int ssize_t;\n"
+        } else {
+            "typedef long ssize_t;\n"
+        }
     }
 }
 
@@ -1270,7 +1297,7 @@ pub fn target_long_double_limits(target: &Target) -> [(&'static str, &'static st
         ];
     }
 
-    if target.arch == Arch::AArch64 {
+    if matches!(target.arch, Arch::AArch64 | Arch::Riscv64) {
         [
             ("mant_dig", "113"),
             ("dig", "33"),
@@ -1369,6 +1396,14 @@ pub fn virtual_long_double_limits(
             ("LDBL_EPSILON", "1.08420217248550443401e-19L"),
         ]
     }
+}
+
+pub(super) fn char_signedness(flags: &[OsString]) -> Option<bool> {
+    flags.iter().rev().find_map(|flag| match flag.to_str()? {
+        "-funsigned-char" | "-fno-signed-char" => Some(true),
+        "-fsigned-char" | "-fno-unsigned-char" => Some(false),
+        _ => None,
+    })
 }
 
 pub(super) fn short_wchar_enabled(flags: &[OsString]) -> bool {
@@ -1478,7 +1513,10 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             format!(
                 "{}{}",
                 virtual_size_t_typedef(macros),
-                virtual_wide_header(include_str!("../virtual_headers/stddef.h"), macros)
+                virtual_wide_header(include_str!("../virtual_headers/stddef.h"), macros).replace(
+                    "__RNQCC_PTRDIFF_TYPE",
+                    if virtual_ilp32(macros) { "int" } else { "long" }
+                )
             )
         }
         "stdarg.h" => {
@@ -2921,364 +2959,125 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                     ("SIG_ATOMIC_MAX", "2147483647"),
                 ],
             );
-            macros.insert(
-                "INT8_MIN".to_string(),
-                MacroDef::Object("(-128)".to_string()),
-            );
-            macros.insert("INT8_MAX".to_string(), MacroDef::Object("127".to_string()));
-            macros.insert("UINT8_MAX".to_string(), MacroDef::Object("255".to_string()));
-            macros.insert(
-                "INT16_MIN".to_string(),
-                MacroDef::Object("(-32768)".to_string()),
-            );
-            macros.insert(
-                "INT16_MAX".to_string(),
-                MacroDef::Object("32767".to_string()),
-            );
-            macros.insert(
-                "UINT16_MAX".to_string(),
-                MacroDef::Object("65535".to_string()),
-            );
-            macros.insert(
-                "INT32_MIN".to_string(),
-                MacroDef::Object("(-2147483647 - 1)".to_string()),
-            );
-            macros.insert(
-                "INT32_MAX".to_string(),
-                MacroDef::Object("2147483647".to_string()),
-            );
-            macros.insert(
-                "UINT32_MAX".to_string(),
-                MacroDef::Object("4294967295U".to_string()),
-            );
-            macros.insert(
-                "INT64_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "INT64_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "UINT64_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST8_MIN".to_string(),
-                MacroDef::Object("(-128)".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST8_MAX".to_string(),
-                MacroDef::Object("127".to_string()),
-            );
-            macros.insert(
-                "UINT_LEAST8_MAX".to_string(),
-                MacroDef::Object("255".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST16_MIN".to_string(),
-                MacroDef::Object("(-32768)".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST16_MAX".to_string(),
-                MacroDef::Object("32767".to_string()),
-            );
-            macros.insert(
-                "UINT_LEAST16_MAX".to_string(),
-                MacroDef::Object("65535".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST32_MIN".to_string(),
-                MacroDef::Object("(-2147483647 - 1)".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST32_MAX".to_string(),
-                MacroDef::Object("2147483647".to_string()),
-            );
-            macros.insert(
-                "UINT_LEAST32_MAX".to_string(),
-                MacroDef::Object("4294967295U".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST64_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "INT_LEAST64_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "UINT_LEAST64_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "INT_FAST8_MIN".to_string(),
-                MacroDef::Object("(-__INT_FAST8_MAX__ - 1)".to_string()),
-            );
-            macros.insert(
-                "INT_FAST8_MAX".to_string(),
-                MacroDef::Object("__INT_FAST8_MAX__".to_string()),
-            );
-            macros.insert(
-                "UINT_FAST8_MAX".to_string(),
-                MacroDef::Object("__UINT_FAST8_MAX__".to_string()),
-            );
-            macros.insert(
-                "INT_FAST16_MIN".to_string(),
-                MacroDef::Object("(-__INT_FAST16_MAX__ - 1)".to_string()),
-            );
-            macros.insert(
-                "INT_FAST16_MAX".to_string(),
-                MacroDef::Object("__INT_FAST16_MAX__".to_string()),
-            );
-            macros.insert(
-                "UINT_FAST16_MAX".to_string(),
-                MacroDef::Object("__UINT_FAST16_MAX__".to_string()),
-            );
-            macros.insert(
-                "INT_FAST32_MIN".to_string(),
-                MacroDef::Object("(-__INT_FAST32_MAX__ - 1)".to_string()),
-            );
-            macros.insert(
-                "INT_FAST32_MAX".to_string(),
-                MacroDef::Object("__INT_FAST32_MAX__".to_string()),
-            );
-            macros.insert(
-                "UINT_FAST32_MAX".to_string(),
-                MacroDef::Object("__UINT_FAST32_MAX__".to_string()),
-            );
-            macros.insert(
-                "INT_FAST64_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "INT_FAST64_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "UINT_FAST64_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "INTMAX_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "INTMAX_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "UINTMAX_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "INTPTR_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "INTPTR_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "UINTPTR_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "PTRDIFF_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "PTRDIFF_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "SIZE_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
-            );
-            macros.insert(
-                "INT8_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c".to_string(),
-                },
-            );
-            macros.insert(
-                "UINT8_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c".to_string(),
-                },
-            );
-            macros.insert(
-                "INT16_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c".to_string(),
-                },
-            );
-            macros.insert(
-                "UINT16_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c".to_string(),
-                },
-            );
-            macros.insert(
-                "INT32_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c".to_string(),
-                },
-            );
-            macros.insert(
-                "UINT32_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c ## U".to_string(),
-                },
-            );
-            macros.insert(
-                "INT64_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c ## L".to_string(),
-                },
-            );
-            macros.insert(
-                "UINT64_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c ## UL".to_string(),
-                },
-            );
-            macros.insert(
-                "INTMAX_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c ## L".to_string(),
-                },
-            );
-            macros.insert(
-                "UINTMAX_C".to_string(),
-                MacroDef::Function {
-                    params: vec!["c".to_string()],
-                    variadic: false,
-                    body: "c ## UL".to_string(),
-                },
-            );
+            // Match the target's integer families, including ILP32
+            // pointer limits and the target-dependent fast types.
+            for family in [
+                "INT8",
+                "INT16",
+                "INT32",
+                "INT64",
+                "INTMAX",
+                "INTPTR",
+                "PTRDIFF",
+                "INT_LEAST8",
+                "INT_LEAST16",
+                "INT_LEAST32",
+                "INT_LEAST64",
+                "INT_FAST8",
+                "INT_FAST16",
+                "INT_FAST32",
+                "INT_FAST64",
+            ] {
+                define_builtin_macro(
+                    macros,
+                    &format!("{family}_MIN"),
+                    &format!("(-__{family}_MAX__ - 1)"),
+                );
+                define_builtin_macro(
+                    macros,
+                    &format!("{family}_MAX"),
+                    &format!("__{family}_MAX__"),
+                );
+                if family != "PTRDIFF" {
+                    define_builtin_macro(
+                        macros,
+                        &format!("U{family}_MAX"),
+                        &format!("__U{family}_MAX__"),
+                    );
+                }
+            }
+            define_builtin_macro(macros, "SIZE_MAX", "__SIZE_MAX__");
+            let ilp32 = virtual_ilp32(macros);
+            for (name, body) in [
+                ("INT8_C", "c"),
+                ("UINT8_C", "c"),
+                ("INT16_C", "c"),
+                ("UINT16_C", "c"),
+                ("INT32_C", "c"),
+                ("UINT32_C", "c ## U"),
+                ("INT64_C", if ilp32 { "c ## LL" } else { "c ## L" }),
+                ("UINT64_C", if ilp32 { "c ## ULL" } else { "c ## UL" }),
+                ("INTMAX_C", if ilp32 { "c ## LL" } else { "c ## L" }),
+                ("UINTMAX_C", if ilp32 { "c ## ULL" } else { "c ## UL" }),
+            ] {
+                define_builtin_function_macro(macros, name, &["c"], body);
+            }
             if virtual_header_include_once(macros, "stdint.h") {
                 return String::new();
             }
             let apple = macros.contains_key("__APPLE__");
             include_str!("../virtual_headers/stdint.h")
                 .replace(
-                    "__RNQCC_INT_FAST16_TYPE",
-                    if apple { "short" } else { "long" },
+                    "__RNQCC_INT64_TYPE",
+                    if ilp32 { "long long" } else { "long" },
                 )
+                .replace("__RNQCC_INTPTR_TYPE", if ilp32 { "int" } else { "long" })
                 .replace(
-                    "__RNQCC_UINT_FAST16_TYPE",
+                    "__RNQCC_INT_FAST16_TYPE",
                     if apple {
-                        "unsigned short"
+                        "short"
+                    } else if ilp32 {
+                        "int"
                     } else {
-                        "unsigned long"
+                        "long"
                     },
                 )
                 .replace(
                     "__RNQCC_INT_FAST32_TYPE",
-                    if apple { "int" } else { "long" },
-                )
-                .replace(
-                    "__RNQCC_UINT_FAST32_TYPE",
-                    if apple {
-                        "unsigned int"
-                    } else {
-                        "unsigned long"
-                    },
+                    if apple || ilp32 { "int" } else { "long" },
                 )
         }
         "inttypes.h" => {
             let stdint = include_virtual_compat_header("stdint.h", macros);
-            for (name, value) in [
-                ("PRId8", "\"d\""),
-                ("PRIi8", "\"i\""),
-                ("PRIo8", "\"o\""),
-                ("PRIu8", "\"u\""),
-                ("PRIx8", "\"x\""),
-                ("PRIX8", "\"X\""),
-                ("PRId16", "\"d\""),
-                ("PRIi16", "\"i\""),
-                ("PRIo16", "\"o\""),
-                ("PRIu16", "\"u\""),
-                ("PRIx16", "\"x\""),
-                ("PRIX16", "\"X\""),
-                ("PRId32", "\"d\""),
-                ("PRIi32", "\"i\""),
-                ("PRIo32", "\"o\""),
-                ("PRIu32", "\"u\""),
-                ("PRIx32", "\"x\""),
-                ("PRIX32", "\"X\""),
-                ("PRId64", "\"ld\""),
-                ("PRIi64", "\"li\""),
-                ("PRIo64", "\"lo\""),
-                ("PRIu64", "\"lu\""),
-                ("PRIx64", "\"lx\""),
-                ("PRIX64", "\"lX\""),
-                ("PRIdMAX", "\"ld\""),
-                ("PRIiMAX", "\"li\""),
-                ("PRIoMAX", "\"lo\""),
-                ("PRIuMAX", "\"lu\""),
-                ("PRIxMAX", "\"lx\""),
-                ("PRIXMAX", "\"lX\""),
-                ("PRIdPTR", "\"ld\""),
-                ("PRIiPTR", "\"li\""),
-                ("PRIoPTR", "\"lo\""),
-                ("PRIuPTR", "\"lu\""),
-                ("PRIxPTR", "\"lx\""),
-                ("PRIXPTR", "\"lX\""),
-            ] {
-                macros.insert(name.to_string(), MacroDef::Object(value.to_string()));
-            }
-            // scanf needs the exact pointed-to integer type; unlike printf,
-            // its arguments have not undergone the default integer promotions.
             let apple = macros.contains_key("__APPLE__");
+            let ilp32 = virtual_ilp32(macros);
+            let wide = if ilp32 { "ll" } else { "l" };
+            let ptr = if ilp32 { "" } else { "l" };
             for (suffix, length) in [
                 ("8", "hh"),
                 ("16", "h"),
                 ("32", ""),
-                ("64", "l"),
+                ("64", wide),
                 ("LEAST8", "hh"),
                 ("LEAST16", "h"),
                 ("LEAST32", ""),
-                ("LEAST64", "l"),
+                ("LEAST64", wide),
                 ("FAST8", "hh"),
-                ("FAST16", if apple { "h" } else { "l" }),
-                ("FAST32", if apple { "" } else { "l" }),
-                ("FAST64", "l"),
-                ("MAX", "l"),
-                ("PTR", "l"),
+                ("FAST16", if apple { "h" } else { ptr }),
+                ("FAST32", if apple { "" } else { ptr }),
+                ("FAST64", wide),
+                ("MAX", wide),
+                ("PTR", ptr),
             ] {
-                for conversion in ['d', 'i', 'o', 'u', 'x'] {
-                    macros.insert(
-                        format!("SCN{conversion}{suffix}"),
-                        MacroDef::Object(format!("\"{length}{conversion}\"")),
-                    );
-                }
-                if suffix.starts_with("LEAST") || suffix.starts_with("FAST") {
-                    for conversion in ['d', 'i', 'o', 'u', 'x', 'X'] {
-                        macros.insert(
-                            format!("PRI{conversion}{suffix}"),
-                            MacroDef::Object(format!("\"{length}{conversion}\"")),
+                for conversion in ['d', 'i', 'o', 'u', 'x', 'X'] {
+                    if conversion != 'X' {
+                        define_builtin_macro(
+                            macros,
+                            &format!("SCN{conversion}{suffix}"),
+                            &format!("\"{length}{conversion}\""),
                         );
                     }
+                    // Default argument promotions allow %d for int8_t and int16_t.
+                    let print_length = if matches!(suffix, "8" | "16") {
+                        ""
+                    } else {
+                        length
+                    };
+                    define_builtin_macro(
+                        macros,
+                        &format!("PRI{conversion}{suffix}"),
+                        &format!("\"{print_length}{conversion}\""),
+                    );
                 }
             }
             stdint
@@ -3375,6 +3174,7 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
             String::new()
         }
         "limits.h" => {
+            let ilp32 = virtual_ilp32(macros);
             let mb_len_max = if macros.contains_key("__APPLE__") {
                 "6"
             } else {
@@ -3405,8 +3205,8 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                     ("USHRT_WIDTH", "16"),
                     ("INT_WIDTH", "32"),
                     ("UINT_WIDTH", "32"),
-                    ("LONG_WIDTH", "64"),
-                    ("ULONG_WIDTH", "64"),
+                    ("LONG_WIDTH", if ilp32 { "32" } else { "64" }),
+                    ("ULONG_WIDTH", if ilp32 { "32" } else { "64" }),
                     ("LLONG_WIDTH", "64"),
                     ("ULLONG_WIDTH", "64"),
                 ],
@@ -3442,17 +3242,16 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                 "UINT_MAX".to_string(),
                 MacroDef::Object("4294967295U".to_string()),
             );
-            macros.insert(
-                "LONG_MIN".to_string(),
-                MacroDef::Object("(-9223372036854775807L - 1L)".to_string()),
-            );
-            macros.insert(
-                "LONG_MAX".to_string(),
-                MacroDef::Object("9223372036854775807L".to_string()),
-            );
-            macros.insert(
-                "ULONG_MAX".to_string(),
-                MacroDef::Object("18446744073709551615UL".to_string()),
+            define_builtin_macro(macros, "LONG_MIN", "(-__LONG_MAX__ - 1L)");
+            define_builtin_macro(macros, "LONG_MAX", "__LONG_MAX__");
+            define_builtin_macro(
+                macros,
+                "ULONG_MAX",
+                if ilp32 {
+                    "4294967295UL"
+                } else {
+                    "18446744073709551615UL"
+                },
             );
             String::new()
         }
@@ -3486,9 +3285,11 @@ pub struct ConditionalFrame {
 }
 
 pub struct InternalPreprocessContext<'a> {
+    assembly: Option<Arch>,
     stdin_root: Option<PathBuf>,
     include_stack: &'a mut Vec<PathBuf>,
     once_files: &'a mut HashSet<PathBuf>,
+    header_guards: HashMap<PathBuf, String>,
     system_header_files: &'a mut HashSet<PathBuf>,
     poisoned_identifiers: &'a mut HashSet<String>,
     saved_macros: &'a mut HashMap<String, Vec<Option<MacroDef>>>,
@@ -3544,7 +3345,7 @@ impl InternalPreprocessContext<'_> {
             for name in std::mem::take(&mut self.token_macro_cache_stale) {
                 match macros.get(&name) {
                     Some(def) => {
-                        let def = string_macro_def_to_token(def)?;
+                        let def = string_macro_def_to_token(def, self.assembly.is_some())?;
                         self.token_macro_cache.insert(name, def);
                     }
                     None => {
@@ -3627,41 +3428,6 @@ pub fn trace_include(path: &Path, context: &InternalPreprocessContext<'_>) {
         let depth = context.include_stack.len().max(1);
         eprintln!("{} {}", ".".repeat(depth), path.display());
     }
-}
-
-pub fn inactive_recursive_include_guard(source: &str, macros: &HashMap<String, MacroDef>) -> bool {
-    let Some(line) = source.lines().find(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    let Some(rest) = trim_preprocessor_prefix(line.trim_start()) else {
-        return false;
-    };
-    if let Some(name) = rest.strip_prefix("ifndef").and_then(|rest| {
-        let rest = rest.trim_start();
-        let end = rest
-            .char_indices()
-            .find(|(_, ch)| !is_ident_continue(*ch))
-            .map(|(index, _)| index)
-            .unwrap_or(rest.len());
-        (end > 0).then_some(&rest[..end])
-    }) {
-        return macros.contains_key(name);
-    }
-    let Some(expr) = rest.strip_prefix("if").map(str::trim_start) else {
-        return false;
-    };
-    let Some(defined_operand) = expr.strip_prefix("!defined").map(str::trim_start) else {
-        return false;
-    };
-    let name = if let Some(inner) = defined_operand
-        .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        inner.trim()
-    } else {
-        defined_operand.trim()
-    };
-    !name.is_empty() && macros.contains_key(name)
 }
 
 pub fn is_marked_system_header(path: &Path, context: &InternalPreprocessContext<'_>) -> bool {
@@ -3943,7 +3709,13 @@ pub fn pp_include_error(file: &str, line: usize, message: String) -> String {
 }
 
 pub fn recursive_include_error(src: &Path, canonical: &Path, include_stack: &[PathBuf]) -> String {
-    let mut chain: Vec<String> = include_stack
+    // Print a single traversal of a recurring cycle, not hundreds of paths.
+    let end = include_stack
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| (p == canonical && include_stack[..i].contains(p)).then_some(i))
+        .unwrap_or(include_stack.len());
+    let mut chain: Vec<String> = include_stack[..end]
         .iter()
         .map(|path| path.display().to_string())
         .collect();
@@ -4767,8 +4539,39 @@ pub struct PendingSource {
     start_line: usize,
 }
 
-pub fn flush_pending_source(
+// GNU headers use conditionals inside the argument list of macros such
+// as struct_group(). Only defer a token block if a macro invocation (or
+// an object-like alias for one) is still open. Ignore quoted parentheses.
+fn open_invocation(
+    tokens: &[preprocess::token::PpToken],
+    macros: &HashMap<String, MacroDef>,
+) -> bool {
+    use preprocess::token::PpTokenKind as Kind;
+    let mut closers = 0;
+    let mut open = false;
+    for t in tokens.iter().rev() {
+        match &t.kind {
+            Kind::Whitespace(_) | Kind::Newline(_) => continue,
+            Kind::Ident(name) if open && macros.contains_key(name) => return true,
+            Kind::Punct(p) if p == ")" => closers += 1,
+            Kind::Punct(p) if p == "(" => {
+                open = closers == 0;
+                if !open {
+                    closers -= 1;
+                }
+                continue;
+            }
+            _ => (),
+        }
+        open = false;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_source(
     pending: &mut Option<PendingSource>,
+    conditional: bool,
     out: &mut String,
     macros: &mut HashMap<String, MacroDef>,
     context: &mut InternalPreprocessContext<'_>,
@@ -4790,8 +4593,15 @@ pub fn flush_pending_source(
         return Ok(());
     }
 
-    let tokens = preprocess::lexer::lex(&pending_source.text)
-        .map_err(|err| pp_location(&pending_source.logical_file, pending_source.start_line, err))?;
+    let tokens =
+        preprocess::lexer::lex_for_language(&pending_source.text, context.assembly.is_some())
+            .map_err(|err| {
+                pp_location(&pending_source.logical_file, pending_source.start_line, err)
+            })?;
+    if conditional && open_invocation(&tokens, macros) {
+        *pending = Some(pending_source);
+        return Ok(());
+    }
     let token_macros = context
         .token_macro_table(macros)
         .map_err(|err| pp_location(&pending_source.logical_file, pending_source.start_line, err))?;
@@ -4830,6 +4640,20 @@ pub fn flush_pending_source(
     check_poisoned_line(&expanded, context)
         .map_err(|err| pp_location(&pending_source.logical_file, pending_source.start_line, err))?;
     if !expanded.trim().is_empty() {
+        // Directives, inactive branches and leading blank lines do not
+        // appear in pending source. Re-anchor each emitted block to the
+        // line used by __LINE__ and by preprocessor diagnostics.
+        if context.line_markers {
+            let mut marker = String::new();
+            push_line_marker(
+                &mut marker,
+                pending_source.start_line,
+                &pending_source.logical_file,
+            );
+            if !out.ends_with(&marker) {
+                out.push_str(&marker);
+            }
+        }
         out.push_str(&expanded);
         if !expanded.ends_with('\n') {
             out.push('\n');
@@ -5241,6 +5065,35 @@ fn macos_deployment_target_macro() -> String {
     "140000".to_string()
 }
 
+/// Differences from the LP64 predefines shared by both preprocessing modes.
+/// On i386, int64_t and intmax_t require long long even though int and long
+/// have the same representation.
+pub(super) fn ilp32_macros() -> Vec<(String, &'static str)> {
+    let mut macros = Vec::new();
+    for name in ["POINTER", "LONG", "SIZE_T", "PTRDIFF_T"] {
+        macros.push((format!("__SIZEOF_{name}__"), "4"));
+    }
+    for name in ["POINTER", "LONG", "INTPTR", "PTRDIFF", "SIZE", "UINTPTR"] {
+        macros.push((format!("__{name}_WIDTH__"), "32"));
+    }
+    macros.push(("__LONG_MAX__".into(), "2147483647L"));
+    for name in ["INTPTR", "PTRDIFF", "INT_FAST16", "INT_FAST32"] {
+        macros.push((format!("__{name}_TYPE__"), "int"));
+        macros.push((format!("__{name}_MAX__"), "2147483647"));
+    }
+    for name in ["UINTPTR", "SIZE", "UINT_FAST16", "UINT_FAST32"] {
+        macros.push((format!("__{name}_TYPE__"), "unsigned int"));
+        macros.push((format!("__{name}_MAX__"), "4294967295U"));
+    }
+    for name in ["INT64", "INT_LEAST64", "INT_FAST64", "INTMAX"] {
+        macros.push((format!("__{name}_TYPE__"), "long long"));
+        macros.push((format!("__U{name}_TYPE__"), "unsigned long long"));
+        macros.push((format!("__{name}_MAX__"), "9223372036854775807LL"));
+        macros.push((format!("__U{name}_MAX__"), "18446744073709551615ULL"));
+    }
+    macros
+}
+
 pub fn seed_extended_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
     let apple = target.os == TargetOs::MacOs;
     let aarch64 = target.arch == Arch::AArch64;
@@ -5357,12 +5210,18 @@ pub fn seed_extended_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
             );
         }
     }
-    define_builtin_macro(macros, "__POINTER_WIDTH__", "64");
+    define_builtin_macro(
+        macros,
+        "__POINTER_WIDTH__",
+        if target.arch.is_ilp32() { "32" } else { "64" },
+    );
     define_builtin_macro(macros, "__WCHAR_WIDTH__", "32");
     define_builtin_macro(macros, "__WINT_WIDTH__", "32");
     define_builtin_macro(macros, "__SIG_ATOMIC_WIDTH__", "32");
     define_builtin_macro(macros, "__SIG_ATOMIC_MAX__", "2147483647");
-    define_builtin_macro(macros, "__SIZEOF_INT128__", "16");
+    if !target.arch.is_ilp32() {
+        define_builtin_macro(macros, "__SIZEOF_INT128__", "16");
+    }
     define_builtin_macro(macros, "__CHAR16_TYPE__", "unsigned short");
     define_builtin_macro(macros, "__CHAR32_TYPE__", "unsigned int");
     define_builtin_macro(
@@ -5460,6 +5319,8 @@ pub fn apply_language_standard(
             std_name = Some("c90".to_string());
         } else if text == "-ffreestanding" {
             define_builtin_macro(macros, "__STDC_HOSTED__", "0");
+        } else if text == "-fhosted" {
+            define_builtin_macro(macros, "__STDC_HOSTED__", "1");
         } else if text == "-fgnu89-inline" {
             gnu89_inline = Some(true);
         } else if text == "-fno-gnu89-inline" {
@@ -5502,6 +5363,45 @@ pub fn apply_language_standard(
     }
 }
 
+fn apply_codegen_flags(
+    macros: &mut HashMap<String, MacroDef>,
+    target: &Target,
+    flags: &[OsString],
+) {
+    let flags = || flags.iter().rev().filter_map(|s| s.to_str());
+    if let Some(flag) = flags().find(|s| super::pic_flag(s).is_some()) {
+        if super::pic_flag(flag) == Some(true) {
+            let level = if flag.starts_with("-fP") { "2" } else { "1" };
+            for name in ["__PIC__", "__pic__"] {
+                define_builtin_macro(macros, name, level);
+            }
+            if flag.eq_ignore_ascii_case("-fpie") {
+                for name in ["__PIE__", "__pie__"] {
+                    define_builtin_macro(macros, name, level);
+                }
+            }
+        }
+    }
+    let general_only = flags().any(|s| s == "-mgeneral-regs-only");
+    if target.arch == Arch::Riscv64 {
+        let abi = flags().find(|s| s.starts_with("-mabi="));
+        if general_only || abi == Some("-mabi=lp64") {
+            macros.remove("__riscv_flen");
+            macros.remove("__riscv_float_abi_double");
+            define_builtin_macro(macros, "__riscv_float_abi_soft", "1");
+        }
+    } else if general_only && target.arch == Arch::AArch64 {
+        for name in [
+            "__ARM_FP",
+            "__ARM_FEATURE_FMA",
+            "__ARM_FEATURE_NUMERIC_MAXMIN",
+            "__ARM_FEATURE_DIRECTED_ROUNDING",
+        ] {
+            macros.remove(name);
+        }
+    }
+}
+
 /// Mirror the optimization macros normally supplied by the external driver.
 fn apply_optimization_flags(macros: &mut HashMap<String, MacroDef>, flags: &[OsString]) {
     define_builtin_macro(macros, "__FINITE_MATH_ONLY__", "0");
@@ -5536,6 +5436,8 @@ fn apply_optimization_flags(macros: &mut HashMap<String, MacroDef>, flags: &[OsS
 
 pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, target: &Target) {
     define_builtin_macro(macros, "__RNQCC__", "1");
+    // Headers distributed with Clang also test this operator in text mode.
+    define_builtin_function_macro(macros, "__building_module", &["name"], "0");
     define_builtin_macro(macros, "__STDC__", "1");
     define_builtin_macro(macros, "__STDC_HOSTED__", "1");
     define_builtin_macro(macros, "__STDC_VERSION__", "201710L");
@@ -5813,10 +5715,42 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
     define_builtin_macro(macros, "__GNUC_PATCHLEVEL__", "1");
     define_builtin_macro(macros, "__VERSION__", "\"rnqcc\"");
 
-    if target.arch == Arch::AArch64 && target.os == TargetOs::Linux {
+    if target.unsigned_char() {
         define_builtin_macro(macros, "__CHAR_UNSIGNED__", "1");
     }
     match target.arch {
+        Arch::I386 | Arch::Code16 => {
+            macros.remove("__LP64__");
+            macros.remove("_LP64");
+            for (name, value) in ilp32_macros() {
+                define_builtin_macro(macros, &name, value);
+            }
+            for name in ["__INT64_C", "__INTMAX_C"] {
+                define_builtin_function_macro(macros, name, &["c"], "c ## LL");
+            }
+            for name in ["__UINT64_C", "__UINTMAX_C"] {
+                define_builtin_function_macro(macros, name, &["c"], "c ## ULL");
+            }
+            define_builtin_macro(macros, "__i386__", "1");
+            define_builtin_macro(macros, "_ILP32", "1");
+            define_builtin_macro(macros, "__ILP32__", "1");
+        }
+        Arch::Riscv64 => {
+            define_builtin_macro(macros, "__riscv", "1");
+            define_builtin_macro(macros, "__riscv_xlen", "64");
+            // The RISC-V target machine uses LLVM's medium (medany) model.
+            define_builtin_macro(macros, "__riscv_cmodel_medany", "1");
+            define_builtin_macro(macros, "__riscv_flen", "64");
+            for name in [
+                "__riscv_float_abi_double",
+                "__riscv_mul",
+                "__riscv_div",
+                "__riscv_atomic",
+                "__riscv_compressed",
+            ] {
+                define_builtin_macro(macros, name, "1");
+            }
+        }
         Arch::X86_64 => {
             define_builtin_macro(macros, "__x86_64__", "1");
             define_builtin_macro(macros, "__amd64__", "1");
@@ -5901,6 +5835,8 @@ pub fn push_existing_include_dir(dirs: &mut Vec<PathBuf>, path: PathBuf) {
 
 pub fn linux_gcc_include_triples(target: &Target) -> &'static [&'static str] {
     match target.arch {
+        Arch::I386 | Arch::Code16 => &["i386-linux-gnu", "i686-linux-gnu"],
+        Arch::Riscv64 => &["riscv64-linux-gnu"],
         Arch::X86_64 => &["x86_64-linux-gnu", "x86_64-pc-linux-gnu"],
         Arch::AArch64 => &["aarch64-linux-gnu", "aarch64-unknown-linux-gnu"],
     }
@@ -5959,7 +5895,7 @@ pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Ve
                 .then(|| std::env::var_os("SDKROOT").map(PathBuf::from))
                 .flatten()
         })
-        .filter(|root| root.join("usr/include").is_dir());
+        .filter(|root| sysroot.is_some() || root.join("usr/include").is_dir());
     for var in ["CPATH", "C_INCLUDE_PATH"] {
         if let Some(paths) = std::env::var_os(var) {
             for path in std::env::split_paths(&paths) {
@@ -5972,12 +5908,16 @@ pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Ve
         push_existing_include_dir(&mut dirs, root.join("usr/local/include"));
         if target.os == TargetOs::Linux {
             let multiarch = match target.arch {
+                Arch::I386 | Arch::Code16 => "usr/include/i386-linux-gnu",
+                Arch::Riscv64 => "usr/include/riscv64-linux-gnu",
                 Arch::X86_64 => "usr/include/x86_64-linux-gnu",
                 Arch::AArch64 => "usr/include/aarch64-linux-gnu",
             };
             push_existing_include_dir(&mut dirs, root.join(multiarch));
         }
         push_existing_include_dir(&mut dirs, root.join("usr/include"));
+        // Cross toolchain sysroots can be rooted at the triplet prefix.
+        push_existing_include_dir(&mut dirs, root.join("include"));
         return dirs;
     }
 
@@ -5986,6 +5926,14 @@ pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Ve
             push_linux_gcc_include_dirs(&mut dirs, target);
             push_existing_include_dir(&mut dirs, PathBuf::from("/usr/local/include"));
             match target.arch {
+                Arch::I386 | Arch::Code16 => push_existing_include_dir(
+                    &mut dirs,
+                    PathBuf::from("/usr/include/i386-linux-gnu"),
+                ),
+                Arch::Riscv64 => push_existing_include_dir(
+                    &mut dirs,
+                    PathBuf::from("/usr/include/riscv64-linux-gnu"),
+                ),
                 Arch::X86_64 => push_existing_include_dir(
                     &mut dirs,
                     PathBuf::from("/usr/include/x86_64-linux-gnu"),
@@ -6010,6 +5958,37 @@ pub fn default_system_include_dirs(target: &Target, sysroot: Option<&str>) -> Ve
     dirs
 }
 
+// Cache only a single #ifndef wrapping the complete file. The guard
+// may be undefined between visits. A trailing declaration, an alternate
+// top-level arm or a complex expression disqualifies this shortcut.
+fn whole_file_guard(source: &str) -> Option<&str> {
+    let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty());
+    let first = trim_preprocessor_prefix(lines.next()?)?;
+    let rest = first.strip_prefix("ifndef")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let guard = rest.trim();
+    if !is_ident_start(guard.chars().next()?) || !guard.chars().all(is_ident_continue) {
+        return None;
+    }
+    let mut depth = 1;
+    for line in lines.by_ref() {
+        match raw_directive_name(line) {
+            Some("if" | "ifdef" | "ifndef") => depth += 1,
+            Some("endif") => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Some("elif" | "elifdef" | "elifndef" | "else") if depth == 1 => return None,
+            _ => (),
+        }
+    }
+    (depth == 0 && lines.next().is_none()).then_some(guard)
+}
+
 pub fn internal_preprocess_source(
     src: &Path,
     search_origin: Option<&Path>,
@@ -6018,27 +5997,42 @@ pub fn internal_preprocess_source(
     state: &mut PreprocessorState,
 ) -> Result<String, String> {
     let canonical = canonical_path(src);
-    if context.once_files.contains(&canonical) {
+    if context.once_files.contains(&canonical)
+        || context
+            .header_guards
+            .get(&canonical)
+            .is_some_and(|g| macros.contains_key(g))
+    {
         return Ok(String::new());
     }
     let source_bytes =
         std::fs::read(src).map_err(|err| format!("could not read {}: {}", src.display(), err))?;
     let source_byte_len = source_bytes.len();
     let source = compile::decode_c_source_bytes(&source_bytes);
-    let source = strip_comments(&splice_continued_lines(
-        &preprocess::lexer::replace_trigraphs(&source),
-    ))?;
-    if context.include_stack.contains(&canonical) {
-        if inactive_recursive_include_guard(&source, macros) {
-            return Ok(String::new());
-        }
-        return Err(recursive_include_error(
-            src,
-            &canonical,
-            context.include_stack,
-        ));
+    let (source, physical_lines) =
+        splice_with_line_counts(&preprocess::lexer::replace_trigraphs(&source));
+    let source = if context.assembly.is_some_and(|arch| arch != Arch::AArch64) {
+        preprocess::prefix::strip_comments_with_hash(&source, true)?
+    } else {
+        strip_comments(&source)?
+    };
+    if let Some(name) = whole_file_guard(&source) {
+        context
+            .header_guards
+            .insert(canonical.clone(), name.to_string());
     }
-    if context.include_stack.len() >= MAX_INCLUDE_DEPTH {
+    // Each inclusion sees the current macros and include level. It may
+    // intentionally emit a different arm of an #if, even while an earlier
+    // inclusion of the same header is active (e.g. multi-pass trace headers).
+    // Count nested includes, excluding the top-level translation unit.
+    if context.include_stack.len() > MAX_INCLUDE_DEPTH {
+        if context.include_stack.contains(&canonical) {
+            return Err(recursive_include_error(
+                src,
+                &canonical,
+                context.include_stack,
+            ));
+        }
         return Err(include_depth_error(src, context.include_stack));
     }
     context.include_stack.push(canonical.clone());
@@ -6069,16 +6063,19 @@ pub fn internal_preprocess_source(
     if context.line_markers && !context.suppress_preprocessed_output {
         push_line_marker(&mut out, 1, &logical_file);
     }
-    for line in source.lines() {
+    for (line, count) in source.lines().zip(physical_lines) {
         let current_line_number = next_logical_line;
-        next_logical_line = next_logical_line.saturating_add(1);
+        next_logical_line = next_logical_line.saturating_add(count);
         let trimmed = line.trim_start();
         if starts_preprocessor_directive(trimmed) {
             if let Some(stats) = context.stats_mut() {
                 stats.directives += 1;
             }
+            let conditional =
+                raw_directive_name(trimmed).is_some_and(is_conditional_control_directive);
             flush_pending_source(
                 &mut pending_source,
+                conditional || !conditionals_active(&conditionals),
                 &mut out,
                 macros,
                 context,
@@ -6086,12 +6083,36 @@ pub fn internal_preprocess_source(
                 include_level,
                 state,
             )?;
-            if !conditionals_active(&conditionals)
-                && !raw_directive_name(trimmed).is_some_and(is_conditional_control_directive)
+            if let Some(block) = &mut pending_source {
+                block.text.extend(std::iter::repeat_n('\n', count));
+            }
+            if !conditionals_active(&conditionals) && !conditional {
+                continue;
+            }
+            // Hash comments at the start of an assembly line can contain
+            // unpaired punctuation that the C lexer would reject.
+            if context.assembly.is_some()
+                && !conditional
+                && !matches!(
+                    raw_directive_name(trimmed),
+                    Some(
+                        "include"
+                            | "include_next"
+                            | "import"
+                            | "embed"
+                            | "define"
+                            | "undef"
+                            | "line"
+                            | "pragma"
+                            | "error"
+                            | "warning"
+                            | "ident"
+                    )
+                )
             {
                 continue;
             }
-            let tokens = preprocess::lexer::lex(line)
+            let tokens = preprocess::lexer::lex_for_language(line, context.assembly.is_some())
                 .map_err(pp_error_at(&logical_file, current_line_number))?;
             if let Some(directive) = preprocess::directive::parse_directive_tokens(&tokens)
                 .map_err(pp_error_at(&logical_file, current_line_number))?
@@ -6292,7 +6313,12 @@ pub fn internal_preprocess_source(
                             context.include_paths,
                             include_next,
                         ) else {
-                            if !include_next {
+                            // libc limits.h delegates the actual C limits to
+                            // the compiler's header via #include_next. A cross
+                            // sysroot need not contain another compiler.
+                            let compiler_limits = context.include_paths.use_standard_system
+                                && matches!(&spec, IncludeSpec::Angled(name) if name == "limits.h");
+                            if !include_next || compiler_limits {
                                 if let Some(name) = virtual_compat_header_name(&spec) {
                                     emit_virtual_include(
                                         &mut out,
@@ -6516,6 +6542,8 @@ pub fn internal_preprocess_source(
                         continue;
                     }
                     Directive::Ident => continue,
+                    // A line beginning with # can also be an assembler comment.
+                    Directive::Unknown { .. } if context.assembly.is_some() => continue,
                     Directive::Unknown { name, .. } => {
                         return Err(pp_location(
                             &logical_file,
@@ -6527,6 +6555,9 @@ pub fn internal_preprocess_source(
             }
         }
         if !conditionals_active(&conditionals) {
+            if let Some(block) = &mut pending_source {
+                block.text.extend(std::iter::repeat_n('\n', count));
+            }
             continue;
         }
         if pending_source.is_none() {
@@ -6541,11 +6572,12 @@ pub fn internal_preprocess_source(
         }
         if let Some(pending) = pending_source.as_mut() {
             pending.text.push_str(line);
-            pending.text.push('\n');
+            pending.text.extend(std::iter::repeat_n('\n', count));
         }
     }
     flush_pending_source(
         &mut pending_source,
+        false,
         &mut out,
         macros,
         context,
@@ -6624,6 +6656,7 @@ pub fn apply_cli_macros(
 }
 
 pub struct InternalPreprocessInvocation<'a> {
+    assembly: bool,
     src: &'a str,
     from_stdin: bool,
     output: &'a str,
@@ -6657,6 +6690,14 @@ pub fn internal_preprocess(
     }
     apply_language_standard(&mut macros, invocation.std_flags);
     apply_optimization_flags(&mut macros, invocation.std_flags);
+    apply_codegen_flags(&mut macros, invocation.target, invocation.std_flags);
+    match char_signedness(invocation.std_flags) {
+        Some(true) => define_builtin_macro(&mut macros, "__CHAR_UNSIGNED__", "1"),
+        Some(false) => {
+            macros.remove("__CHAR_UNSIGNED__");
+        }
+        None => {}
+    }
     if short_wchar_enabled(invocation.std_flags) {
         for (name, value) in [
             ("__WCHAR_TYPE__", "unsigned short"),
@@ -6671,6 +6712,9 @@ pub fn internal_preprocess(
             define_builtin_macro(&mut macros, "__ARM_SIZEOF_WCHAR_T", "2");
         }
     }
+    if invocation.assembly {
+        define_builtin_macro(&mut macros, "__ASSEMBLER__", "1");
+    }
     apply_cli_macros(&mut macros, invocation.cli_macros)?;
     let mut include_stack = Vec::new();
     let mut once_files = HashSet::new();
@@ -6684,6 +6728,17 @@ pub fn internal_preprocess(
     } else {
         invocation.src.to_string()
     });
+    for flag in invocation.std_flags.iter().filter_map(|arg| arg.to_str()) {
+        if let Some(mapping) = flag
+            .strip_prefix("-fmacro-prefix-map=")
+            .or_else(|| flag.strip_prefix("-ffile-prefix-map="))
+        {
+            let (from, to) = mapping
+                .split_once('=')
+                .ok_or_else(|| format!("expected old=new in {flag}"))?;
+            state.prefix_maps.push((from.into(), to.into()));
+        }
+    }
     let mut effective_include_paths = invocation.include_paths.clone();
     effective_include_paths.append_system_defaults(invocation.target, invocation.sysroot);
     if invocation.target.arch == Arch::AArch64 && effective_include_paths.use_standard_system {
@@ -6694,11 +6749,13 @@ pub fn internal_preprocess(
     let mut dependencies = Vec::new();
     let mut stats = InternalCppStats::enabled_from_env().then(InternalCppStats::default);
     let mut context = InternalPreprocessContext {
+        assembly: invocation.assembly.then_some(invocation.target.arch),
         stdin_root: invocation
             .from_stdin
             .then(|| canonical_path(Path::new(invocation.src))),
         include_stack: &mut include_stack,
         once_files: &mut once_files,
+        header_guards: HashMap::new(),
         system_header_files: &mut system_header_files,
         poisoned_identifiers: &mut poisoned_identifiers,
         saved_macros: &mut saved_macros,
@@ -6896,7 +6953,8 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
     } else {
         invocation.src.to_string()
     };
-    if extension(&actual_src) == "i" {
+    let assembly = invocation.language == Some("assembler-with-cpp");
+    if !assembly && extension(&actual_src) == "i" {
         return Ok(PreprocessedSource {
             path: actual_src,
             generated: false,
@@ -6904,12 +6962,18 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
         });
     }
     let output = if invocation.keep_temps {
-        replace_extension(&actual_src, "i")
+        // .s and .S can be the same file on a case-insensitive filesystem.
+        replace_extension(&actual_src, if assembly { "rnqcc.s" } else { "i" })
     } else {
-        temp_path_for(&actual_src, invocation.index, "i")?
+        temp_path_for(
+            &actual_src,
+            invocation.index,
+            if assembly { "s" } else { "i" },
+        )?
     };
     let preprocessing_result: Result<Vec<PathBuf>, String> = if invocation.internal_cpp {
         internal_preprocess(InternalPreprocessInvocation {
+            assembly,
             src: &actual_src,
             from_stdin: invocation.src == "-",
             output: &output,
@@ -6975,6 +7039,13 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
             }
             // A non-x86 host preprocessor rejects the x86 kernel code model.
             for arg in invocation.extra_preprocessor_args {
+                if arg == "-fintegrated-as" || arg == "-fno-integrated-as" {
+                    continue;
+                }
+                if invocation.target.arch.uses_llvm() && arg.to_string_lossy().starts_with("-m") {
+                    // The system preprocessor can target a different machine.
+                    continue;
+                }
                 if invocation.target.arch == Arch::X86_64 && arg == "-mcmodel=kernel" {
                     args.push(OsString::from("-U__code_model_small__"));
                     args.push(OsString::from("-D__code_model_kernel__=1"));
@@ -7018,8 +7089,8 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
             if invocation.trace_includes {
                 args.push(OsString::from("-H"));
             }
-            if invocation.language == Some("c") {
-                args.extend([OsString::from("-x"), OsString::from("c")]);
+            if let Some(lang @ ("c" | "assembler-with-cpp")) = invocation.language {
+                args.extend([OsString::from("-x"), OsString::from(lang)]);
             }
             args.extend([
                 OsString::from(if invocation.src == "-" {
@@ -7249,9 +7320,11 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            assembly: None,
             stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
+            header_guards: HashMap::new(),
             system_header_files: &mut system_header_files,
             poisoned_identifiers: &mut poisoned_identifiers,
             saved_macros: &mut saved_macros,
@@ -7366,9 +7439,11 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            assembly: None,
             stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
+            header_guards: HashMap::new(),
             system_header_files: &mut system_header_files,
             poisoned_identifiers: &mut poisoned_identifiers,
             saved_macros: &mut saved_macros,
@@ -7405,9 +7480,11 @@ mod tests {
         let mut dependencies = Vec::new();
         let include_paths = IncludePaths::default();
         let mut context = InternalPreprocessContext {
+            assembly: None,
             stdin_root: None,
             include_stack: &mut include_stack,
             once_files: &mut once_files,
+            header_guards: HashMap::new(),
             system_header_files: &mut system_header_files,
             poisoned_identifiers: &mut poisoned_identifiers,
             saved_macros: &mut saved_macros,

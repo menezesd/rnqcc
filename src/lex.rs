@@ -1,6 +1,6 @@
 use crate::types::{
     universal_character_escape_error, universal_character_name_error,
-    validate_universal_character_value, Arch, SymbolAttribute, Token,
+    validate_universal_character_value, Arch, FixedPointer, SymbolAttribute, Token,
 };
 use std::collections::VecDeque;
 
@@ -408,6 +408,13 @@ impl Lexer {
         let tokens = names.iter().filter_map(|name| match name.as_str() {
             "constructor" => Some(Token::AttributeInitFunction(false)),
             "destructor" => Some(Token::AttributeInitFunction(true)),
+            "visibility" => {
+                let name = Self::parse_symbol_target(text, "visibility")?;
+                let visibility = crate::types::ElfVisibility::parse(&name)?;
+                Some(Token::AttributeSymbol(SymbolAttribute::Visibility(
+                    visibility,
+                )))
+            }
             "section" => {
                 let section = Self::parse_symbol_target(text, "section")?;
                 (!section.is_empty()
@@ -417,6 +424,7 @@ impl Lexer {
                 .then_some(Token::AttributeSymbol(SymbolAttribute::Section(section)))
             }
             "error" => Some(Token::AttributeSymbol(SymbolAttribute::Error)),
+            "noinline" => Some(Token::AttributeSymbol(SymbolAttribute::NoInline)),
             "weak" => Some(Token::AttributeSymbol(SymbolAttribute::Weak)),
             "used" | "retain" => Some(Token::AttributeSymbol(SymbolAttribute::Used)),
             "gnu_inline" => Some(Token::AttributeGnuInline),
@@ -540,14 +548,18 @@ impl Lexer {
         None
     }
 
-    fn parse_vector_size_attribute(text: &str) -> Option<String> {
+    fn parse_vector_size_attribute(text: &str) -> Option<Token> {
         let chars: Vec<char> = text.chars().collect();
         let mut pos = 0;
         while pos < chars.len() {
             if let Some(name) = Self::read_attribute_identifier(&chars, &mut pos) {
-                if !matches!(name.as_str(), "vector_size" | "__vector_size__") {
-                    continue;
-                }
+                let attr = match name.trim_matches('_') {
+                    "vector_size" => Token::AttributeVectorSize,
+                    "neon_vector_type" | "neon_polyvector_type" | "ext_vector_type" => {
+                        Token::AttributeVectorLanes
+                    }
+                    _ => continue,
+                };
                 while pos < chars.len() && chars[pos].is_whitespace() {
                     pos += 1;
                 }
@@ -564,7 +576,7 @@ impl Lexer {
                             depth -= 1;
                             if depth == 0 {
                                 let expr: String = chars[expr_start..pos].iter().collect();
-                                return Some(expr.trim().to_string());
+                                return Some(attr(expr.trim().to_string()));
                             }
                         }
                         _ => {}
@@ -810,7 +822,7 @@ impl Lexer {
             return Ok(if suffixes.imaginary {
                 Token::ImaginaryDoubleLiteral(value)
             } else if suffixes.long_double {
-                Token::LongDoubleLiteral(value)
+                Token::LongDoubleLiteral(num_str)
             } else if suffixes.ordinary_float {
                 let rounded = num_str
                     .parse::<f32>()
@@ -919,7 +931,7 @@ impl Lexer {
                 return Ok(if suffixes.imaginary {
                     Token::ImaginaryDoubleLiteral(rounded64()?)
                 } else if suffixes.long_double {
-                    Token::LongDoubleLiteral(rounded64()?)
+                    Token::LongDoubleLiteral(spelling.replace('\'', ""))
                 } else if suffixes.ordinary_float {
                     let rounded = parse_hex_float_bits(&spelling, 23, 8, 127)
                         .map(|bits| f32::from_bits(bits as u32))
@@ -1058,7 +1070,7 @@ impl Lexer {
             return Ok(if suffixes.imaginary {
                 Token::ImaginaryDoubleLiteral(value)
             } else if suffixes.long_double {
-                Token::LongDoubleLiteral(value)
+                Token::LongDoubleLiteral(num_str)
             } else if suffixes.ordinary_float {
                 let rounded = num_str
                     .parse::<f32>()
@@ -1078,8 +1090,9 @@ impl Lexer {
         }
 
         // Check for suffixes: u/U, l/L, ll/LL, ul/UL, ull/ULL, lu/LU, llu/LLU.
-        // rnqcc models both long and long long as the same 64-bit type.
+        // On ILP32 only a double L suffix forces the 64-bit storage type.
         let mut is_long = false;
+        let mut long_long = false;
         let mut is_unsigned = false;
         loop {
             match self.peek() {
@@ -1087,6 +1100,7 @@ impl Lexer {
                     self.advance();
                     if matches!(self.peek(), Some('L' | 'l')) {
                         self.advance();
+                        long_long = true;
                     }
                     is_long = true;
                 }
@@ -1128,6 +1142,7 @@ impl Lexer {
         if has_imaginary_suffix && unsigned_value <= i64::MAX as u128 {
             return Ok(Token::ImaginaryIntLiteral(unsigned_value as i64));
         }
+        let is_long = is_long && (long_long || crate::target::pointer_size() == 8);
         let value64 = unsigned_value as u64 as i64;
         if is_unsigned {
             if unsigned_value <= u32::MAX as u128 && !is_long {
@@ -1496,13 +1511,29 @@ impl Lexer {
                         return Ok(first);
                     }
                     if !self.at_statement_start && !asm_volatile {
-                        match text.trim() {
-                            "\"sp\"" => return Ok(Token::AsmStackPointer(Arch::AArch64)),
-                            "\"rsp\"" => return Ok(Token::AsmStackPointer(Arch::X86_64)),
+                        match text.trim().as_bytes() {
+                            [b'"', b'x' | b'w', n @ b'0'..=b'8', b'"'] => {
+                                return Ok(Token::AsmArgumentRegister(
+                                    Arch::AArch64,
+                                    char::from(*n),
+                                ))
+                            }
+                            [b'"', b'a', n @ b'0'..=b'7', b'"'] => {
+                                return Ok(Token::AsmArgumentRegister(
+                                    Arch::Riscv64,
+                                    char::from(*n),
+                                ))
+                            }
+                            b"\"tp\"" => return Ok(Token::AsmRiscvPointer(FixedPointer::Thread)),
+                            b"\"gp\"" => return Ok(Token::AsmRiscvPointer(FixedPointer::Global)),
+                            b"\"sp\"" => return Ok(Token::AsmStackPointer(Arch::AArch64)),
+                            b"\"esp\"" => return Ok(Token::AsmStackPointer(Arch::I386)),
+                            b"\"rsp\"" => return Ok(Token::AsmStackPointer(Arch::X86_64)),
                             _ => {}
                         }
                     }
-                    if nonempty_template && (extended || asm_volatile || self.at_statement_start) {
+                    if extended || (nonempty_template && (asm_volatile || self.at_statement_start))
+                    {
                         // Re-lex the parenthesized operands as ordinary tokens.
                         self.pos = open_paren;
                         return Ok(Token::AsmStatement {
@@ -1560,10 +1591,9 @@ impl Lexer {
                     Self::contains_reverse_scalar_storage_order_attribute(&text);
                 if let Some(vector_size) = vector_size.clone() {
                     if alignment.is_some() || packed || noreturn || no_instrument_function {
-                        self.pending_tokens
-                            .push_back(Token::AttributeVectorSize(vector_size));
+                        self.pending_tokens.push_back(vector_size);
                     } else {
-                        return Ok(Token::AttributeVectorSize(vector_size));
+                        return Ok(vector_size);
                     }
                 }
                 if let Some(alignment) = alignment {
@@ -2387,9 +2417,15 @@ mod tests {
         let tokens = lex(
             "extern int renamed(void) asm(\"_renamed\"); void f(void) { asm(\"\" ::: \"memory\"); }",
         )?;
-        assert!(!tokens
-            .iter()
-            .any(|token| matches!(token, Token::AsmStatement { .. })));
+        // The declaration renames a symbol. Only the memory barrier is
+        // a statement, even though it emits no instruction bytes.
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|token| matches!(token, Token::AsmStatement { .. }))
+                .count(),
+            1
+        );
         Ok(())
     }
 
@@ -2414,7 +2450,7 @@ mod tests {
         let tokens = lex("double x = 0.0; double y = 09.5; long double z = 7.125L;")?;
         assert!(tokens.contains(&Token::DoubleLiteral(0.0)));
         assert!(tokens.contains(&Token::DoubleLiteral(9.5)));
-        assert!(tokens.contains(&Token::LongDoubleLiteral(7.125)));
+        assert!(tokens.contains(&Token::LongDoubleLiteral("7.125".into())));
         Ok(())
     }
 
@@ -2423,7 +2459,7 @@ mod tests {
         let tokens = lex("double x = 0x1p2; double y = 0x1.8p+1F; double z = 0x.8p-1L;")?;
         assert!(tokens.contains(&Token::DoubleLiteral(4.0)));
         assert!(tokens.contains(&Token::FloatLiteral(3.0)));
-        assert!(tokens.contains(&Token::LongDoubleLiteral(0.25)));
+        assert!(tokens.contains(&Token::LongDoubleLiteral("0x.8p-1".into())));
         Ok(())
     }
 

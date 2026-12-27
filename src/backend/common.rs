@@ -45,7 +45,12 @@ impl<'a> AliasedVars<'a> {
             TackyInstr::GetAddress {
                 src: TackyVal::Var(name),
                 ..
-            } => Some(name.as_str()),
+            }
+            // A representation read or write refers to the object's actual
+            // bytes even when the object has a scalar type. Allocate one
+            // memory home shared by those accesses and ordinary copies.
+            | TackyInstr::CopyFromOffset { src_name: name, .. }
+            | TackyInstr::CopyToOffset { dst_name: name, .. } => Some(name.as_str()),
             _ => None,
         });
         Self {
@@ -127,8 +132,16 @@ pub enum Reg {
     R13,
     R14,
     R15,
+    /// AAPCS64 nonvolatile x19-x28. x18 is reserved by the platform.
+    ArmSaved(u8),
     SP,
     BP,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsModel {
+    LocalExec,
+    Descriptor,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,11 +156,11 @@ pub enum AsmOperand {
     StackArg(i32),
     Data(String),
     /// Reference to a global defined in another translation unit. Needs
-    /// GOT-indirect access on macOS.
+    /// GOT-indirect access on Mach-O and position-independent ELF.
     ExternData(String),
     /// Register-indirect memory operand with displacement
     Indirect(Reg, i64),
-    TlsData(String, i32),
+    TlsData(String, i32, TlsModel),
     /// Indexed addressing: base_reg + index_reg * scale
     Indexed(Reg, Reg, i32),
 }
@@ -235,6 +248,7 @@ pub enum InlineAsmArg {
 
 #[derive(Debug, Clone)]
 pub struct InlineAsmInstr {
+    pub precise_clobbers: bool,
     pub template: String,
     pub args: Vec<InlineAsmArg>,
     pub names: Vec<Option<String>>,
@@ -250,6 +264,7 @@ pub struct InlineAsmInstr {
 
 #[derive(Debug, Clone)]
 pub enum AsmInstr {
+    SourceLine(crate::types::SourcePosition),
     InlineAsm(Box<InlineAsmInstr>),
     Mov(AsmType, AsmOperand, AsmOperand),
     Movsx(AsmType, AsmType, AsmOperand, AsmOperand), // (src_type, dst_type, src, dst) sign-extend
@@ -464,15 +479,26 @@ pub fn symbol_marker_directive(
     let (attribute, symbol) = SymbolAttribute::from_marker(name)?;
     let label = target.show_symbol(symbol);
     let directive = match (attribute, target.os, defined.contains(symbol)) {
+        (SymbolAttribute::Visibility(v), TargetOs::Linux, _) => {
+            if v == crate::types::ElfVisibility::Default {
+                return None;
+            }
+            return Some(format!("\t.{} {label}\n", v.name()));
+        }
+        (SymbolAttribute::Visibility(_), TargetOs::MacOs, _) => return None,
         (SymbolAttribute::Weak, TargetOs::Linux, _) => ".weak",
         (SymbolAttribute::Weak, TargetOs::MacOs, true) => ".weak_definition",
         (SymbolAttribute::Weak, TargetOs::MacOs, false) => ".weak_reference",
         (SymbolAttribute::Used, TargetOs::MacOs, true) => ".no_dead_strip",
         // ELF linkers only discard whole sections, and `used` does not promise
         // to survive that.
-        (SymbolAttribute::Error | SymbolAttribute::Used | SymbolAttribute::Section(_), ..) => {
-            return None
-        }
+        (
+            SymbolAttribute::Error
+            | SymbolAttribute::Used
+            | SymbolAttribute::Section(_)
+            | SymbolAttribute::NoInline,
+            ..,
+        ) => return None,
     };
     Some(format!("\t{directive} {label}\n"))
 }
@@ -650,16 +676,37 @@ pub fn lower_inline_asm(
 ) -> Result<(), String> {
     use crate::types::{TackyAsmOperandKind, TackyVal};
     let mut gp_free: Vec<Reg> = target.gp_pool.to_vec();
+    // AArch64 x8 is normally reserved for indirect results. Only admit it
+    // when a fixed register operand explicitly requests it.
+    if !target.is_x86
+        && asm.operands.iter().any(|operand| {
+            matches!(
+                operand.kind,
+                TackyAsmOperandKind::Reg {
+                    specific: Some('8')
+                }
+            )
+        })
+    {
+        gp_free.push(Reg::BX);
+    }
     let mut fp_free: Vec<XmmReg> = target.fp_pool.to_vec();
     let mut saved_clobbers: Vec<String> = Vec::new();
+    let mut writes = Vec::new();
     for clobber in &asm.clobbers {
         let name = clobber.trim().trim_start_matches('%');
         if matches!(name, "memory" | "cc" | "dirflag" | "fpsr" | "flags" | "") {
             continue;
         }
         match (target.clobber)(name)? {
-            ClobberedRegister::Gp(reg) => gp_free.retain(|free| *free != reg),
-            ClobberedRegister::Xmm(reg) => fp_free.retain(|free| *free != reg),
+            ClobberedRegister::Gp(reg) => {
+                gp_free.retain(|free| *free != reg);
+                writes.push(AsmOperand::Reg(reg));
+            }
+            ClobberedRegister::Xmm(reg) => {
+                fp_free.retain(|free| *free != reg);
+                writes.push(AsmOperand::Xmm(reg));
+            }
             ClobberedRegister::Saved(name) => {
                 if target.is_x86 {
                     gp_free.retain(|reg| {
@@ -689,6 +736,13 @@ pub fn lower_inline_asm(
             TackyAsmOperandKind::Reg { .. } | TackyAsmOperandKind::Fp
         ) {
             let ty = type_of(&operand.val)?;
+            if !target.is_x86
+                && ty == AsmType::LongDouble
+                && operand.kind == TackyAsmOperandKind::Fp
+            {
+                types[index] = Some(ty);
+                continue;
+            }
             if ty == AsmType::Octword || ty == AsmType::LongDouble {
                 return Err("inline asm operands wider than 64 bits are not supported".to_string());
             }
@@ -700,6 +754,7 @@ pub fn lower_inline_asm(
                     types[index] = Some(match ty {
                         AsmType::Quadword => AsmType::Double,
                         AsmType::Longword => AsmType::Float,
+                        AsmType::Word | AsmType::Byte if !target.is_x86 => ty,
                         _ => {
                             return Err("inline asm FP register operand must be 32 or 64 bits wide"
                                 .to_string())
@@ -726,6 +781,12 @@ pub fn lower_inline_asm(
         Ok(free.remove(0))
     };
     let specific_reg = |letter: char| -> Option<Reg> {
+        if !target.is_x86 {
+            return match (target.clobber)(&format!("x{letter}")).ok()? {
+                ClobberedRegister::Gp(reg) => Some(reg),
+                _ => None,
+            };
+        }
         Some(match letter {
             'a' => Reg::AX,
             'c' => Reg::CX,
@@ -852,7 +913,6 @@ pub fn lower_inline_asm(
         }
     };
     let mut reads = Vec::new();
-    let mut writes = Vec::new();
     for (index, operand) in asm.operands.iter().enumerate() {
         let output = index < asm.num_outputs;
         let arg = &args[index];
@@ -882,6 +942,7 @@ pub fn lower_inline_asm(
         .map(|operand| operand.name.clone())
         .collect();
     out.push(AsmInstr::InlineAsm(Box::new(InlineAsmInstr {
+        precise_clobbers: asm.precise_clobbers,
         template: asm.template.clone(),
         args: args.clone(),
         names,

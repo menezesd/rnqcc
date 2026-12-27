@@ -282,6 +282,8 @@ enum CseConversionKind {
     DoubleToFloat,
 }
 
+use super::alias::{Access, PointsTo};
+
 pub(super) fn common_subexpression_elimination(
     cfg: &mut crate::cfg::Cfg,
     types: &indexmap::IndexMap<String, CType>,
@@ -303,6 +305,7 @@ pub(super) fn common_subexpression_elimination(
     if repeated.is_empty() {
         return false;
     }
+    let origins = PointsTo::new(cfg, types, aliased_vars, static_vars);
     let mut block_out: Vec<AvailableExprs> = vec![HashMap::new(); cfg.blocks.len()];
 
     let mut worklist: VecDeque<usize> = (0..cfg.blocks.len()).collect();
@@ -317,6 +320,7 @@ pub(super) fn common_subexpression_elimination(
             aliased_vars,
             static_vars,
             &repeated,
+            &origins,
         );
         if block_out[block_id] != new_out {
             block_out[block_id] = new_out;
@@ -358,6 +362,7 @@ pub(super) fn common_subexpression_elimination(
                     aliased_vars,
                     static_vars,
                     &repeated,
+                    &origins,
                 );
                 rewritten.push(replacement);
                 changed = true;
@@ -369,6 +374,7 @@ pub(super) fn common_subexpression_elimination(
                     aliased_vars,
                     static_vars,
                     &repeated,
+                    &origins,
                 );
                 rewritten.push(instr);
             }
@@ -427,6 +433,7 @@ fn transfer_available_exprs(
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
     repeated: &HashSet<CseExprKey>,
+    origins: &PointsTo<'_>,
 ) -> AvailableExprs {
     for instr in instructions {
         transfer_available_expr_instr(
@@ -436,6 +443,7 @@ fn transfer_available_exprs(
             aliased_vars,
             static_vars,
             repeated,
+            origins,
         );
     }
     available
@@ -448,7 +456,47 @@ fn transfer_available_expr_instr(
     aliased_vars: &HashSet<String>,
     static_vars: &HashSet<String>,
     repeated: &HashSet<CseExprKey>,
+    origins: &PointsTo<'_>,
 ) {
+    if matches!(
+        instr,
+        TackyInstr::Store {
+            volatile: false,
+            ..
+        } | TackyInstr::CopyToOffset { .. }
+    ) {
+        // Holders and scalar operands already exclude static and escaped
+        // variables. Only an overlapping read or a direct redefinition dies.
+        if !available.is_empty() {
+            let write = origins.write(instr);
+            available.retain(|key, holder| {
+                if let TackyInstr::CopyToOffset { dst_name, .. } = instr {
+                    if holder == dst_name
+                        || (!matches!(key, CseExprKey::CopyFromOffset { .. })
+                            && cse_expr_uses_var(key, dst_name))
+                    {
+                        return false;
+                    }
+                }
+                let read = match key {
+                    CseExprKey::CopyFromOffset {
+                        src_name,
+                        offset,
+                        dst_type,
+                    } => Access::object(src_name, *offset, *dst_type),
+                    CseExprKey::Load {
+                        src_ptr: CseValKey::Var(p),
+                        dst_type,
+                    } => origins.indirect(p, *dst_type),
+                    CseExprKey::Load { .. } => None,
+                    _ => return true,
+                };
+                read.zip(write.as_ref())
+                    .is_some_and(|(read, write)| !read.may_overlap(write, static_vars))
+            });
+        }
+        return;
+    }
     if is_cse_barrier(instr) {
         available.clear();
     }
@@ -480,8 +528,8 @@ fn is_cse_barrier(instr: &TackyInstr) -> bool {
         instr,
         TackyInstr::FunCall { .. }
             | TackyInstr::InlineAsm(_)
-            | TackyInstr::Store { .. }
-            | TackyInstr::CopyToOffset { .. }
+            | TackyInstr::Store { volatile: true, .. }
+            | TackyInstr::Load { volatile: true, .. }
             | TackyInstr::CopyStruct { .. }
             | TackyInstr::AtomicFence
             | TackyInstr::AtomicFetch { .. }
@@ -598,7 +646,11 @@ fn cse_expr_key(
             dst_type,
         },
         TackyInstr::FrameAddress { .. } => CseExprKey::FrameAddress { dst_type },
-        TackyInstr::Load { src_ptr, .. } => CseExprKey::Load {
+        TackyInstr::Load {
+            src_ptr,
+            volatile: false,
+            ..
+        } => CseExprKey::Load {
             src_ptr: cse_val_key(src_ptr)?,
             dst_type,
         },

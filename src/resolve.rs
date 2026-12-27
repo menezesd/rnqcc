@@ -403,6 +403,7 @@ impl Resolver {
                     return_full_type: signature.return_full_type.clone(),
                     params: Vec::new(),
                     param_full_types: signature.param_full_types.clone(),
+                    volatile_params: Vec::new(),
                     deprecated_params: Vec::new(),
                     variadic: signature.variadic,
                     zero_fixed_variadic: false,
@@ -631,6 +632,10 @@ impl Resolver {
                 }
                 Exp::ImplicitFunctionCall(name, resolved_args)
             }
+            Exp::VaArg(ap, ft) => Exp::VaArg(
+                Box::new(self.resolve_exp(*ap)?),
+                self.resolve_struct_tags_in_ft(ft),
+            ),
             Exp::SizeOf(inner) => Exp::SizeOf(Box::new(self.resolve_exp(*inner)?)),
             Exp::SizeOfType(ct, ft) => Exp::SizeOfType(ct, self.resolve_struct_tags_in_ft(ft)),
             Exp::AlignOfType(ft) => Exp::AlignOfType(self.resolve_struct_tags_in_ft(ft)),
@@ -880,6 +885,7 @@ impl Resolver {
             alignment: vd.alignment,
             alias: vd.alias,
             cleanup,
+            volatile: vd.volatile,
         })
     }
 
@@ -889,6 +895,7 @@ impl Resolver {
 
         for item in block {
             let resolved_item = match item {
+                BlockItem::SourceLine(pos) => BlockItem::SourceLine(pos),
                 BlockItem::Declaration(Declaration::VarDecl(vd)) => {
                     BlockItem::Declaration(Declaration::VarDecl(self.resolve_var_decl(vd)?))
                 }
@@ -1112,6 +1119,7 @@ impl Resolver {
                     return_ptr_info: func.return_ptr_info,
                     return_full_type: resolved_rft,
                     params: resolved_params,
+                    volatile_params: func.volatile_params,
                     body: Some(resolved_body),
                     storage_class: func.storage_class,
                     param_full_types: resolved_pfts,
@@ -1306,7 +1314,8 @@ fn integer_constant_expression_type(exp: &Exp) -> Option<CType> {
         Exp::ULongConstant(_) => Some(CType::ULong),
         Exp::Int128Constant(_) => Some(CType::Int128),
         Exp::UInt128Constant(_) => Some(CType::UInt128),
-        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::ULong),
+        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::size_type()),
+        Exp::VaArg(_, ft) => Some(ft.to_ctype()),
         Exp::Cast(ctype, full, _) => Some(full.as_ref().map_or(*ctype, FullType::to_ctype)),
         Exp::Unary(UnaryOp::Negate | UnaryOp::Complement, inner) => {
             Some(integer_constant_expression_type(inner)?.promote())
@@ -1373,6 +1382,7 @@ fn expression_full_type_with_context(
                 Some(FullType::Scalar(*ctype))
             }
         }
+        Exp::VaArg(_, ft) => Some(ft.clone()),
         Exp::Cast(ctype, None, _) => Some(FullType::Scalar(*ctype)),
         Exp::Unary(UnaryOp::AddrOf, inner) => Some(FullType::Pointer(Box::new(
             expression_full_type_with_context(inner, var_full_types, struct_defs)?,
@@ -1530,9 +1540,10 @@ fn eval_integer_constant_value(exp: &Exp) -> Option<IntegerConstantValue> {
         Exp::ULongConstant(c) => Some(IntegerConstantValue::new(*c as u64 as i128, CType::ULong)),
         Exp::Int128Constant(c) => Some(IntegerConstantValue::new(*c, CType::Int128)),
         Exp::UInt128Constant(c) => Some(IntegerConstantValue::new(*c as i128, CType::UInt128)),
-        Exp::DoubleConstant(d) | Exp::LongDoubleConstant(d) => {
-            Some(IntegerConstantValue::new(*d as i128, CType::Long))
+        Exp::LongDoubleConstant(d) => {
+            Some(IntegerConstantValue::new(d.to_f64() as i128, CType::Long))
         }
+        Exp::DoubleConstant(d) => Some(IntegerConstantValue::new(*d as i128, CType::Long)),
         Exp::SizeOfType(_, ft) if !ft.contains_vla_placeholder() => Some(
             IntegerConstantValue::new(constant_type_size(ft)? as i128, CType::ULong),
         ),
@@ -1747,6 +1758,7 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                         alignment: vd.alignment,
                         alias: vd.alias,
                         cleanup: None,
+                        volatile: false,
                     })
                 }
                 Declaration::StructDecl(sd) => {

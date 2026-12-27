@@ -16,6 +16,7 @@ pub struct DumpOptions {
     pub tacky: bool,
     pub asm_ir: bool,
     pub source_comments: bool,
+    pub debug_info: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +24,7 @@ pub struct WarningOptions {
     pub enabled: bool,
     pub unreachable: bool,
     pub missing_return: bool,
+    pub uninitialized: bool,
     pub compare_distinct_pointer_types: bool,
     pub deprecated_declarations: bool,
     pub error: bool,
@@ -30,6 +32,10 @@ pub struct WarningOptions {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompatibilityOptions {
+    pub native_elf: bool,
+    pub visibility: ElfVisibility,
+    pub function_sections: bool,
+    pub data_sections: bool,
     pub permissive: bool,
     pub gnu_inline_mode: bool,
     pub no_builtin: bool,
@@ -37,6 +43,11 @@ pub struct CompatibilityOptions {
     pub general_regs_only: bool,
     pub kernel_code_model: bool,
     pub short_wchar: bool,
+    pub unsigned_char: Option<bool>,
+    pub regparm: u8,
+    pub pic: bool,
+    pub no_jump_tables: bool,
+    pub no_unwind_tables: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +67,7 @@ impl Default for WarningOptions {
             enabled: true,
             unreachable: true,
             missing_return: true,
+            uninitialized: false,
             compare_distinct_pointer_types: true,
             deprecated_declarations: true,
             error: false,
@@ -71,6 +83,7 @@ impl WarningOptions {
         match warning.kind {
             crate::diagnostic::WarningKind::UnreachableStatement { .. } => self.unreachable,
             crate::diagnostic::WarningKind::MissingReturn { .. } => self.missing_return,
+            crate::diagnostic::WarningKind::Uninitialized { .. } => self.uninitialized,
             crate::diagnostic::WarningKind::NegativeShiftCount => true,
             crate::diagnostic::WarningKind::CompareDistinctPointerTypes => {
                 self.compare_distinct_pointer_types
@@ -343,6 +356,7 @@ fn asm_instr_has_pseudo(instr: &AsmInstr) -> bool {
         | AsmInstr::Jmp(_)
         | AsmInstr::NonlocalJmp(_)
         | AsmInstr::JmpCC(_, _)
+        | AsmInstr::SourceLine(_)
         | AsmInstr::Label(_)
         | AsmInstr::Call(_, _, _, _, _)
         | AsmInstr::Pop(_)
@@ -425,7 +439,161 @@ pub fn validate_asm_program(program: &AsmProgram) -> Result<(), String> {
     Ok(())
 }
 
+/// A command-line default applies to definitions with external linkage.
+/// An explicit attribute on an earlier declaration wins, including "default".
+fn apply_elf_visibility(program: &mut TackyProgram, visibility: ElfVisibility) {
+    let mut explicit = HashSet::new();
+    for item in &program.top_level {
+        if let TackyTopLevel::StaticVar(v) = item {
+            if let Some((SymbolAttribute::Visibility(_), name)) =
+                SymbolAttribute::from_marker(&v.name)
+            {
+                explicit.insert(name);
+            }
+        }
+    }
+    let mut markers = Vec::new();
+    for item in &program.top_level {
+        let name = match item {
+            TackyTopLevel::Function(f) if f.global => &f.name,
+            TackyTopLevel::StaticVar(v)
+                if v.global && SymbolAttribute::from_marker(&v.name).is_none() =>
+            {
+                &v.name
+            }
+            TackyTopLevel::Alias { name, .. } => name,
+            _ => continue,
+        };
+        if !explicit.contains(name.as_str()) {
+            markers.push(TackyTopLevel::StaticVar(TackyStaticVar {
+                name: SymbolAttribute::Visibility(visibility).marker_name(name),
+                global: false,
+                thread_local: false,
+                alignment: 1,
+                init_values: vec![],
+                tentative: false,
+            }));
+        }
+    }
+    program.top_level.extend(markers);
+}
+
+/// Split definitions after private helpers have inherited any explicit
+/// section. Linker scripts can rely on those names, e.g. .init.text.
+fn place_elf_sections(
+    p: &mut TackyProgram,
+    target: Target,
+    opts: CompatibilityOptions,
+    readonly: &HashSet<String>,
+) {
+    let placed: HashSet<&str> = p
+        .top_level
+        .iter()
+        .filter_map(|item| {
+            if let TackyTopLevel::StaticVar(v) = item {
+                if let Some((SymbolAttribute::Section(_), n)) =
+                    SymbolAttribute::from_marker(&v.name)
+                {
+                    return Some(n);
+                }
+            }
+            None
+        })
+        .collect();
+    let mut extra = vec![];
+    for item in &p.top_level {
+        let (name, prefix) = match item {
+            TackyTopLevel::Function(f) if opts.function_sections => (&f.name, ".text"),
+            TackyTopLevel::StaticVar(v)
+                if (opts.data_sections || readonly.contains(&v.name))
+                    && !v.thread_local
+                    && SymbolAttribute::from_marker(&v.name).is_none()
+                    && !v.name.starts_with("__rnqcc_toplevel_asm_")
+                    && backend::common::init_function_section(&v.name, &target).is_none() =>
+            {
+                let zero = v
+                    .init_values
+                    .iter()
+                    .all(|i| matches!(i, StaticInit::ZeroInit(_)));
+                let prefix = if readonly.contains(&v.name) {
+                    let relocated = v.init_values.iter().any(|i| {
+                        matches!(
+                            i,
+                            StaticInit::PointerInit(_) | StaticInit::PointerInitOffset(..)
+                        )
+                    });
+                    if relocated && (opts.pic || !opts.freestanding) {
+                        ".data.rel.ro"
+                    } else {
+                        ".rodata"
+                    }
+                } else if zero {
+                    ".bss"
+                } else {
+                    ".data"
+                };
+                (&v.name, prefix)
+            }
+            _ => continue,
+        };
+        if !placed.contains(name.as_str()) {
+            let section = if prefix == ".text" || opts.data_sections {
+                format!("{prefix}.{}", target.show_symbol(name))
+            } else {
+                prefix.to_owned()
+            };
+            extra.push(TackyTopLevel::StaticVar(TackyStaticVar {
+                name: SymbolAttribute::Section(section).marker_name(name),
+                global: false,
+                thread_local: false,
+                alignment: 1,
+                init_values: vec![],
+                tentative: false,
+            }));
+        }
+    }
+    p.top_level.extend(extra);
+}
+
 pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Result<(), String> {
+    compile_to(stage, src_file, options, None)
+}
+
+/// An optional private output path receives the ELF bytes directly, bypassing
+/// the assembly-file handoff used by the system assembler.
+pub fn compile_to(
+    stage: &Stage,
+    src_file: &str,
+    options: CompileOptions<'_>,
+    object: Option<&str>,
+) -> Result<(), String> {
+    compile_source(stage, src_file, src_file, options, object, None)
+}
+
+/// Keep the original translation unit name when compiling a temporary .i.
+pub fn compile_source(
+    stage: &Stage,
+    src_file: &str,
+    origin: &str,
+    options: CompileOptions<'_>,
+    object: Option<&str>,
+    assembler_arch: Option<&str>,
+) -> Result<(), String> {
+    options
+        .target
+        .with_char_layout(options.compatibility.unsigned_char, || {
+            compile_for_target(stage, object, src_file, origin, options, assembler_arch)
+        })
+}
+
+fn compile_for_target(
+    stage: &Stage,
+    object: Option<&str>,
+    src_file: &str,
+    origin: &str,
+    options: CompileOptions<'_>,
+    assembler_arch: Option<&str>,
+) -> Result<(), String> {
     let target = options.target;
     let opt_flags = options.opt_flags;
     let no_coalescing = options.no_coalescing;
@@ -468,11 +636,21 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     }
 
     // Parse
+    let mut debug_files = indexmap::IndexSet::new();
+    let check_init = warnings.enabled && warnings.uninitialized;
+    let source_locations = dumps.debug_info || check_init;
+    if source_locations {
+        // A translation unit may start with several nonempty headers.
+        // Keep the command-line input as the compilation unit's name.
+        debug_files.insert(origin.to_string());
+    }
+    let optimize_source = opt_flags.fold_constants && !instrument_functions;
     let (ast, facts) = parse::parse_for_compilation(
         spanned_tokens.clone(),
         *target,
         compatibility.gnu_inline_mode,
-        opt_flags.fold_constants && !instrument_functions,
+        optimize_source,
+        source_locations.then_some(&mut debug_files),
     )?;
     if *stage == Stage::Parse {
         println!("{:#?}", ast);
@@ -496,23 +674,47 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         return Err("warnings treated as errors".to_string());
     }
     let mut resolved_ast = resolved.program;
-    if *stage == Stage::Validate {
+    if *stage == Stage::Validate && !check_init {
         println!("{:#?}", resolved_ast);
         return Ok(());
     }
+    let validation_dump = (*stage == Stage::Validate).then(|| format!("{resolved_ast:#?}"));
 
-    if let Some(facts) = &facts {
-        optimize::source::simplify(&mut resolved_ast, facts, !compatibility.no_builtin);
+    if optimize_source {
+        optimize::source::simplify(&mut resolved_ast, &facts, !compatibility.no_builtin);
     }
 
     // Generate TACKY IR
-    let tacky_output = tacky::generate_with_target_options_and_warnings(
+    let vectorize = opt_flags.vectorize
+        && !compatibility.kernel_code_model
+        && !compatibility.general_regs_only
+        && !compatibility.freestanding
+        && !compatibility.native_elf;
+    let mut tacky_output = tacky::generator::generate_for_codegen(
         resolved_ast,
         *target,
         instrument_functions,
         compatibility.permissive,
+        vectorize,
+        opt_flags.fold_constants && !compatibility.native_elf,
     )
     .map_err(|err| Diagnostic::tacky(err).render())?;
+    if check_init {
+        tacky_output
+            .warnings
+            .extend(crate::cfg::uninitialized::warnings(
+                &mut tacky_output.program,
+                &debug_files,
+            ));
+        if !dumps.debug_info {
+            for item in &mut tacky_output.program.top_level {
+                if let TackyTopLevel::Function(f) = item {
+                    f.body.retain(|i| !matches!(i, TackyInstr::SourceLine(_)));
+                }
+            }
+            debug_files.clear();
+        }
+    }
     let active_warnings: Vec<_> = tacky_output
         .warnings
         .iter()
@@ -523,6 +725,10 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     }
     if warnings.error && !active_warnings.is_empty() {
         return Err("warnings treated as errors".to_string());
+    }
+    if let Some(dump) = validation_dump {
+        println!("{dump}");
+        return Ok(());
     }
     let mut tacky_program = tacky_output.program;
     validate_tacky_program(&tacky_program).map_err(|err| Diagnostic::tacky(err).render())?;
@@ -538,9 +744,9 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
     let mut inline = tacky_output.inline;
     if opt_flags.interprocedural_constant_propagation {
         inline.specialize_switches(&mut tacky_program);
-        if compatibility.freestanding && opt_flags.eliminate_unreachable_code {
+        if opt_flags.eliminate_unreachable_code {
             // Discard generic wrappers before collecting direct-call facts.
-            inline.prune_internal(&mut tacky_program);
+            inline.prune_internal(&mut tacky_program, compatibility.freestanding);
         }
     }
     optimize::optimize_with_linkage(
@@ -548,10 +754,18 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         opt_flags,
         compatibility.freestanding,
         &inline.owners,
-        facts.as_ref().map(|f| &f.constant_arrays),
+        Some(&facts.constant_arrays),
     );
     if opt_flags.eliminate_unreachable_code || opt_flags.inline_functions {
         inline.prune(&mut tacky_program);
+    }
+    backend::bit_count::lower(&mut tacky_program, target.arch);
+    if vectorize && !dumps.debug_info {
+        optimize::vectorize::run(
+            &mut tacky_program,
+            target.arch,
+            optimize_source.then_some(&facts.volatile_functions),
+        );
     }
     validate_tacky_program(&tacky_program).map_err(|err| Diagnostic::tacky(err).render())?;
     if dumps.tacky {
@@ -562,14 +776,83 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
         tacky::generator::place_private_helpers(&mut tacky_program);
     }
 
+    if target.os == TargetOs::Linux {
+        tacky::generator::prune_unused_visibility(&mut tacky_program);
+        if compatibility.visibility != ElfVisibility::Default {
+            apply_elf_visibility(&mut tacky_program, compatibility.visibility);
+        }
+    }
+    if target.os == TargetOs::Linux
+        && (compatibility.function_sections
+            || compatibility.data_sections
+            || !facts.readonly_objects.is_empty())
+    {
+        place_elf_sections(
+            &mut tacky_program,
+            *target,
+            compatibility,
+            &facts.readonly_objects,
+        );
+    }
+    if compatibility.native_elf {
+        let output = object.ok_or("--native-elf requires -c")?;
+        if compatibility.pic || compatibility.kernel_code_model {
+            return Err("--native-elf requires the static small code model".into());
+        }
+        let bytes = backend::native::emit(
+            &tacky_program,
+            *target,
+            origin,
+            &debug_files,
+            compatibility.regparm,
+            compatibility.general_regs_only,
+        )?;
+        return std::fs::write(output, bytes)
+            .map_err(|err| format!("could not write {output}: {err}"));
+    }
+    if target.arch.uses_llvm() {
+        let machine = backend::llvm::Machine::new(*target, compatibility)?;
+        let ir = machine.lower_with_debug(&tacky_program, &debug_files, opt_flags.any_enabled())?;
+        if *stage == Stage::Codegen {
+            print!("{ir}");
+            return Ok(());
+        }
+        if dumps.asm_ir {
+            eprint!("{ir}");
+        }
+        let bytes = machine.emit(&ir, object.is_some(), opt_flags.any_enabled())?;
+        if let Some(output) = object {
+            return std::fs::write(output, bytes)
+                .map_err(|err| format!("could not write {output}: {err}"));
+        }
+        let assembly = std::path::Path::new(src_file).with_extension("s");
+        let output = assembly.to_string_lossy();
+        let tmp = temporary_assembly_filename(&output)?;
+        let _guard = crate::tempfile::TempFile::new(&tmp);
+        std::fs::write(&tmp, bytes).map_err(|err| format!("could not write {tmp}: {err}"))?;
+        return publish_assembly(&tmp, &output);
+    }
+
     // Generate assembly IR and emit
-    let asm_program = if compatibility.general_regs_only && *target == Target::aarch64_linux() {
-        backend::aarch64::codegen::gen_with_options(&tacky_program, target, no_coalescing, true)?
-    } else if compatibility.freestanding && *target == Target::x86_64_linux() {
+    let mut asm_program = if target.arch == crate::target::Arch::AArch64 {
+        backend::aarch64::codegen::gen_with_options(
+            &tacky_program,
+            target,
+            no_coalescing,
+            compatibility.general_regs_only,
+            compatibility.pic,
+            opt_flags.any_enabled(),
+        )?
+    } else if (compatibility.general_regs_only || compatibility.kernel_code_model)
+        && *target == Target::x86_64_linux()
+    {
         backend::x86_64::codegen::gen_with_options(&tacky_program, target, no_coalescing, true)?
     } else {
         backend::codegen(&tacky_program, target, no_coalescing)?
     };
+    if opt_flags.schedule && !dumps.debug_info {
+        backend::schedule::run(&mut asm_program, target.arch);
+    }
     validate_asm_program(&asm_program)?;
     if *stage == Stage::Codegen {
         println!("{:#?}", asm_program);
@@ -592,10 +875,33 @@ pub fn compile(stage: &Stage, src_file: &str, options: CompileOptions<'_>) -> Re
             target,
             compatibility.kernel_code_model,
         )?;
+        if dumps.debug_info {
+            let info = if target.os == TargetOs::Linux {
+                let mut data =
+                    backend::dwarf::assembly(&tacky_program, &asm_program, &debug_files, *target)?;
+                if compatibility.no_unwind_tables {
+                    // Keep debugger unwind rules out of loadable kernel sections.
+                    data.push_str("\n\t.cfi_sections .debug_frame\n");
+                }
+                data
+            } else {
+                String::new()
+            };
+            prepend_debug_files(&temporary_asm_filename, &debug_files, info)?;
+        }
         if dumps.source_comments {
             prepend_source_comment(&temporary_asm_filename, src_file)?;
         }
-        publish_assembly(&temporary_asm_filename, &asm_filename)?;
+        if let Some(output) = object {
+            let machine = backend::llvm::Machine::new(*target, compatibility)?;
+            let source = std::fs::read(&temporary_asm_filename)
+                .map_err(|err| format!("could not read {temporary_asm_filename}: {err}"))?;
+            let bytes = machine.assemble_for(&source, assembler_arch)?;
+            std::fs::write(output, bytes)
+                .map_err(|err| format!("could not write {output}: {err}"))?;
+        } else {
+            publish_assembly(&temporary_asm_filename, &asm_filename)?;
+        }
         Ok(())
     })();
     drop(temporary_asm_guard);
@@ -955,6 +1261,25 @@ fn lex_error_offset(error: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
+fn prepend_debug_files(
+    assembly: &str,
+    files: &indexmap::IndexSet<String>,
+    mut text: String,
+) -> Result<(), String> {
+    use std::fmt::Write;
+    for (index, file) in files.iter().enumerate() {
+        let name = file
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        writeln!(&mut text, "\t.file {} \"{}\"", index + 1, name).unwrap();
+    }
+    let mut bytes = text.into_bytes();
+    bytes.extend(std::fs::read(assembly).map_err(|e| e.to_string())?);
+    std::fs::write(assembly, bytes).map_err(|e| e.to_string())
+}
+
 fn prepend_source_comment(asm_filename: &str, src_file: &str) -> Result<(), String> {
     let body = std::fs::read_to_string(asm_filename)
         .map_err(|err| format!("could not read {}: {}", asm_filename, err))?;
@@ -1083,13 +1408,16 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                variadic: false,
                 hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
             thread_local_vars: HashSet::new(),
             symbol_types: Default::default(),
+            object_types: Default::default(),
             symbol_alignments: Default::default(),
+            short_vectors: Default::default(),
             array_sizes: Default::default(),
             struct_defs: Default::default(),
             var_struct_tags: Default::default(),
@@ -1120,13 +1448,16 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                variadic: false,
                 hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
             thread_local_vars: HashSet::new(),
             symbol_types: Default::default(),
+            object_types: Default::default(),
             symbol_alignments: Default::default(),
+            short_vectors: Default::default(),
             array_sizes: Default::default(),
             struct_defs: Default::default(),
             var_struct_tags: Default::default(),
@@ -1154,6 +1485,7 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                variadic: false,
                 hidden_return: false,
             })
         };
@@ -1163,7 +1495,9 @@ mod tests {
             extern_vars: HashSet::new(),
             thread_local_vars: HashSet::new(),
             symbol_types: Default::default(),
+            object_types: Default::default(),
             symbol_alignments: Default::default(),
+            short_vectors: Default::default(),
             array_sizes: Default::default(),
             struct_defs: Default::default(),
             var_struct_tags: Default::default(),
@@ -1200,13 +1534,16 @@ mod tests {
                     struct_param_groups: Vec::new(),
                     hfa_param_groups: Vec::new(),
                     return_hfa: None,
+                    variadic: false,
                     hidden_return: false,
                 })],
                 global_vars: HashSet::new(),
                 extern_vars: HashSet::new(),
                 thread_local_vars: HashSet::new(),
                 symbol_types: Default::default(),
+                object_types: Default::default(),
                 symbol_alignments: Default::default(),
+                short_vectors: Default::default(),
                 array_sizes: Default::default(),
                 struct_defs: Default::default(),
                 var_struct_tags: Default::default(),
@@ -1246,13 +1583,16 @@ mod tests {
                 struct_param_groups: Vec::new(),
                 hfa_param_groups: Vec::new(),
                 return_hfa: None,
+                variadic: false,
                 hidden_return: false,
             })],
             global_vars: HashSet::new(),
             extern_vars: HashSet::new(),
             thread_local_vars: HashSet::new(),
             symbol_types: Default::default(),
+            object_types: Default::default(),
             symbol_alignments: Default::default(),
+            short_vectors: Default::default(),
             array_sizes: Default::default(),
             struct_defs: Default::default(),
             var_struct_tags: Default::default(),
@@ -1317,13 +1657,16 @@ mod tests {
                     struct_param_groups: Vec::new(),
                     hfa_param_groups: Vec::new(),
                     return_hfa: None,
+                    variadic: false,
                     hidden_return: false,
                 })],
                 global_vars: HashSet::new(),
                 extern_vars: HashSet::new(),
                 thread_local_vars: HashSet::new(),
                 symbol_types: Default::default(),
+                object_types: Default::default(),
                 symbol_alignments: Default::default(),
+                short_vectors: Default::default(),
                 array_sizes: Default::default(),
                 struct_defs: Default::default(),
                 var_struct_tags: Default::default(),
@@ -1360,6 +1703,7 @@ mod tests {
 
         for instruction in instructions {
             let program = AsmProgram {
+                debug_frames: Default::default(),
                 top_level: vec![AsmTopLevel::Function(AsmFunction {
                     name: "main".to_string(),
                     global: true,
@@ -1384,6 +1728,7 @@ mod tests {
 
         for instruction in instructions {
             let program = AsmProgram {
+                debug_frames: Default::default(),
                 top_level: vec![AsmTopLevel::Function(AsmFunction {
                     name: "main".to_string(),
                     global: true,
@@ -1402,6 +1747,7 @@ mod tests {
     #[test]
     fn asm_validator_rejects_duplicate_labels() -> Result<(), String> {
         let program = AsmProgram {
+            debug_frames: Default::default(),
             top_level: vec![AsmTopLevel::Function(AsmFunction {
                 name: "main".to_string(),
                 global: true,
@@ -1430,6 +1776,7 @@ mod tests {
             })
         };
         let program = AsmProgram {
+            debug_frames: Default::default(),
             top_level: vec![function("first"), function("second")],
         };
 

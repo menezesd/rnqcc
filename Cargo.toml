@@ -9,7 +9,11 @@ license = "MIT"
 
 [dependencies]
 clap = "4.6"
+gimli = { version = "0.31.1", default-features = false, features = ["write"] }
 indexmap = "2.14"
+libloading = "0.8.9"
+object = { version = "0.36.7", default-features = false, features = ["write_std", "elf"] }
+rustc_apfloat = "0.2.3"
 unicode-ident = "1.0.24"
 
 [dev-dependencies]

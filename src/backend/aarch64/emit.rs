@@ -40,6 +40,12 @@ fn reg_name(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
         (Reg::R14, AsmType::Quadword) => Ok("x12"),
         (Reg::R15, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w13"),
         (Reg::R15, AsmType::Quadword) => Ok("x13"),
+        (Reg::ArmSaved(n @ 19..=28), AsmType::Quadword) => Ok([
+            "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28",
+        ][usize::from(n - 19)]),
+        (Reg::ArmSaved(n @ 19..=28), AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok([
+            "w19", "w20", "w21", "w22", "w23", "w24", "w25", "w26", "w27", "w28",
+        ][usize::from(n - 19)]),
         (Reg::BP, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w29"),
         (Reg::BP, AsmType::Quadword) => Ok("x29"),
         (Reg::R10, AsmType::Byte | AsmType::Word | AsmType::Longword) => Ok("w9"),
@@ -88,13 +94,13 @@ fn inline_asm_operand_text(
         InlineAsmArg::Xmm(reg, ty) => {
             let prefix = match modifier {
                 Some(letter @ ('b' | 'h' | 's' | 'd' | 'q' | 'v')) => letter,
-                None => {
-                    if *ty == AsmType::Float {
-                        's'
-                    } else {
-                        'd'
-                    }
-                }
+                None => match ty {
+                    AsmType::Byte => 'b',
+                    AsmType::Word => 'h',
+                    AsmType::Float => 's',
+                    AsmType::LongDouble => 'v',
+                    _ => 'd',
+                },
                 Some(other) => {
                     return invalid_input(format!(
                         "unsupported inline asm modifier '%{other}' for an FP register"
@@ -113,7 +119,15 @@ fn inline_asm_operand_text(
             }
         },
         InlineAsmArg::StackPointer => "sp".to_string(),
-        InlineAsmArg::Symbol(..) => return invalid_input("x86-64 asm symbol used on AArch64"),
+        InlineAsmArg::Symbol(name, offset) => match modifier {
+            None | Some('c') if *offset == 0 => name.clone(),
+            None | Some('c') => format!("{name}{offset:+}"),
+            Some(other) => {
+                return invalid_input(format!(
+                    "unsupported inline asm modifier '%{other}' for an AArch64 symbol"
+                ))
+            }
+        },
         InlineAsmArg::X86Rbx { .. } => {
             return invalid_input("x86-64 register constraint used on AArch64")
         }
@@ -379,18 +393,19 @@ fn stack_addr(offset: i32) -> String {
     }
 }
 
-fn stack_offset_fits_unsigned(ty: AsmType, offset: i32) -> bool {
-    if offset < 0 {
-        return false;
-    }
+fn access_width(ty: AsmType) -> i32 {
     match ty {
-        AsmType::Byte => offset <= 4095,
-        AsmType::Word => offset % 2 == 0 && offset / 2 <= 4095,
-        AsmType::Longword => offset % 4 == 0 && offset / 4 <= 4095,
-        AsmType::Float => offset % 4 == 0 && offset / 4 <= 4095,
-        AsmType::Octword | AsmType::LongDouble => offset % 16 == 0 && offset / 16 <= 4095,
-        AsmType::Quadword | AsmType::Double => offset % 8 == 0 && offset / 8 <= 4095,
+        AsmType::Byte => 1,
+        AsmType::Word => 2,
+        AsmType::Longword | AsmType::Float => 4,
+        AsmType::Quadword | AsmType::Double => 8,
+        AsmType::Octword | AsmType::LongDouble => 16,
     }
+}
+
+fn stack_offset_fits_unsigned(ty: AsmType, offset: i32) -> bool {
+    let width = access_width(ty);
+    offset >= 0 && offset % width == 0 && offset / width <= 4095
 }
 
 fn emit_stack_address_into(
@@ -541,6 +556,7 @@ fn offset_operand(op: &AsmOperand, add: i32) -> std::io::Result<AsmOperand> {
                 )
             }),
         AsmOperand::Data(name) => Ok(AsmOperand::Data(offset_data_name(name, add)?)),
+        AsmOperand::ExternData(name) => Ok(AsmOperand::ExternData(offset_data_name(name, add)?)),
         AsmOperand::Reg(Reg::AX) if add == 8 => Ok(AsmOperand::Reg(Reg::DI)),
         AsmOperand::Reg(reg) if add == 0 => Ok(AsmOperand::Reg(*reg)),
         other => invalid_input(format!(
@@ -636,6 +652,26 @@ fn emit_local_address(
     }
 }
 
+fn emit_got_address(w: &mut dyn Write, name: &str, reg: &'static str) -> io::Result<()> {
+    let (base, offset) = split_data_offset(name).map_or((name, 0), |s| (s.base, s.offset));
+    writeln!(w, "\tadrp {reg}, :got:{base}")?;
+    writeln!(w, "\tldr {reg}, [{reg}, :got_lo12:{base}]")?;
+    if offset != 0 {
+        emit_add_immediate(w, reg, data_offset_i32(offset)?)?;
+    }
+    Ok(())
+}
+
+fn emit_got_access(w: &mut dyn Write, mnemonic: &str, name: &str, reg: &str) -> io::Result<()> {
+    let addr = if matches!(reg, "x16" | "w16") {
+        "x17"
+    } else {
+        "x16"
+    };
+    emit_got_address(w, name, addr)?;
+    writeln!(w, "\t{mnemonic} {reg}, [{addr}]")
+}
+
 fn emit_load_data_address(
     w: &mut dyn Write,
     target: &Target,
@@ -660,10 +696,35 @@ fn emit_load_tls_address(
     target: &Target,
     name: &str,
     offset: i32,
+    model: TlsModel,
     dst_reg: &'static str,
 ) -> std::io::Result<()> {
     let label = data_label(target, name);
     match target.os {
+        TargetOs::Linux if model == TlsModel::Descriptor => {
+            // AArch64 TLSDESC resolves a per-thread offset in x0. The
+            // resolver preserves registers except x0 and the link register.
+            // Save both plus the descriptor function register, since this
+            // access can be scheduled amid live call arguments or in a leaf.
+            writeln!(w, "\tstp x0, x1, [sp, #-32]!")?;
+            writeln!(w, "\tstr x30, [sp, #16]")?;
+            writeln!(w, "\tadrp x0, :tlsdesc:{label}")?;
+            writeln!(w, "\tldr x1, [x0, :tlsdesc_lo12:{label}]")?;
+            writeln!(w, "\tadd x0, x0, :tlsdesc_lo12:{label}")?;
+            writeln!(w, "\t.tlsdesccall {label}")?;
+            writeln!(w, "\tblr x1")?;
+            writeln!(w, "\tmrs x16, tpidr_el0")?;
+            writeln!(w, "\tadd x16, x16, x0")?;
+            writeln!(w, "\tldr x30, [sp, #16]")?;
+            writeln!(w, "\tldp x0, x1, [sp], #32")?;
+            if offset != 0 {
+                emit_add_immediate(w, "x16", offset)?;
+            }
+            if dst_reg != "x16" {
+                writeln!(w, "\tmov {dst_reg}, x16")?;
+            }
+            Ok(())
+        }
         TargetOs::Linux => {
             writeln!(w, "\tmrs {}, tpidr_el0", dst_reg)?;
             writeln!(w, "\tadd {}, {}, :tprel_hi12:{}", dst_reg, dst_reg, label)?;
@@ -713,9 +774,10 @@ fn emit_load_tls_data(
     ty: AsmType,
     name: &str,
     offset: i32,
+    model: TlsModel,
     dst_reg: &'static str,
 ) -> std::io::Result<()> {
-    emit_load_tls_address(w, target, name, offset, "x16")?;
+    emit_load_tls_address(w, target, name, offset, model, "x16")?;
     writeln!(w, "\t{} {}, [x16]", load_mnemonic(ty), dst_reg)
 }
 
@@ -913,11 +975,12 @@ fn emit_store_tls_data(
     src_reg: &'static str,
     name: &str,
     offset: i32,
+    model: TlsModel,
 ) -> std::io::Result<()> {
-    if target.os == TargetOs::MacOs {
+    if target.os == TargetOs::MacOs || model == TlsModel::Descriptor {
         writeln!(w, "\tsub sp, sp, #16")?;
         writeln!(w, "\t{} {}, [sp]", store_mnemonic(ty), src_reg)?;
-        emit_load_tls_address(w, target, name, offset, "x16")?;
+        emit_load_tls_address(w, target, name, offset, model, "x16")?;
         let scratch = match ty {
             AsmType::Float => "s16",
             AsmType::Double => "d16",
@@ -931,8 +994,42 @@ fn emit_store_tls_data(
         writeln!(w, "\t{} {}, [x16]", store_mnemonic(ty), scratch)?;
         return writeln!(w, "\tadd sp, sp, #16");
     }
-    emit_load_tls_address(w, target, name, offset, "x16")?;
+    emit_load_tls_address(w, target, name, offset, model, "x16")?;
     writeln!(w, "\t{} {}, [x16]", store_mnemonic(ty), src_reg)
+}
+
+fn emit_data_access(
+    w: &mut dyn Write,
+    target: &Target,
+    ty: AsmType,
+    name: &str,
+    mnemonic: &str,
+    reg: &str,
+) -> io::Result<()> {
+    match target.os {
+        TargetOs::Linux => {
+            let label = data_label_expr(target, name);
+            writeln!(w, "\tadrp x16, {label}")?;
+            // LD/ST relocations scale the low bits by the access width.
+            // A packed field may need every bit of the byte address.
+            if split_data_offset(name).is_some_and(|d| d.offset % i64::from(access_width(ty)) != 0)
+            {
+                writeln!(w, "\tadd x16, x16, :lo12:{label}")?;
+            } else {
+                return writeln!(w, "\t{mnemonic} {reg}, [x16, :lo12:{label}]");
+            }
+        }
+        TargetOs::MacOs => {
+            if split_data_offset(name).is_some() {
+                emit_load_macho_data_offset_address(w, target, name, "x16")?;
+            } else {
+                let label = data_label(target, name);
+                writeln!(w, "\tadrp x16, {label}@GOTPAGE")?;
+                writeln!(w, "\tldr x16, [x16, {label}@GOTPAGEOFF]")?;
+            }
+        }
+    }
+    writeln!(w, "\t{mnemonic} {reg}, [x16]")
 }
 
 fn emit_load_data(
@@ -941,37 +1038,8 @@ fn emit_load_data(
     ty: AsmType,
     name: &str,
     dst_reg: &'static str,
-) -> std::io::Result<()> {
-    let label = data_label(target, name);
-    let addr_reg = "x16";
-    match target.os {
-        TargetOs::Linux => {
-            let label = data_label_expr(target, name);
-            writeln!(w, "\tadrp {}, {}", addr_reg, label)?;
-            writeln!(
-                w,
-                "\t{} {}, [{}, :lo12:{}]",
-                load_mnemonic(ty),
-                dst_reg,
-                addr_reg,
-                label
-            )
-        }
-        TargetOs::MacOs => {
-            if name.contains('+') {
-                emit_load_macho_data_offset_address(w, target, name, addr_reg)?;
-                writeln!(w, "\t{} {}, [{}]", load_mnemonic(ty), dst_reg, addr_reg)
-            } else {
-                writeln!(w, "\tadrp {}, {}@GOTPAGE", addr_reg, label)?;
-                writeln!(
-                    w,
-                    "\tldr {}, [{}, {}@GOTPAGEOFF]",
-                    addr_reg, addr_reg, label
-                )?;
-                writeln!(w, "\t{} {}, [{}]", load_mnemonic(ty), dst_reg, addr_reg)
-            }
-        }
-    }
+) -> io::Result<()> {
+    emit_data_access(w, target, ty, name, load_mnemonic(ty), dst_reg)
 }
 
 fn emit_store_data(
@@ -980,37 +1048,8 @@ fn emit_store_data(
     ty: AsmType,
     src_reg: &'static str,
     name: &str,
-) -> std::io::Result<()> {
-    let label = data_label(target, name);
-    let addr_reg = "x16";
-    match target.os {
-        TargetOs::Linux => {
-            let label = data_label_expr(target, name);
-            writeln!(w, "\tadrp {}, {}", addr_reg, label)?;
-            writeln!(
-                w,
-                "\t{} {}, [{}, :lo12:{}]",
-                store_mnemonic(ty),
-                src_reg,
-                addr_reg,
-                label
-            )
-        }
-        TargetOs::MacOs => {
-            if name.contains('+') {
-                emit_load_macho_data_offset_address(w, target, name, addr_reg)?;
-                writeln!(w, "\t{} {}, [{}]", store_mnemonic(ty), src_reg, addr_reg)
-            } else {
-                writeln!(w, "\tadrp {}, {}@GOTPAGE", addr_reg, label)?;
-                writeln!(
-                    w,
-                    "\tldr {}, [{}, {}@GOTPAGEOFF]",
-                    addr_reg, addr_reg, label
-                )?;
-                writeln!(w, "\t{} {}, [{}]", store_mnemonic(ty), src_reg, addr_reg)
-            }
-        }
-    }
+) -> io::Result<()> {
+    emit_data_access(w, target, ty, name, store_mnemonic(ty), src_reg)
 }
 
 fn emit_load_data_extended(
@@ -1020,35 +1059,15 @@ fn emit_load_data_extended(
     dst_ty: AsmType,
     name: &str,
     dst_reg: &'static str,
-) -> std::io::Result<()> {
-    let label = data_label(target, name);
-    let mnemonic = signed_load_mnemonic(src_ty, dst_ty)?;
-    let addr_reg = "x16";
-    match target.os {
-        TargetOs::Linux => {
-            let label = data_label_expr(target, name);
-            writeln!(w, "\tadrp {}, {}", addr_reg, label)?;
-            writeln!(
-                w,
-                "\t{} {}, [{}, :lo12:{}]",
-                mnemonic, dst_reg, addr_reg, label
-            )
-        }
-        TargetOs::MacOs => {
-            if name.contains('+') {
-                emit_load_macho_data_offset_address(w, target, name, addr_reg)?;
-                writeln!(w, "\t{} {}, [{}]", mnemonic, dst_reg, addr_reg)
-            } else {
-                writeln!(w, "\tadrp {}, {}@GOTPAGE", addr_reg, label)?;
-                writeln!(
-                    w,
-                    "\tldr {}, [{}, {}@GOTPAGEOFF]",
-                    addr_reg, addr_reg, label
-                )?;
-                writeln!(w, "\t{} {}, [{}]", mnemonic, dst_reg, addr_reg)
-            }
-        }
-    }
+) -> io::Result<()> {
+    emit_data_access(
+        w,
+        target,
+        src_ty,
+        name,
+        signed_load_mnemonic(src_ty, dst_ty)?,
+        dst_reg,
+    )
 }
 
 fn emit_load_immediate(
@@ -1238,8 +1257,11 @@ fn load_operand(
         AsmOperand::Stack(offset) => {
             emit_load_stack(w, ty, reg, stack_offset_i32(*offset)?)?;
         }
+        AsmOperand::ExternData(name) => emit_got_access(w, load_mnemonic(ty), name, reg)?,
         AsmOperand::Data(name) => emit_load_data(w, target, ty, name, reg)?,
-        AsmOperand::TlsData(name, offset) => emit_load_tls_data(w, target, ty, name, *offset, reg)?,
+        AsmOperand::TlsData(name, offset, model) => {
+            emit_load_tls_data(w, target, ty, name, *offset, *model, reg)?
+        }
         other => {
             return invalid_input(format!(
                 "AArch64 backend cannot load operand yet: {:?}",
@@ -1291,9 +1313,10 @@ fn store_operand(
             writeln!(w, "\t{} {}, [x16]", store_mnemonic(ty), src_reg)
         }
         AsmOperand::Stack(offset) => emit_store_stack(w, ty, src_reg, stack_offset_i32(*offset)?),
+        AsmOperand::ExternData(name) => emit_got_access(w, store_mnemonic(ty), name, src_reg),
         AsmOperand::Data(name) => emit_store_data(w, target, ty, src_reg, name),
-        AsmOperand::TlsData(name, offset) => {
-            emit_store_tls_data(w, target, ty, src_reg, name, *offset)
+        AsmOperand::TlsData(name, offset, model) => {
+            emit_store_tls_data(w, target, ty, src_reg, name, *offset, *model)
         }
         other => invalid_input(format!(
             "AArch64 backend cannot store operand yet: {:?}",
@@ -1318,6 +1341,18 @@ fn emit_mov(
         return emit_mov(w, target, AsmType::Quadword, &src_high, &dst_high);
     }
     match (src, dst) {
+        // Use a W register for narrow integer values in the SIMD bank. FMOV
+        // with an H operand needs FP16 extensions, and a four-byte load from
+        // a packed two-byte object could cross a page boundary.
+        (_, AsmOperand::Xmm(reg)) if matches!(ty, AsmType::Byte | AsmType::Word) => {
+            let value = load_operand(w, target, ty, src, Reg::R10)?;
+            writeln!(w, "\tfmov s{}, {value}", xmm_number(*reg))
+        }
+        (AsmOperand::Xmm(reg), _) if matches!(ty, AsmType::Byte | AsmType::Word) => {
+            let tmp = reg_name(Reg::R10, AsmType::Longword)?;
+            writeln!(w, "\tfmov {tmp}, s{}", xmm_number(*reg))?;
+            store_operand(w, target, ty, tmp, dst)
+        }
         // Bit-preserving moves between general and FP/SIMD registers (inline
         // asm operands that keep integers in `w` registers, and vice versa).
         (AsmOperand::Reg(src_reg), AsmOperand::Xmm(dst_reg))
@@ -1413,20 +1448,36 @@ fn emit_mov(
         {
             emit_load_data(w, target, ty, name, fp_name_typed(*reg, ty)?)
         }
-        (AsmOperand::TlsData(name, offset), AsmOperand::Xmm(reg))
+        (AsmOperand::TlsData(name, offset, model), AsmOperand::Xmm(reg))
             if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) =>
         {
-            emit_load_tls_data(w, target, ty, name, *offset, fp_name_typed(*reg, ty)?)
+            emit_load_tls_data(
+                w,
+                target,
+                ty,
+                name,
+                *offset,
+                *model,
+                fp_name_typed(*reg, ty)?,
+            )
         }
         (AsmOperand::Xmm(reg), AsmOperand::Data(name))
             if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) =>
         {
             emit_store_data(w, target, ty, fp_name_typed(*reg, ty)?, name)
         }
-        (AsmOperand::Xmm(reg), AsmOperand::TlsData(name, offset))
+        (AsmOperand::Xmm(reg), AsmOperand::TlsData(name, offset, model))
             if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) =>
         {
-            emit_store_tls_data(w, target, ty, fp_name_typed(*reg, ty)?, name, *offset)
+            emit_store_tls_data(
+                w,
+                target,
+                ty,
+                fp_name_typed(*reg, ty)?,
+                name,
+                *offset,
+                *model,
+            )
         }
         (AsmOperand::Reg(src), AsmOperand::Reg(dst)) if src == dst => Ok(()),
         (AsmOperand::Reg(src), AsmOperand::Reg(dst)) => {
@@ -1487,11 +1538,14 @@ fn emit_movsx(
                 writeln!(w, "\t{} {}, [x16]", mnemonic, dst_reg)?;
             }
         }
+        AsmOperand::ExternData(name) => {
+            emit_got_access(w, signed_load_mnemonic(src_ty, dst_ty)?, name, dst_reg)?;
+        }
         AsmOperand::Data(name) => {
             emit_load_data_extended(w, target, src_ty, dst_ty, name, dst_reg)?;
         }
-        AsmOperand::TlsData(name, offset) => {
-            emit_load_tls_address(w, target, name, *offset, "x16")?;
+        AsmOperand::TlsData(name, offset, model) => {
+            emit_load_tls_address(w, target, name, *offset, *model, "x16")?;
             writeln!(
                 w,
                 "\t{} {}, [x16]",
@@ -2168,6 +2222,18 @@ fn emit_cmp(
     src: &AsmOperand,
     dst: &AsmOperand,
 ) -> std::io::Result<()> {
+    if ty == AsmType::LongDouble && matches!(src, AsmOperand::Imm(0)) {
+        // Binary128 has no hardware FCMP. For a truth test all bits except
+        // the sign must be zero, including for negative zero. NaNs are true.
+        let reg = load_operand(w, target, ty, dst, Reg::R10)?;
+        let n = reg
+            .strip_prefix('q')
+            .ok_or_else(|| io::Error::other("expected Q register"))?;
+        writeln!(w, "\tfmov x10, d{n}")?;
+        writeln!(w, "\tumov x11, v{n}.d[1]")?;
+        writeln!(w, "\torr x10, x10, x11, lsl #1")?;
+        return writeln!(w, "\tcmp x10, #0");
+    }
     if matches!(ty, AsmType::Float | AsmType::Double) {
         if matches!(src, AsmOperand::Imm(0)) {
             let dst_reg = load_operand(w, target, ty, dst, Reg::R10)?;
@@ -2235,12 +2301,16 @@ fn emit_lea(
             }
             store_operand(w, target, AsmType::Quadword, addr_reg, dst)
         }
+        AsmOperand::ExternData(name) => {
+            emit_got_address(w, name, addr_reg)?;
+            store_operand(w, target, AsmType::Quadword, addr_reg, dst)
+        }
         AsmOperand::Data(name) => {
             emit_load_data_address(w, target, name, addr_reg)?;
             store_operand(w, target, AsmType::Quadword, addr_reg, dst)
         }
-        AsmOperand::TlsData(name, offset) => {
-            emit_load_tls_address(w, target, name, *offset, addr_reg)?;
+        AsmOperand::TlsData(name, offset, model) => {
+            emit_load_tls_address(w, target, name, *offset, *model, addr_reg)?;
             store_operand(w, target, AsmType::Quadword, addr_reg, dst)
         }
         other => invalid_input(format!(
@@ -2261,9 +2331,10 @@ fn emit_operand_address_into(
         AsmOperand::Stack(offset) => {
             emit_stack_address_into(w, dst_reg, stack_offset_i32(*offset)?)
         }
+        AsmOperand::ExternData(name) => emit_got_address(w, name, dst_reg),
         AsmOperand::Data(name) => emit_load_data_address(w, target, name, dst_reg),
-        AsmOperand::TlsData(name, offset) => {
-            emit_load_tls_address(w, target, name, *offset, dst_reg)
+        AsmOperand::TlsData(name, offset, model) => {
+            emit_load_tls_address(w, target, name, *offset, *model, dst_reg)
         }
         other => invalid_input(format!(
             "AArch64 backend cannot take address of operand yet: {:?}",
@@ -2400,7 +2471,7 @@ fn emit_load_indirect(
         }
         _ => {}
     }
-    let scratch = if matches!(ty, AsmType::Float | AsmType::Double) {
+    let scratch = if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
         fp_scratch_name_typed(Reg::R10, ty)?
     } else {
         reg_name(Reg::R10, ty)?
@@ -2878,6 +2949,7 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
                 store_operand(w, target, AsmType::Longword, "w9", dst)
             }
         }
+        AsmInstr::SourceLine(pos) => writeln!(w, "\t.loc {} {} {}", pos.file, pos.line, pos.column),
         AsmInstr::Label(label) => writeln!(w, "{}:", target.local_label(label)),
         AsmInstr::LoadLabelAddress(label, dst) => {
             let dst_reg = match dst {
@@ -2977,9 +3049,97 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
     }
 }
 
+// Save or restore two adjacent preserved registers in one operation.
+// A single pair can also perform the whole stack adjustment with writeback.
+fn emit_frame_pair(w: &mut dyn Write, code: &[AsmInstr]) -> io::Result<usize> {
+    use AsmInstr::{AArch64RestoreLink, AArch64SaveLink, AllocateStack, DeallocateStack, Mov};
+    use AsmOperand::{Reg as R, Stack};
+    use AsmType::Quadword;
+    let (prefix, body) = match code {
+        [AllocateStack(n @ 16..=512), rest @ ..] => (Some(*n), rest),
+        _ => (None, code),
+    };
+    let op = |i: &AsmInstr| -> Option<(bool, char, u8, i64)> {
+        use AsmOperand::Xmm;
+        use AsmType::Double;
+        Some(match i {
+            Mov(Quadword, R(Reg::ArmSaved(n)), Stack(k)) => (true, 'x', *n, *k),
+            Mov(Quadword, Stack(k), R(Reg::ArmSaved(n))) => (false, 'x', *n, *k),
+            Mov(Double, Xmm(n), Stack(k)) if *n as u8 >= 8 => (true, 'd', *n as u8, *k),
+            Mov(Double, Stack(k), Xmm(n)) if *n as u8 >= 8 => (false, 'd', *n as u8, *k),
+            AArch64SaveLink(k) => (true, 'x', 30, (*k).into()),
+            AArch64RestoreLink(k) => (false, 'x', 30, (*k).into()),
+            _ => return None,
+        })
+    };
+    let [first, second, rest @ ..] = body else {
+        return Ok(0);
+    };
+    let (Some((store, class, a, offset)), Some((write, other, b, next))) = (op(first), op(second))
+    else {
+        return Ok(0);
+    };
+    if write != store
+        || class != other
+        || a == b
+        || !(0..=504).contains(&offset)
+        || offset % 8 != 0
+        || next != offset + 8
+    {
+        return Ok(0);
+    }
+    if let Some(bytes) = prefix {
+        if !store || offset != 0 || bytes % 16 != 0 {
+            return Ok(0);
+        }
+        writeln!(w, "\tstp {class}{a}, {class}{b}, [sp, #-{bytes}]!")?;
+        return Ok(3);
+    }
+    if !store && offset == 0 {
+        if let [DeallocateStack(bytes @ 16..=496), ..] = rest {
+            if bytes % 16 == 0 {
+                writeln!(w, "\tldp {class}{a}, {class}{b}, [sp], #{bytes}")?;
+                return Ok(3);
+            }
+        }
+    }
+    let mnemonic = if store { "stp" } else { "ldp" };
+    writeln!(w, "\t{mnemonic} {class}{a}, {class}{b}, [sp, #{offset}]")?;
+    Ok(2)
+}
+
 // The shared IR uses two-address arithmetic. Fold the preceding register
 // copy into the first source of a native three-address instruction.
 fn emit_register_binary(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bool> {
+    // Keep the left input in its allocated register when materializing a
+    // multiply constant in the emitter's scratch register.
+    if let [AsmInstr::Mov(ty, AsmOperand::Reg(lhs), AsmOperand::Reg(tmp)), AsmInstr::Binary(
+        other,
+        AsmBinaryOp::Mul,
+        value @ AsmOperand::Imm(n),
+        AsmOperand::Reg(dst),
+    ), ..] = instrs
+    {
+        if ty == other
+            && tmp == dst
+            && *lhs != Reg::R11
+            && matches!(ty, AsmType::Longword | AsmType::Quadword)
+            && binary_mul_trivial_value(*ty, &AsmBinaryOp::Mul, value).is_none()
+            && binary_mul_power_of_two_amount(*ty, &AsmBinaryOp::Mul, value).is_none()
+            && !binary_mul_negative_one(*ty, &AsmBinaryOp::Mul, value)
+        {
+            let scratch = reg_name(Reg::R11, *ty)?;
+            emit_load_immediate(w, *ty, scratch, *n)?;
+            writeln!(
+                w,
+                "\tmul {}, {}, {}",
+                reg_name(*dst, *ty)?,
+                reg_name(*lhs, *ty)?,
+                scratch
+            )?;
+            return Ok(true);
+        }
+    }
     let [AsmInstr::Mov(ty, AsmOperand::Reg(lhs), AsmOperand::Reg(tmp)), AsmInstr::Binary(other, op, AsmOperand::Reg(rhs), AsmOperand::Reg(dst)), ..] =
         instrs
     else {
@@ -3037,8 +3197,59 @@ fn emit_function(
     writeln!(w, "{}:", name)?;
     let instructions = &function.instructions;
     let dynamic_frame = super::uses_dynamic_stack(instructions);
+    let debug = target.os == TargetOs::Linux
+        && instructions
+            .iter()
+            .any(|i| matches!(i, AsmInstr::SourceLine(_)));
+    let pair_saves = !debug
+        && !dynamic_frame
+        && !instructions
+            .iter()
+            .any(|i| matches!(i, AsmInstr::InlineAsm(asm) if !asm.precise_clobbers));
+    let mut first_line = debug;
+    let mut stack_bytes = 0;
+    let mut link = None;
+    if debug {
+        writeln!(w, "\t.cfi_startproc")?;
+    }
     let mut index = 0;
     while index < instructions.len() {
+        if first_line {
+            match &instructions[index] {
+                AsmInstr::AllocateStack(n) | AsmInstr::AArch64AllocateLargeStack(n) => {
+                    stack_bytes += n
+                }
+                AsmInstr::AArch64SaveLink(off) => link = Some(i64::from(*off)),
+                AsmInstr::SourceLine(pos) => {
+                    if let Some(lr) = link {
+                        if dynamic_frame {
+                            writeln!(w, "\t.cfi_def_cfa 29, {}", stack_bytes - lr + 8)?;
+                            writeln!(w, "\t.cfi_offset 29, {}", lr - 8 - stack_bytes)?;
+                        }
+                        writeln!(w, "\t.cfi_offset 30, {}", lr - stack_bytes)?;
+                    }
+                    if !dynamic_frame {
+                        writeln!(w, "\t.cfi_def_cfa_offset {stack_bytes}")?;
+                    }
+                    writeln!(
+                        w,
+                        ".Lrnq_body_{name}:\n\t.loc {} {} {} prologue_end",
+                        pos.file, pos.line, pos.column
+                    )?;
+                    first_line = false;
+                    index += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if pair_saves {
+            let paired = emit_frame_pair(w, &instructions[index..])?;
+            if paired != 0 {
+                index += paired;
+                continue;
+            }
+        }
         if emit_register_binary(w, &instructions[index..])? {
             index += 2;
             continue;
@@ -3083,7 +3294,8 @@ fn emit_function(
                 AsmOperand::Reg(_)
                     | AsmOperand::Stack(_)
                     | AsmOperand::Data(_)
-                    | AsmOperand::TlsData(_, _)
+                    | AsmOperand::ExternData(_)
+                    | AsmOperand::TlsData(..)
             ) {
                 let mnemonic = if matches!(cc, CondCode::E) {
                     "cbnz"
@@ -3112,6 +3324,9 @@ fn emit_function(
             instr => emit_instruction(w, instr, target)?,
         }
         index += 1;
+    }
+    if debug {
+        writeln!(w, ".Lrnq_end_{name}:\n\t.cfi_endproc")?;
     }
     if target.os == TargetOs::Linux {
         writeln!(w, "\t.size {name}, .-{name}")?;
@@ -3223,28 +3438,6 @@ fn emit_macho_tls_static_var(
     writeln!(w, "\t.quad {}", init_label)
 }
 
-fn binary128_from_f64(value: f64) -> u128 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 63) as u128) << 127;
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let frac = (bits & ((1u64 << 52) - 1)) as u128;
-    if exp == 0 {
-        if frac == 0 {
-            return sign;
-        }
-        let top_bit = 127 - frac.leading_zeros() as i32;
-        let normalized = frac << (63 - top_bit);
-        let unbiased = top_bit - 1074;
-        let exponent = (unbiased + 16383) as u128;
-        return sign | (exponent << 112) | ((normalized & ((1u128 << 63) - 1)) << 49);
-    }
-    if exp == 0x7ff {
-        return sign | (0x7fffu128 << 112) | (frac << 60);
-    }
-    let exponent = (exp - 1023 + 16383) as u128;
-    sign | (exponent << 112) | (frac << 60)
-}
-
 fn emit_static_init(w: &mut dyn Write, init: &StaticInit, target: &Target) -> std::io::Result<()> {
     match init {
         StaticInit::CharInit(v) => writeln!(w, "\t.byte {}", *v as u8),
@@ -3266,7 +3459,7 @@ fn emit_static_init(w: &mut dyn Write, init: &StaticInit, target: &Target) -> st
         StaticInit::FloatInit(v) => writeln!(w, "\t.long {}", v.to_bits()),
         StaticInit::DoubleInit(v) => writeln!(w, "\t.quad {}", v.to_bits()),
         StaticInit::LongDoubleInit(v) => {
-            let bits = binary128_from_f64(*v);
+            let bits = v.quad_bits();
             writeln!(w, "\t.quad {}", bits as u64)?;
             writeln!(w, "\t.quad {}", (bits >> 64) as u64)
         }
@@ -3387,9 +3580,7 @@ fn emit_static_var(
             size,
             alignment_log2(alignment)?
         );
-    }
-
-    if let Some(section) = section.filter(|_| !sv.thread_local) {
+    } else if let Some(section) = section {
         crate::backend::common::emit_elf_data_section(w, section)?;
     } else if all_zero {
         writeln!(w, "\t.bss")?;

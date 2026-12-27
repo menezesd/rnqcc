@@ -1,6 +1,7 @@
 //! Specialize internal inline wrappers for asm immediates or switch selectors.
 //! The ABI is unchanged. A dynamic or address-taken use keeps the original
 //! wrapper reachable, so its unsatisfied constraint is still diagnosed.
+use super::addresses::Address;
 use super::constant_folding::fold_with_arguments;
 use super::instr_utils::for_each_instr_defined_var;
 use super::unreachable::unreachable_code_elimination;
@@ -16,12 +17,20 @@ pub(crate) fn needs_asm_constant(func: &TackyFunction) -> bool {
     })
 }
 
-fn immutable_arguments(func: &TackyFunction, args: &[Option<i64>]) -> HashMap<String, i64> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Argument {
+    Integer(i64),
+    Symbol(Address),
+}
+
+type Arguments = HashMap<String, Argument>;
+
+fn immutable_arguments(func: &TackyFunction, args: &[Option<Argument>]) -> Arguments {
     let mut known: HashMap<_, _> = func
         .params
         .iter()
         .zip(args)
-        .filter_map(|(name, value)| Some((name.clone(), (*value)?)))
+        .filter_map(|(name, value)| Some((name.clone(), value.clone()?)))
         .collect();
     for instr in &func.body {
         for_each_instr_defined_var(instr, |name| {
@@ -87,6 +96,15 @@ pub(crate) fn specialize_inline(
                     .iter()
                     .filter_map(direct_call)
                     .any(|name| diagnostic.contains(name))
+                    || f.body.iter().any(|i| {
+                        matches!(
+                            i,
+                            TackyInstr::Unary {
+                                op: TackyUnaryOp::IsConstant,
+                                ..
+                            }
+                        )
+                    })
                 {
                     required.insert(f.name.as_str());
                 }
@@ -158,7 +176,6 @@ pub(crate) fn specialize_inline(
         .collect();
     let mut cache = HashMap::new();
     // Process clones on a queue. The cache also breaks recursive cycles.
-    type Arguments = HashMap<String, i64>;
     let mut pending = VecDeque::new();
     let mut process = |f: &mut TackyFunction,
                        known: Option<Arguments>,
@@ -174,12 +191,25 @@ pub(crate) fn specialize_inline(
         {
             return;
         }
-        let known = known.unwrap_or_default();
-        let (mut analysis, _) = fold_with_arguments(f.body.clone(), types, Some(&known));
-        if !optional && needs_asm_constant(f) {
-            super::addresses::fold_asm_symbols(&mut analysis, types, &is_symbol);
+        let mut integers = HashMap::new();
+        let mut symbols = HashMap::new();
+        for (name, value) in known.unwrap_or_default() {
+            match value {
+                Argument::Integer(k) => {
+                    integers.insert(name, k);
+                }
+                Argument::Symbol(address) => {
+                    symbols.insert(name, address);
+                }
+            }
         }
-        for (instr, mut folded) in f.body.iter_mut().zip(analysis) {
+        let (mut analysis, _) = fold_with_arguments(f.body.clone(), types, Some(&integers));
+        let mut calls = if optional {
+            HashMap::new()
+        } else {
+            super::addresses::fold_asm_symbols(&mut analysis, types, &symbols, &is_symbol)
+        };
+        for (pos, (instr, mut folded)) in f.body.iter_mut().zip(analysis).enumerate() {
             match (&mut *instr, &mut folded) {
                 (
                     TackyInstr::FunCall {
@@ -197,8 +227,16 @@ pub(crate) fn specialize_inline(
                     }
                     let mut values: Vec<_> = args
                         .iter()
-                        .map(|v| match v {
-                            TackyVal::Constant(n) => Some(*n),
+                        .enumerate()
+                        .map(|(index, v)| match v {
+                            TackyVal::Constant(n) => Some(Argument::Integer(*n)),
+                            _ if matches!(
+                                types.get(&template.params[index]),
+                                Some(CType::Pointer | CType::Long | CType::ULong)
+                            ) =>
+                            {
+                                calls.remove(&(pos, index)).map(Argument::Symbol)
+                            }
                             _ => None,
                         })
                         .collect();
@@ -249,7 +287,20 @@ pub(crate) fn specialize_inline(
                 _ => {}
             }
         }
-        if !optional
+        // The templates were saved before this pass. A query still
+        // unknown in an asm specialization (or its dynamic fallback)
+        // must select the runtime path before checking immediates.
+        if !optional && super::resolve_constant_queries(f) {
+            for _ in 0..super::MAX_CLEANUP_ITERATIONS {
+                let (folded, changed) =
+                    fold_with_arguments(std::mem::take(&mut f.body), types, None);
+                let (body, pruned) = unreachable_code_elimination(folded, &HashSet::new());
+                f.body = body;
+                if !changed && !pruned {
+                    break;
+                }
+            }
+        } else if !optional
             && !specialized
             && !f.body.iter().any(|i| {
                 matches!(

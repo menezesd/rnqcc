@@ -42,6 +42,7 @@ struct LargeLocal {
 struct StackLayout {
     slots: HashMap<String, i32>,
     local_stack_size: i32,
+    storage: Vec<super::frame::Slot>,
     large_locals: Vec<LargeLocal>,
 }
 
@@ -2032,6 +2033,7 @@ fn aarch64_inline_asm_clobber(
             5 => ClobberedRegister::Gp(Reg::R8),
             6 => ClobberedRegister::Gp(Reg::R9),
             7 => ClobberedRegister::Gp(Reg::R12),
+            8 => ClobberedRegister::Gp(Reg::BX),
             11 => ClobberedRegister::Gp(Reg::R13),
             12 => ClobberedRegister::Gp(Reg::R14),
             13 => ClobberedRegister::Gp(Reg::R15),
@@ -2047,6 +2049,49 @@ fn aarch64_inline_asm_clobber(
             "unknown register '{name}' in inline asm clobber list"
         )),
     }
+}
+
+/// Compute extra operand registers after accounting for explicit clobbers.
+/// Firmware calls commonly clobber x0-x17 and require seven independent
+/// address operands. Keep x18 reserved, including on bare-metal targets.
+fn extra_asm_registers(asm: &TackyInlineAsm) -> Result<Vec<Reg>, String> {
+    use crate::backend::common::ClobberedRegister;
+    use TackyAsmOperandKind::*;
+    let required = asm
+        .operands
+        .iter()
+        .filter(|v| {
+            v.tied_to.is_none()
+                && matches!(
+                    v.kind,
+                    Reg {
+                        specific: None | Some('0'..='7')
+                    } | Mem
+                )
+        })
+        .count();
+    if required == 0 || required + asm.clobbers.len() <= AARCH64_INLINE_ASM_GP_POOL.len() {
+        return Ok(vec![]);
+    }
+    let mut free = AARCH64_INLINE_ASM_GP_POOL.to_vec();
+    let mut saved: Vec<_> = (19..=28).map(crate::types::Reg::ArmSaved).collect();
+    for name in &asm.clobbers {
+        let name = name.trim().trim_start_matches('%');
+        if matches!(name, "" | "cc" | "memory" | "dirflag" | "fpsr" | "flags") {
+            continue;
+        }
+        match aarch64_inline_asm_clobber(name)? {
+            ClobberedRegister::Gp(reg) => free.retain(|r| *r != reg),
+            ClobberedRegister::Saved(name) => {
+                if let Some(n) = name.strip_prefix('x').and_then(|v| v.parse().ok()) {
+                    saved.retain(|r| *r != crate::types::Reg::ArmSaved(n));
+                }
+            }
+            _ => (),
+        }
+    }
+    saved.truncate(required.saturating_sub(free.len()));
+    Ok(saved)
 }
 
 fn asm_type_for_val(val: &TackyVal, types: &IndexMap<String, CType>) -> Result<AsmType, String> {
@@ -2149,6 +2194,7 @@ fn intern_long_double_const(pool: &mut Vec<(String, f64)>, value: f64) -> String
 fn rewrite_long_double_immediates(instructions: &mut [AsmInstr], pool: &mut Vec<(String, f64)>) {
     for instr in instructions {
         match instr {
+            AsmInstr::Cmp(AsmType::LongDouble, AsmOperand::Imm(0), _) => continue,
             AsmInstr::Mov(AsmType::LongDouble, src, _)
             | AsmInstr::Binary(AsmType::LongDouble, _, src, _)
             | AsmInstr::Cmp(AsmType::LongDouble, src, _) => {
@@ -2243,15 +2289,25 @@ fn tls_name_offset(name: &str, tls_vars: &HashSet<String>) -> Option<TlsNameOffs
     }
 }
 
-fn rewrite_tls_operand(op: &mut AsmOperand, tls_vars: &HashSet<String>) {
-    if let AsmOperand::Data(name) = op {
-        if let Some(tls_offset) = tls_name_offset(name, tls_vars) {
-            *op = AsmOperand::TlsData(tls_offset.base, tls_offset.offset);
-        }
+fn rewrite_data_operands(
+    func: &mut AsmFunction,
+    tls_vars: &HashSet<String>,
+    got: &HashSet<&str>,
+    model: TlsModel,
+) {
+    if tls_vars.is_empty() && got.is_empty() {
+        return;
     }
-}
-
-fn rewrite_tls_operands(func: &mut AsmFunction, tls_vars: &HashSet<String>) {
+    let rewrite = |op: &mut AsmOperand| {
+        if let AsmOperand::Data(name) = op {
+            if let Some(tls_offset) = tls_name_offset(name, tls_vars) {
+                *op = AsmOperand::TlsData(tls_offset.base, tls_offset.offset, model);
+            } else if got.contains(split_data_offset(name).map_or(name.as_str(), |part| part.base))
+            {
+                *op = AsmOperand::ExternData(std::mem::take(name));
+            }
+        }
+    };
     for instr in &mut func.instructions {
         match instr {
             AsmInstr::Mov(_, src, dst)
@@ -2272,44 +2328,44 @@ fn rewrite_tls_operands(func: &mut AsmFunction, tls_vars: &HashSet<String>) {
             | AsmInstr::AArch64FloatToUInt(_, src, dst)
             | AsmInstr::AArch64FloatToDouble(src, dst)
             | AsmInstr::AArch64DoubleToFloat(src, dst) => {
-                rewrite_tls_operand(src, tls_vars);
-                rewrite_tls_operand(dst, tls_vars);
+                rewrite(src);
+                rewrite(dst);
             }
             AsmInstr::AArch64AddPtr(ptr, index, _, dst) => {
-                rewrite_tls_operand(ptr, tls_vars);
-                rewrite_tls_operand(index, tls_vars);
-                rewrite_tls_operand(dst, tls_vars);
+                rewrite(ptr);
+                rewrite(index);
+                rewrite(dst);
             }
             AsmInstr::AArch64Extr(high, low, _, dst) => {
-                rewrite_tls_operand(high, tls_vars);
-                rewrite_tls_operand(low, tls_vars);
-                rewrite_tls_operand(dst, tls_vars);
+                rewrite(high);
+                rewrite(low);
+                rewrite(dst);
             }
             AsmInstr::AArch64Umulh(left, right, dst) => {
-                rewrite_tls_operand(left, tls_vars);
-                rewrite_tls_operand(right, tls_vars);
-                rewrite_tls_operand(dst, tls_vars);
+                rewrite(left);
+                rewrite(right);
+                rewrite(dst);
             }
             AsmInstr::AArch64LoadAdjusted(_, src, _, _)
             | AsmInstr::AArch64StoreOutgoingArg(_, src, _, _) => {
-                rewrite_tls_operand(src, tls_vars);
+                rewrite(src);
             }
             AsmInstr::AArch64Rem(_, _, left, right, dst) => {
-                rewrite_tls_operand(left, tls_vars);
-                rewrite_tls_operand(right, tls_vars);
-                rewrite_tls_operand(dst, tls_vars);
+                rewrite(left);
+                rewrite(right);
+                rewrite(dst);
             }
             AsmInstr::AtomicRmw(_, _, _, dst)
             | AsmInstr::AtomicExchange(_, dst)
             | AsmInstr::AtomicCompareExchange(_, dst)
-            | AsmInstr::AtomicCompareSwap(_, _, dst) => rewrite_tls_operand(dst, tls_vars),
+            | AsmInstr::AtomicCompareSwap(_, _, dst) => rewrite(dst),
             AsmInstr::Unary(_, _, op)
             | AsmInstr::Idiv(_, op)
             | AsmInstr::Div(_, op)
             | AsmInstr::SetCC(_, op)
             | AsmInstr::Push(op)
             | AsmInstr::LoadIndirect(_, _, op)
-            | AsmInstr::StoreIndirect(_, op, _) => rewrite_tls_operand(op, tls_vars),
+            | AsmInstr::StoreIndirect(_, op, _) => rewrite(op),
             _ => {}
         }
     }
@@ -2802,13 +2858,15 @@ fn shareable_temp_intervals(
 
 fn collect_stack_slots(
     function: &TackyFunction,
-    types: &IndexMap<String, CType>,
-    array_sizes: &IndexMap<String, usize>,
-    var_struct_tags: &HashMap<String, String>,
-    struct_defs: &IndexMap<String, StructDef>,
-    global_vars: &HashSet<String>,
-    alignments: &IndexMap<String, usize>,
+    program: &TackyProgram,
+    defer_sharing: bool,
 ) -> Result<StackLayout, String> {
+    let types = &program.symbol_types;
+    let array_sizes = &program.array_sizes;
+    let var_struct_tags = &program.var_struct_tags;
+    let struct_defs = &program.struct_defs;
+    let global_vars = &program.global_vars;
+    let alignments = &program.symbol_alignments;
     let mut vars = Vec::with_capacity(
         function.params.len() + function.memory_param_blocks.len() + function.body.len() * 2,
     );
@@ -2924,11 +2982,11 @@ fn collect_stack_slots(
                 collect_var(src, &mut vars, &mut seen_vars, global_vars);
                 collect_var(dst, &mut vars, &mut seen_vars, global_vars);
             }
-            TackyInstr::Load { src_ptr, dst } => {
+            TackyInstr::Load { src_ptr, dst, .. } => {
                 collect_var(src_ptr, &mut vars, &mut seen_vars, global_vars);
                 collect_var(dst, &mut vars, &mut seen_vars, global_vars);
             }
-            TackyInstr::Store { src, dst_ptr } => {
+            TackyInstr::Store { src, dst_ptr, .. } => {
                 collect_var(src, &mut vars, &mut seen_vars, global_vars);
                 collect_var(dst_ptr, &mut vars, &mut seen_vars, global_vars);
             }
@@ -2987,6 +3045,7 @@ fn collect_stack_slots(
             TackyInstr::Jump(_)
             | TackyInstr::NonlocalJump(_)
             | TackyInstr::Label(_)
+            | TackyInstr::SourceLine(_)
             | TackyInstr::Nop
             | TackyInstr::Unreachable
             | TackyInstr::AtomicFence => {}
@@ -2994,9 +3053,10 @@ fn collect_stack_slots(
     }
 
     let mut slots = HashMap::with_capacity(vars.len());
+    let mut storage = Vec::with_capacity(vars.len());
     let mut large_locals = Vec::with_capacity(vars.len());
     let mut offset = 0i32;
-    let shareable = if std::env::var("RNQCC_NO_SLOT_SHARING").is_ok() {
+    let shareable = if defer_sharing || std::env::var("RNQCC_NO_SLOT_SHARING").is_ok() {
         HashMap::new()
     } else {
         shareable_temp_intervals(function, types, array_sizes, var_struct_tags, global_vars)
@@ -3059,8 +3119,14 @@ fn collect_stack_slots(
         };
         offset = align_to(offset, align)?;
         slots.insert(var, offset);
+        let size = size.max(MIN_STACK_SLOT_SIZE);
+        storage.push(super::frame::Slot {
+            offset,
+            size,
+            align,
+        });
         offset = offset
-            .checked_add(size.max(MIN_STACK_SLOT_SIZE))
+            .checked_add(size)
             .ok_or_else(|| "AArch64 stack frame size overflow".to_string())?;
     }
 
@@ -3096,6 +3162,11 @@ fn collect_stack_slots(
         } else {
             offset = align_to(offset, slot_align)?;
             let slot_offset = offset;
+            storage.push(super::frame::Slot {
+                offset,
+                size: slot_size,
+                align: slot_align,
+            });
             offset = offset
                 .checked_add(slot_size)
                 .ok_or_else(|| "AArch64 stack frame size overflow".to_string())?;
@@ -3107,6 +3178,7 @@ fn collect_stack_slots(
 
     Ok(StackLayout {
         slots,
+        storage,
         local_stack_size: align_to(offset, STACK_ALIGNMENT)?,
         large_locals,
     })
@@ -3473,8 +3545,8 @@ fn compute_register_candidates(
     }
 
     // Wide integers, long doubles and aggregates are lowered through direct
-    // stack-slot access, so every variable that shares an instruction with one
-    // must stay in memory.
+    // stack-slot access. GetAddress only needs the source in memory since
+    // the result uses the ordinary scalar destination path.
     let is_memory_only = |name: &str| {
         array_sizes.contains_key(name)
             || var_struct_tags.contains_key(name)
@@ -3484,6 +3556,14 @@ fn compute_register_candidates(
             )
     };
     for instr in body {
+        if let TackyInstr::GetAddress {
+            src: TackyVal::Var(name),
+            ..
+        } = instr
+        {
+            blocked.insert(name.clone());
+            continue;
+        }
         let mut vars: Vec<String> = Vec::new();
         crate::optimize::instr_utils::for_each_instr_defined_var(instr, |v| {
             vars.push(v.to_string())
@@ -3514,6 +3594,7 @@ fn compute_register_candidates(
 
 fn compute_ret_regs(
     function: &TackyFunction,
+    vectors: &IndexMap<String, usize>,
     types: &IndexMap<String, CType>,
     var_struct_tags: &HashMap<String, String>,
     struct_defs: &IndexMap<String, StructDef>,
@@ -3562,6 +3643,9 @@ fn compute_ret_regs(
 
     for instr in &function.body {
         if let TackyInstr::Return(TackyVal::Var(name)) = instr {
+            if vectors.contains_key(name) {
+                return vec![RegId::Xmm(XmmReg::XMM0)];
+            }
             if let Some(regs) = struct_return_regs(name) {
                 return regs;
             }
@@ -3800,34 +3884,77 @@ fn scalar_leaf(body: &[AsmInstr], before_allocation: bool) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+struct FunctionOptions {
+    no_coalescing: bool,
+    general_regs_only: bool,
+    optimize: bool,
+}
+
 fn convert_function(
     function: &TackyFunction,
     target: &Target,
     program: &TackyProgram,
     long_double_consts: &mut Vec<(String, f64)>,
-    no_coalescing: bool,
-    general_regs_only: bool,
+    options: FunctionOptions,
+    debug_frames: &mut HashMap<String, DebugFrame>,
 ) -> Result<AsmFunction, String> {
+    let FunctionOptions {
+        no_coalescing,
+        general_regs_only,
+        optimize,
+    } = options;
     let types = &program.symbol_types;
     let array_sizes = &program.array_sizes;
     let var_struct_tags = &program.var_struct_tags;
     let struct_defs = &program.struct_defs;
     let global_vars = &program.global_vars;
     let thread_local_vars = &program.thread_local_vars;
-    let alignments = &program.symbol_alignments;
+    // Short vectors share the SIMD/FP bank, independent of their lane
+    // type. Use the same raw D/Q moves as binary64 and binary128.
+    let abi_type = |val: &TackyVal| {
+        if let TackyVal::Var(name) = val {
+            match program.short_vectors.get(name) {
+                Some(8) => return Ok(AsmType::Double),
+                Some(16) => return Ok(AsmType::LongDouble),
+                _ => {}
+            }
+        }
+        asm_type_for_val(val, types)
+    };
     let safe_fused_destinations = single_use_fusion_destinations(function, global_vars);
-    let stack_layout = collect_stack_slots(
-        function,
-        types,
-        array_sizes,
-        var_struct_tags,
-        struct_defs,
-        global_vars,
-        alignments,
-    )?;
+    let debug = function
+        .body
+        .iter()
+        .any(|i| matches!(i, TackyInstr::SourceLine(_)));
+    // Fixed frames can be repacked after register allocation. Give the
+    // interference graph distinct initial slots there. For constrained
+    // frames, assign slots from the original live intervals just once.
+    let repackable = optimize
+        && !debug
+        && !function.body.iter().any(|i| {
+            matches!(
+                i,
+                TackyInstr::FrameAddress { .. }
+                    | TackyInstr::VaStart { .. }
+                    | TackyInstr::BuiltinSetjmp { .. }
+                    | TackyInstr::BuiltinLongjmp { .. }
+            ) || matches!(i, TackyInstr::InlineAsm(asm) if !asm.precise_clobbers)
+                || matches!(i, TackyInstr::FunCall { name, .. } if name == "__builtin_alloca")
+        });
+    let defer_sharing = repackable
+        && !no_coalescing
+        && aarch64_register_allocation_mode() != Aarch64RegAllocMode::Off
+        && function.memory_param_blocks.is_empty()
+        && function.params.len() <= ARG_REGS.len()
+        && !function
+            .params
+            .iter()
+            .any(|p| matches!(types.get(p), Some(CType::Int128 | CType::UInt128)));
+    let stack_layout = collect_stack_slots(function, program, defer_sharing)?;
     let raw_stack_slots = stack_layout.slots;
     let aliased = crate::backend::common::AliasedVars::new(&function.body, global_vars);
-    let register_vars = compute_register_candidates(
+    let mut register_vars = compute_register_candidates(
         &function.body,
         &raw_stack_slots,
         &aliased,
@@ -3836,6 +3963,9 @@ fn convert_function(
         var_struct_tags,
         global_vars,
     );
+    if debug {
+        register_vars.retain(|name| name.starts_with("__rnqcc_"));
+    }
     let stack_slots = RegisterStackSlots {
         slots: &raw_stack_slots,
         register_vars: &register_vars,
@@ -3858,6 +3988,17 @@ fn convert_function(
     let stack_size = va_base
         .checked_add(va_size)
         .ok_or("AArch64 va_list frame overflow")?;
+    let asm_base = stack_size;
+    let mut extra_slots = 0;
+    for instr in &function.body {
+        if let TackyInstr::InlineAsm(asm) = instr {
+            extra_slots = extra_slots.max(extra_asm_registers(asm)?.len());
+        }
+    }
+    let stack_size = stack_size
+        .checked_add(extra_slots as i32 * 8)
+        .ok_or("AArch64 inline assembly frame overflow")?;
+    let stack_size = align_to(stack_size, STACK_ALIGNMENT)?;
     let saves_link_register = function.body.iter().any(|instr| match instr {
         TackyInstr::FunCall { .. } => true,
         TackyInstr::Binary {
@@ -3936,7 +4077,7 @@ fn convert_function(
         if !general_regs_only {
             for (index, reg) in FP_ARG_REGS.into_iter().enumerate() {
                 instructions.push(AsmInstr::Mov(
-                    AsmType::Double,
+                    AsmType::LongDouble,
                     AsmOperand::Xmm(reg),
                     va_slot(96 + index as i32 * 16),
                 ));
@@ -4075,7 +4216,7 @@ fn convert_function(
 
         let param = &function.params[param_index];
         let value = TackyVal::Var(param.clone());
-        let ty = asm_type_for_val(&value, types)?;
+        let ty = abi_type(&value)?;
         let forced_stack = function.stack_params.contains(param);
         if ty == AsmType::Octword && !forced_stack && target.os == TargetOs::Linux {
             gp_param_count = gp_param_count.div_ceil(2) * 2;
@@ -4477,6 +4618,7 @@ fn convert_function(
                 Some(TackyInstr::Load {
                     src_ptr,
                     dst: value,
+                    ..
                 }),
             ) = (dst, next_instr)
             {
@@ -4583,7 +4725,7 @@ fn convert_function(
                 }
             }
         }
-        if let TackyInstr::Load { src_ptr, dst } = instr {
+        if let TackyInstr::Load { src_ptr, dst, .. } = instr {
             if is_returned_local(dst, next_instr, global_vars) {
                 if matches!(function.return_type, CType::Int128 | CType::UInt128)
                     && asm_type_for_val(dst, types)? == AsmType::Octword
@@ -4681,12 +4823,15 @@ fn convert_function(
                     && matches!(function.return_type, CType::Int128 | CType::UInt128)
                 {
                     match op {
+                        TackyUnaryOp::IsConstant | TackyUnaryOp::BitCount(..) => {
+                            return Err(format!("unlowered unary intrinsic {op:?}"))
+                        }
                         TackyUnaryOp::LogicalNot => {}
                         TackyUnaryOp::Negate | TackyUnaryOp::Complement => {
                             let asm_op = match op {
                                 TackyUnaryOp::Negate => AsmUnaryOp::Neg,
                                 TackyUnaryOp::Complement => AsmUnaryOp::Not,
-                                TackyUnaryOp::LogicalNot => unreachable!(),
+                                _ => unreachable!(),
                             };
                             emit_i128_unary(
                                 &mut instructions,
@@ -4742,7 +4887,7 @@ fn convert_function(
                         let asm_op = match op {
                             TackyUnaryOp::Negate => AsmUnaryOp::Neg,
                             TackyUnaryOp::Complement => AsmUnaryOp::Not,
-                            TackyUnaryOp::LogicalNot => unreachable!(),
+                            _ => unreachable!(),
                         };
                         instructions.push(AsmInstr::Mov(
                             ty,
@@ -5043,10 +5188,21 @@ fn convert_function(
             TackyInstr::Unreachable => {
                 instructions.push(AsmInstr::Unreachable);
             }
+            TackyInstr::SourceLine(pos) => instructions.push(AsmInstr::SourceLine(*pos)),
             TackyInstr::Nop => {}
             TackyInstr::InlineAsm(asm) => {
+                let extra = extra_asm_registers(asm)?;
+                let slot = |i: usize| AsmOperand::Stack(i64::from(asm_base) + 8 * i as i64);
+                for (i, &reg) in extra.iter().enumerate() {
+                    instructions.push(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        AsmOperand::Reg(reg),
+                        slot(i),
+                    ));
+                }
+                let pool = [AARCH64_INLINE_ASM_GP_POOL.as_slice(), extra.as_slice()].concat();
                 let target = crate::backend::common::InlineAsmTarget {
-                    gp_pool: &AARCH64_INLINE_ASM_GP_POOL,
+                    gp_pool: &pool,
                     fp_pool: &AARCH64_INLINE_ASM_FP_POOL,
                     is_x86: false,
                     clobber: &aarch64_inline_asm_clobber,
@@ -5055,9 +5211,25 @@ fn convert_function(
                     asm,
                     &target,
                     &mut |val| val_operand(val, &stack_slots, global_vars),
-                    &mut |val| asm_type_for_val(val, types),
+                    &mut |val| {
+                        if let TackyVal::Var(name) = val {
+                            match program.short_vectors.get(name) {
+                                Some(16) => return Ok(AsmType::LongDouble),
+                                Some(8) => return Ok(AsmType::Double),
+                                _ => {}
+                            }
+                        }
+                        asm_type_for_val(val, types)
+                    },
                     &mut instructions,
                 )?;
+                for (i, &reg) in extra.iter().enumerate().rev() {
+                    instructions.push(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        slot(i),
+                        AsmOperand::Reg(reg),
+                    ));
+                }
             }
             TackyInstr::AtomicFence => {
                 instructions.push(AsmInstr::AtomicFence);
@@ -5241,7 +5413,7 @@ fn convert_function(
                     continue;
                 }
                 let ty = match val {
-                    TackyVal::Var(_) => asm_type_for_val(val, types)?,
+                    TackyVal::Var(_) => abi_type(val)?,
                     _ => function.return_type.into(),
                 };
                 if ty == AsmType::Octword {
@@ -5605,6 +5777,9 @@ fn convert_function(
                     continue;
                 }
                 let asm_op = match op {
+                    TackyUnaryOp::IsConstant | TackyUnaryOp::BitCount(..) => {
+                        return Err(format!("unlowered unary intrinsic {op:?}"))
+                    }
                     TackyUnaryOp::Negate => AsmUnaryOp::Neg,
                     TackyUnaryOp::Complement => AsmUnaryOp::Not,
                     TackyUnaryOp::LogicalNot => {
@@ -5732,7 +5907,7 @@ fn convert_function(
                     ));
                 }
             }
-            TackyInstr::Load { src_ptr, dst } => {
+            TackyInstr::Load { src_ptr, dst, .. } => {
                 let dst_ty = asm_type_for_val(dst, types)?;
                 instructions.push(AsmInstr::Mov(
                     AsmType::Quadword,
@@ -5745,7 +5920,7 @@ fn convert_function(
                     val_operand(dst, &stack_slots, global_vars)?,
                 ));
             }
-            TackyInstr::Store { src, dst_ptr } => {
+            TackyInstr::Store { src, dst_ptr, .. } => {
                 let src_ty = asm_type_for_val(src, types)?;
                 instructions.push(AsmInstr::Mov(
                     AsmType::Quadword,
@@ -6026,7 +6201,7 @@ fn convert_function(
                     }
 
                     let arg = &args[arg_index];
-                    let ty = asm_type_for_val(arg, types)?;
+                    let ty = abi_type(arg)?;
                     let force_stack_for_darwin_vararg = *variadic
                         && target.os == TargetOs::MacOs
                         && arg_index >= *fixed_flat_arg_count;
@@ -6333,7 +6508,7 @@ fn convert_function(
                     )?;
                     continue;
                 }
-                let dst_ty = asm_type_for_val(dst, types)?;
+                let dst_ty = abi_type(dst)?;
                 if dst_ty == AsmType::Octword {
                     let dst_op = val_operand(dst, &stack_slots, global_vars)?;
                     instructions.push(AsmInstr::Mov(
@@ -6595,23 +6770,37 @@ fn convert_function(
         global: function.global,
         instructions,
     };
-    let ret_regs = compute_ret_regs(function, types, var_struct_tags, struct_defs);
+    let ret_regs = compute_ret_regs(
+        function,
+        &program.short_vectors,
+        types,
+        var_struct_tags,
+        struct_defs,
+    );
     let leaf = scalar_leaf(&asm_function.instructions, true);
-    let profile = if leaf {
-        &crate::backend::regalloc::AARCH64_LEAF_PROFILE
-    } else {
-        &crate::backend::regalloc::AARCH64_REG_ALLOC_PROFILE
-    };
+    // Only grow a fixed frame whose caller's SP is never addressed. This
+    // excludes incoming stack arguments, varargs, VLA frames and direct
+    // references to the frame. Inline asm can reserve x19..x28 independently.
+    let reshape_frame = repackable
+        && !varargs
+        && stack_param_bytes == 0
+        && large_stack_size == 0
+        && frame_size > 0
+        && !super::uses_dynamic_stack(&asm_function.instructions);
+    let profile = crate::backend::regalloc::arm_profile(
+        leaf,
+        reshape_frame,
+        stack_layout.storage.len() < raw_stack_slots.len(),
+    );
     let allocation = crate::backend::regalloc::allocate_registers(
         &mut asm_function,
         |name| aliased.contains(name),
         types,
         array_sizes,
         &ret_regs,
-        profile,
+        &profile,
         no_coalescing,
     );
-    debug_assert!(allocation.callee_saved.is_empty());
     // The 16-byte link save area holds the previous FP followed by LR.
     let frame_base = if super::uses_dynamic_stack(&asm_function.instructions) {
         Some(i64::from(link_register_offset.ok_or("alloca requires a frame record")?) - 8)
@@ -6619,7 +6808,34 @@ fn convert_function(
         None
     };
     replace_spilled_pseudos(&mut asm_function, &raw_stack_slots, frame_base)?;
-    if leaf && scalar_leaf(&asm_function.instructions, false) {
+    if debug {
+        let slots = raw_stack_slots
+            .iter()
+            .filter(|(name, _)| !name.starts_with("__rnqcc_"))
+            .map(|(name, offset)| (name.clone(), i64::from(*offset) - frame_base.unwrap_or(0)))
+            .collect();
+        debug_frames.insert(
+            function.name.clone(),
+            DebugFrame {
+                register: if frame_base.is_some() { 29 } else { 31 },
+                slots,
+            },
+        );
+    }
+    if reshape_frame {
+        let locals = super::frame::compact_locals(
+            &mut asm_function.instructions,
+            &stack_layout.storage,
+            stack_size,
+        );
+        super::frame::finish_frame(
+            &mut asm_function.instructions,
+            frame_size,
+            locals,
+            saves_link_register,
+            allocation,
+        )?;
+    } else if leaf && scalar_leaf(&asm_function.instructions, false) {
         asm_function.instructions.retain(|instr| {
             !matches!(
                 instr,
@@ -6636,7 +6852,7 @@ pub fn gen(
     target: &Target,
     no_coalescing: bool,
 ) -> Result<AsmProgram, String> {
-    gen_with_options(program, target, no_coalescing, false)
+    gen_with_options(program, target, no_coalescing, false, false, false)
 }
 
 pub(crate) fn gen_with_options(
@@ -6644,8 +6860,43 @@ pub(crate) fn gen_with_options(
     target: &Target,
     no_coalescing: bool,
     general_regs_only: bool,
+    pic: bool,
+    optimize: bool,
 ) -> Result<AsmProgram, String> {
+    // Default-visible definitions and unresolved names may be interposed.
+    // Keep direct addressing for local constants, functions and static data.
+    let mut got = HashSet::new();
+    if target.os == TargetOs::Linux {
+        // Even in non-PIC code an undefined weak symbol can resolve to zero.
+        // That address may be outside ADRP range, and the linker cannot bind
+        // a direct page-relative access in a relocatable kernel.
+        for item in &program.top_level {
+            if let TackyTopLevel::StaticVar(v) = item {
+                if let Some((SymbolAttribute::Weak, name)) = SymbolAttribute::from_marker(&v.name) {
+                    got.insert(name);
+                }
+            }
+        }
+    }
+    if pic && target.os == TargetOs::Linux {
+        got.extend(program.extern_vars.iter().map(String::as_str));
+        for item in &program.top_level {
+            match item {
+                TackyTopLevel::StaticVar(v) if v.global => {
+                    got.insert(&v.name);
+                }
+                TackyTopLevel::Function(f) if f.global => {
+                    got.insert(&f.name);
+                }
+                TackyTopLevel::Alias { name, .. } => {
+                    got.insert(name);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut top_level = Vec::with_capacity(program.top_level.len());
+    let mut debug_frames = HashMap::new();
     let mut long_double_consts = Vec::with_capacity(program.top_level.len());
     for item in &program.top_level {
         match item {
@@ -6655,10 +6906,19 @@ pub(crate) fn gen_with_options(
                     target,
                     program,
                     &mut long_double_consts,
-                    no_coalescing,
-                    general_regs_only,
+                    FunctionOptions {
+                        no_coalescing,
+                        general_regs_only,
+                        optimize,
+                    },
+                    &mut debug_frames,
                 )?;
-                rewrite_tls_operands(&mut function, &program.thread_local_vars);
+                let tls_model = if pic && target.os == TargetOs::Linux {
+                    TlsModel::Descriptor
+                } else {
+                    TlsModel::LocalExec
+                };
+                rewrite_data_operands(&mut function, &program.thread_local_vars, &got, tls_model);
                 top_level.push(AsmTopLevel::Function(function));
             }
             TackyTopLevel::StaticVar(sv) => {
@@ -6690,10 +6950,13 @@ pub(crate) fn gen_with_options(
         top_level.push(AsmTopLevel::StaticConstant(AsmStaticConstant {
             name,
             alignment: 16,
-            init: StaticInit::LongDoubleInit(value),
+            init: StaticInit::LongDoubleInit(value.into()),
         }));
     }
-    Ok(AsmProgram { top_level })
+    Ok(AsmProgram {
+        top_level,
+        debug_frames,
+    })
 }
 
 #[cfg(test)]
@@ -6822,6 +7085,7 @@ mod tests {
             struct_param_groups: Vec::new(),
             hfa_param_groups: Vec::new(),
             return_hfa: None,
+            variadic: false,
             hidden_return: false,
         }
     }
@@ -6837,6 +7101,7 @@ mod tests {
 
         compute_ret_regs(
             &struct_function_returning(),
+            &IndexMap::new(),
             &types,
             &var_struct_tags,
             &struct_defs,

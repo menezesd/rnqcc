@@ -12,7 +12,17 @@ const CORE_BUILTIN_PROBES: &[&str] = &[
     "__builtin_shuffle",
     "__builtin_constant_p",
     "__builtin_classify_type",
+    "__builtin_shufflevector",
     "__builtin_signbit",
+    "__builtin_signbitf",
+    "__builtin_signbitl",
+    "__builtin_isinf_sign",
+    "__builtin_isfinite",
+    "__builtin_fpclassify",
+    "__builtin_isnormal",
+    "__builtin_isnan",
+    "__builtin_isnanf",
+    "__builtin_isnanl",
     "__builtin_assume",
     "__builtin_assume_aligned",
     "__builtin_prefetch",
@@ -166,6 +176,7 @@ const CONTROL_AND_CALL_BUILTIN_PROBES: &[&str] = &[
     "__builtin_frame_address",
     "__builtin_extract_return_addr",
     "__builtin_alloca",
+    "__builtin_alloca_uninitialized",
     "__builtin_malloc",
     "__builtin_free",
 ];
@@ -258,6 +269,7 @@ fn has_atomic_builtin(name: &str) -> bool {
 }
 
 const LAYOUT_OR_CODEGEN_ATTRIBUTE_PROBES: &[&str] = &[
+    "error",
     "aligned",
     "align",
     "alias",

@@ -6,6 +6,9 @@
 pub enum Arch {
     X86_64,
     AArch64,
+    I386,
+    Code16,
+    Riscv64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,14 +23,85 @@ pub struct Target {
     pub os: TargetOs,
 }
 
+impl Arch {
+    pub fn is_ilp32(self) -> bool {
+        matches!(self, Self::I386 | Self::Code16)
+    }
+
+    pub fn uses_llvm(self) -> bool {
+        self.is_ilp32() || self == Self::Riscv64
+    }
+
+    pub fn is_x86(self) -> bool {
+        matches!(self, Self::X86_64 | Self::I386 | Self::Code16)
+    }
+}
+
+// The front end has layout queries deep inside the AST and constant evaluator.
+// Scope the data model to one translation unit. Nested invocations and parallel
+// builds must never change each other's pointer widths.
+thread_local! {
+    static ILP32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNSIGNED_CHAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn pointer_size() -> usize {
+    if ILP32.get() {
+        4
+    } else {
+        8
+    }
+}
+
 impl Target {
-    pub const SUPPORTED: [Self; 4] = [
+    pub fn unsigned_char(self) -> bool {
+        UNSIGNED_CHAR.get().unwrap_or_else(|| {
+            matches!(self.arch, Arch::AArch64 | Arch::Riscv64) && self.os == TargetOs::Linux
+        })
+    }
+
+    pub fn with_layout<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.with_char_layout(UNSIGNED_CHAR.get(), f)
+    }
+
+    pub(crate) fn with_char_layout<T>(
+        &self,
+        unsigned_char: Option<bool>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(bool, Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ILP32.set(self.0);
+                UNSIGNED_CHAR.set(self.1);
+            }
+        }
+        let _restore = Restore(
+            ILP32.replace(self.arch.is_ilp32()),
+            UNSIGNED_CHAR.replace(unsigned_char),
+        );
+        f()
+    }
+
+    pub const SUPPORTED: [Self; 7] = [
         Self::x86_64_linux(),
         Self::x86_64_macos(),
         Self::aarch64_linux(),
         Self::aarch64_macos(),
+        Self::i386_linux(),
+        Self::code16_linux(),
+        Self::riscv64_linux(),
     ];
-    pub const ALIASES: [(&'static str, Self); 14] = [
+    pub const ALIASES: [(&'static str, Self); 23] = [
+        ("i386-linux", Self::i386_linux()),
+        ("i686-linux", Self::i386_linux()),
+        ("i386-unknown-linux-gnu", Self::i386_linux()),
+        ("i686-linux-gnu", Self::i386_linux()),
+        ("i386-16-linux", Self::code16_linux()),
+        ("i386-unknown-linux-code16", Self::code16_linux()),
+        ("riscv64-linux", Self::riscv64_linux()),
+        ("riscv64-linux-gnu", Self::riscv64_linux()),
+        ("riscv64-unknown-linux-gnu", Self::riscv64_linux()),
         ("linux", Self::x86_64_linux()),
         ("osx", Self::x86_64_macos()),
         ("macos", Self::x86_64_macos()),
@@ -43,6 +117,25 @@ impl Target {
         ("aarch64-macos", Self::aarch64_macos()),
         ("aarch64-apple-darwin", Self::aarch64_macos()),
     ];
+    pub const fn i386_linux() -> Self {
+        Self {
+            arch: Arch::I386,
+            os: TargetOs::Linux,
+        }
+    }
+    pub const fn code16_linux() -> Self {
+        Self {
+            arch: Arch::Code16,
+            os: TargetOs::Linux,
+        }
+    }
+    pub const fn riscv64_linux() -> Self {
+        Self {
+            arch: Arch::Riscv64,
+            os: TargetOs::Linux,
+        }
+    }
+
     pub const fn x86_64_linux() -> Self {
         Target {
             arch: Arch::X86_64,
@@ -110,6 +203,9 @@ impl Target {
 
     pub fn triple_name(&self) -> &'static str {
         match (self.arch, self.os) {
+            (Arch::I386, _) => "i386-linux",
+            (Arch::Code16, _) => "i386-16-linux",
+            (Arch::Riscv64, _) => "riscv64-linux",
             (Arch::X86_64, TargetOs::Linux) => "x86_64-linux",
             (Arch::X86_64, TargetOs::MacOs) => "x86_64-macos",
             (Arch::AArch64, TargetOs::Linux) => "aarch64-linux",
@@ -130,7 +226,7 @@ impl Target {
         match (self.arch, self.os) {
             (Arch::X86_64, TargetOs::MacOs) => vec!["-arch", "x86_64"],
             (Arch::AArch64, TargetOs::MacOs) => vec!["-arch", "arm64"],
-            (_, TargetOs::Linux) => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
@@ -141,6 +237,7 @@ impl Target {
 
     pub fn long_double_size(&self) -> usize {
         match (self.arch, self.os) {
+            (Arch::I386 | Arch::Code16, _) => 12,
             (Arch::AArch64, TargetOs::MacOs) => 8,
             _ => 16,
         }

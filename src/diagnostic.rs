@@ -30,6 +30,11 @@ pub enum WarningKind {
     MissingReturn {
         function: String,
     },
+    Uninitialized {
+        name: String,
+        function: String,
+        maybe: bool,
+    },
     NegativeShiftCount,
     CompareDistinctPointerTypes,
     DeprecatedDeclaration {
@@ -56,6 +61,16 @@ impl Warning {
                 format!(
                     "non-void function '{}' may exit without returning a value",
                     function
+                )
+            }
+            WarningKind::Uninitialized {
+                name,
+                function,
+                maybe,
+            } => {
+                let verb = if *maybe { "may be" } else { "is" };
+                format!(
+                    "variable '{name}' {verb} used uninitialized in '{function}' [-Wuninitialized]"
                 )
             }
             WarningKind::NegativeShiftCount => "shift count is negative".to_string(),

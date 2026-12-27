@@ -12,6 +12,14 @@ pub fn is_ident_continue(ch: char) -> bool {
 
 /// Splits physical lines joined by backslash-newline (or backslash-CR, backslash-CR-LF).
 pub fn splice_continued_lines(source: &str) -> String {
+    splice_with_line_counts(source).0
+}
+
+/// Count physical source lines consumed by each logical line. Directives
+/// can span lines without moving subsequent __LINE__ and #line locations.
+pub fn splice_with_line_counts(source: &str) -> (String, Vec<usize>) {
+    let mut counts = Vec::new();
+    let mut lines = 1;
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -19,10 +27,12 @@ pub fn splice_continued_lines(source: &str) -> String {
             match chars.peek().copied() {
                 Some('\n') => {
                     chars.next();
+                    lines += 1;
                     continue;
                 }
                 Some('\r') => {
                     chars.next();
+                    lines += 1;
                     if matches!(chars.peek(), Some('\n')) {
                         chars.next();
                     }
@@ -31,13 +41,31 @@ pub fn splice_continued_lines(source: &str) -> String {
                 _ => {}
             }
         }
+        if ch == '\n' || (ch == '\r' && chars.peek() != Some(&'\n')) {
+            counts.push(lines);
+            lines = 1;
+        }
         out.push(ch);
     }
-    out
+    counts.push(lines);
+    (out, counts)
 }
 
 /// Strips C comments (// and /* */) from source text, respecting string/char literals.
 pub fn strip_comments(source: &str) -> Result<String, String> {
+    strip_comments_with_hash(source, false)
+}
+
+/// x86 and RISC-V accept a hash comment after an instruction. Ignore quotes
+/// within the comment, while leaving CPP # and ## on directive lines intact.
+pub fn strip_comments_with_hash(source: &str, hash: bool) -> Result<String, String> {
+    fn line_prefix(s: &str) -> &str {
+        s.rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or_default()
+            .trim_start()
+    }
+    let mut following_lines = String::new();
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -56,6 +84,9 @@ pub fn strip_comments(source: &str) -> Result<String, String> {
                 let mut escaped = false;
                 for inner in chars.by_ref() {
                     out.push(inner);
+                    if matches!(inner, '\n' | '\r') {
+                        break;
+                    }
                     if escaped {
                         escaped = false;
                     } else if inner == '\\' {
@@ -65,22 +96,32 @@ pub fn strip_comments(source: &str) -> Result<String, String> {
                     }
                 }
             }
+            '#' if hash && {
+                let prefix = line_prefix(&out);
+                !prefix.is_empty() && !prefix.starts_with('#') && !prefix.starts_with("%:")
+            } =>
+            {
+                while chars.next_if(|c| !matches!(c, '\n' | '\r')).is_some() {}
+            }
             '/' if matches!(chars.peek(), Some('/')) => {
-                chars.next();
-                for inner in chars.by_ref() {
-                    if matches!(inner, '\n' | '\r') {
-                        out.push(inner);
-                        break;
-                    }
-                }
+                while chars.next_if(|c| !matches!(c, '\n' | '\r')).is_some() {}
             }
             '/' if matches!(chars.peek(), Some('*')) => {
                 chars.next();
                 let mut closed = false;
+                // A block comment is a single space even across lines.
+                // Defer its newlines until the end of the directive so it
+                // stays a single directive and subsequent __LINE__ is exact.
+                let prefix = line_prefix(&out);
+                let directive = prefix.starts_with('#') || prefix.starts_with("%:");
                 let mut previous = '\0';
                 for inner in chars.by_ref() {
                     if matches!(inner, '\n' | '\r') {
-                        out.push(inner);
+                        if directive {
+                            following_lines.push(inner);
+                        } else {
+                            out.push(inner);
+                        }
                     } else if previous == '*' && inner == '/' {
                         closed = true;
                         break;
@@ -91,6 +132,11 @@ pub fn strip_comments(source: &str) -> Result<String, String> {
                     return Err("unterminated block comment in preprocessor input".to_string());
                 }
                 out.push(' ');
+            }
+            '\n' | '\r' if !following_lines.is_empty() => {
+                out.push_str(&following_lines);
+                following_lines.clear();
+                out.push(ch);
             }
             _ => out.push(ch),
         }

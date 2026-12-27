@@ -5,6 +5,68 @@
 
 use super::*;
 
+impl TackyGen {
+    /// Evaluate the long double parts before the ordinary scalar evaluator
+    /// reduces its result to 64 bits. Other operands keep their C type until
+    /// the usual arithmetic conversions (in particular, integer division).
+    fn wide_float_value(&self, exp: &Exp) -> Option<LongDouble> {
+        match exp {
+            Exp::LongDoubleConstant(value) => return Some(*value),
+            Exp::ArrayInit(values) if values.len() == 1 => {
+                return self.wide_float_value(&values[0])
+            }
+            Exp::Cast(CType::LongDouble, _, expr) => return self.wide_float_value(expr),
+            Exp::Int128Constant(n) => return Some(LongDouble::from_signed(*n)),
+            Exp::UInt128Constant(n) => return Some(LongDouble::from_unsigned(*n)),
+            _ => {}
+        }
+        if eval_static_integer_expr_ctype(exp, &self.full_types) == Some(CType::LongDouble) {
+            match exp {
+                Exp::Unary(UnaryOp::Negate, expr) => {
+                    return Some(self.wide_float_value(expr)?.negate())
+                }
+                Exp::Binary(op, a, b) => {
+                    return self.wide_float_value(a)?.binary(
+                        op,
+                        self.wide_float_value(b)?,
+                        self.target,
+                    );
+                }
+                Exp::Conditional(cond, a, b) => {
+                    let taken = eval_static_condition(
+                        cond,
+                        &self.struct_defs,
+                        &self.full_types,
+                        &self.static_const_values,
+                    )?;
+                    return self.wide_float_value(if taken { a } else { b });
+                }
+                _ => {}
+            }
+        }
+        let raw = self.eval_static_constant_init(&Some(exp.clone())).ok()?;
+        Some(if raw.source_is_double {
+            LongDouble::from(f64::from_bits(raw.value as u64))
+        } else if raw.source_is_unsigned {
+            LongDouble::from_unsigned(raw.value as u64 as u128)
+        } else {
+            LongDouble::from_signed(raw.value as i128)
+        })
+    }
+
+    pub(super) fn wide_float_init(&self, ty: CType, expression: &Exp) -> Option<StaticInit> {
+        if ty != CType::LongDouble {
+            return None;
+        }
+        let value = self.wide_float_value(expression)?;
+        Some(if value.quad_bits() == 0 {
+            StaticInit::ZeroInit(ty.size() as usize)
+        } else {
+            StaticInit::LongDoubleInit(value)
+        })
+    }
+}
+
 pub(super) fn eval_static_condition(
     cond: &Exp,
     struct_defs: &IndexMap<String, StructDef>,
@@ -154,13 +216,14 @@ pub(super) fn make_static_init(val: i64, t: CType) -> StaticInit {
             CType::Bool => StaticInit::UCharInit((val != 0) as u8),
             CType::Int => StaticInit::IntInit(val as i32),
             CType::UInt => StaticInit::UIntInit(val as u32),
+            CType::Pointer if pointer_size() == 4 => StaticInit::UIntInit(val as u32),
             CType::Long | CType::Pointer => StaticInit::LongInit(val),
             CType::ULong => StaticInit::ULongInit(val as u64),
             CType::Int128 => StaticInit::Int128Init(val as i128),
             CType::UInt128 => StaticInit::UInt128Init(val as u64 as u128),
             CType::Float => StaticInit::FloatInit(f32::from_bits(val as u32)),
             CType::Double => StaticInit::DoubleInit(f64::from_bits(val as u64)),
-            CType::LongDouble => StaticInit::LongDoubleInit(f64::from_bits(val as u64)),
+            CType::LongDouble => StaticInit::LongDoubleInit(f64::from_bits(val as u64).into()),
             CType::Void | CType::Struct => StaticInit::ZeroInit(0),
         }
     }
@@ -186,6 +249,10 @@ pub(super) fn eval_static_expr_full_type(
 ) -> Option<FullType> {
     match exp {
         Exp::Var(name) => full_types.get(name).cloned(),
+        Exp::FunctionCall(name, _) => full_types.get(name)?.call_result().cloned(),
+        Exp::IndirectCall(callee, _) => eval_static_expr_full_type(callee, full_types)?
+            .call_result()
+            .cloned(),
         Exp::StringLiteral(s) => Some(FullType::Array {
             elem: Box::new(FullType::Scalar(CType::Char)),
             size: c_string_byte_len(s) + 1,
@@ -241,6 +308,7 @@ pub(super) fn eval_static_expr_full_type_with_structs(
     let recurse =
         |inner: &Exp| eval_static_expr_full_type_with_structs(inner, full_types, struct_defs);
     match exp {
+        Exp::IndirectCall(callee, _) => recurse(callee)?.call_result().cloned(),
         Exp::Dot(base, member) => member_type(recurse(base)?, member),
         Exp::Arrow(base, member) => match recurse(base)? {
             FullType::Pointer(pointee) | FullType::Array { elem: pointee, .. } => {
@@ -293,7 +361,7 @@ pub(super) fn eval_static_integer_expr_ctype(
         Exp::FunctionCall(name, args) if static_floating_builtin(name, args).is_some() => {
             Some(CType::Double)
         }
-        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::ULong),
+        Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => Some(CType::size_type()),
         Exp::Cast(ctype, None, _) => Some(*ctype),
         Exp::Cast(_, Some(ft), _) => Some(ft.to_ctype()),
         Exp::Unary(UnaryOp::Negate | UnaryOp::Complement, inner) => {
@@ -433,9 +501,12 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
         }
         Exp::Int128Constant(c) => Some(static_integer_constant(*c as i64, false, false)),
         Exp::UInt128Constant(c) => Some(static_integer_constant(*c as i64, false, true)),
-        Exp::DoubleConstant(d) | Exp::LongDoubleConstant(d) => {
-            Some(static_integer_constant(d.to_bits() as i64, true, false))
-        }
+        Exp::LongDoubleConstant(d) => Some(static_integer_constant(
+            d.to_f64().to_bits() as i64,
+            true,
+            false,
+        )),
+        Exp::DoubleConstant(d) => Some(static_integer_constant(d.to_bits() as i64, true, false)),
         Exp::FunctionCall(name, _) if name == "__builtin_constant_p" => {
             Some(static_integer_constant(0, false, false))
         }

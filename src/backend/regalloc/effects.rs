@@ -57,8 +57,8 @@ fn reg_effects<'a>(used: Vec<RegRef<'a>>, updated: Vec<RegRef<'a>>) -> RegEffect
 
 pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile) -> RegEffects<'a> {
     match instr {
-        // Inline asm reads its input registers and, like a call, may clobber
-        // every caller-saved register (its operands are drawn from them).
+        // User templates may make calls. Compiler-selected sequences have
+        // complete effects and keep other register values alive.
         AsmInstr::InlineAsm(asm) => {
             let mut used = Vec::with_capacity(asm.reads.len());
             for read in &asm.reads {
@@ -70,8 +70,10 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
             for write in &asm.writes {
                 push_operand_writes(&mut updated, write);
             }
-            updated.extend(profile.caller_saved_gp.iter().map(|reg| RegRef::Gp(*reg)));
-            updated.extend(profile.caller_saved_xmm.iter().map(|reg| RegRef::Xmm(*reg)));
+            if !asm.precise_clobbers {
+                updated.extend(profile.caller_saved_gp.iter().map(|reg| RegRef::Gp(*reg)));
+                updated.extend(profile.caller_saved_xmm.iter().map(|reg| RegRef::Xmm(*reg)));
+            }
             reg_effects(used, updated)
         }
         AsmInstr::Mov(_, src, dst) => {
@@ -382,6 +384,7 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
         | AsmInstr::Jmp(_)
         | AsmInstr::NonlocalJmp(_)
         | AsmInstr::JmpCC(_, _)
+        | AsmInstr::SourceLine(_)
         | AsmInstr::Label(_)
         | AsmInstr::AllocateStack(_)
         | AsmInstr::DeallocateStack(_)
@@ -406,7 +409,7 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
 ///
 /// This is the only list of rewritable operands, so an instruction whose
 /// registers are reported by [`reg_effects_of`] must also be covered here.
-pub(super) fn for_each_operand_mut(instr: &mut AsmInstr, mut f: impl FnMut(&mut AsmOperand)) {
+pub(crate) fn for_each_operand_mut(instr: &mut AsmInstr, mut f: impl FnMut(&mut AsmOperand)) {
     match instr {
         AsmInstr::Mov(_, src, dst) | AsmInstr::Cmp(_, src, dst) => {
             f(src);
@@ -514,6 +517,7 @@ pub(super) fn for_each_operand_mut(instr: &mut AsmInstr, mut f: impl FnMut(&mut 
         AsmInstr::CopyToStackArg { src_ptr, .. } => {
             f(src_ptr);
         }
+        AsmInstr::CopyFromStackArg { dst, .. } => f(dst),
         AsmInstr::BuiltinSetjmp { buf, dst, .. } => {
             f(buf);
             f(dst);

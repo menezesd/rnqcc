@@ -1,6 +1,7 @@
 // ============================================================
 // Target & Compiler Stage (re-exported from target module)
 // ============================================================
+pub use crate::long_double::LongDouble;
 pub use crate::target::*;
 
 use indexmap::IndexMap;
@@ -118,9 +119,7 @@ pub enum CType {
     Bool,
     /// Struct type (tag tracked separately via FullType)
     Struct,
-    /// Pointer to some type. We don't track the pointee type at the assembly level —
-    /// all pointers are 8 bytes. The pointee type is only needed for type checking
-    /// which we handle during parsing/TACKY generation.
+    /// Pointee metadata lives in FullType. The storage width follows the data model.
     Pointer,
     Void,
 }
@@ -175,7 +174,7 @@ pub fn c_string_truncate_bytes(s: &str, max_bytes: usize) -> String {
 
 impl CType {
     pub fn plain_char_for(target: Target) -> Self {
-        if target.arch == Arch::AArch64 && target.os == TargetOs::Linux {
+        if target.unsigned_char() {
             CType::UnsignedPlainChar
         } else {
             CType::Char
@@ -195,10 +194,37 @@ impl CType {
             CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => 1,
             CType::Short | CType::UShort => 2,
             CType::Int | CType::UInt | CType::Float => 4,
-            CType::Long | CType::ULong | CType::Double | CType::Pointer => 8,
+            CType::Long | CType::ULong | CType::Double => 8,
+            CType::Pointer => pointer_size() as i32,
+            CType::LongDouble if pointer_size() == 4 => 12,
             CType::Int128 | CType::UInt128 | CType::LongDouble => 16,
             CType::Void => 0,
             CType::Struct => 0, // size tracked via FullType/StructDef
+        }
+    }
+
+    pub fn alignment(self) -> usize {
+        let size = self.size().max(1) as usize;
+        if pointer_size() == 4 && size != 16 {
+            size.min(4)
+        } else {
+            size
+        }
+    }
+
+    pub fn ptrdiff_type() -> Self {
+        if pointer_size() == 4 {
+            Self::Int
+        } else {
+            Self::Long
+        }
+    }
+
+    pub fn size_type() -> Self {
+        if pointer_size() == 4 {
+            Self::UInt
+        } else {
+            Self::ULong
         }
     }
 
@@ -459,8 +485,7 @@ impl FullType {
     pub fn byte_size(&self) -> usize {
         match self {
             FullType::Scalar(t) => std::cmp::max(t.size() as usize, 1),
-            FullType::Pointer(_) => 8,
-            FullType::Function { .. } => 8,
+            FullType::Pointer(_) | FullType::Function { .. } => pointer_size(),
             FullType::Array { elem, size } => elem
                 .byte_size()
                 .saturating_mul(array_size_for_layout(*size)),
@@ -545,9 +570,8 @@ impl FullType {
     /// Alignment requirement
     pub fn alignment(&self) -> usize {
         match self {
-            FullType::Scalar(t) => std::cmp::max(t.size() as usize, 1),
-            FullType::Pointer(_) => 8,
-            FullType::Function { .. } => 8,
+            FullType::Scalar(t) => t.alignment(),
+            FullType::Pointer(_) | FullType::Function { .. } => pointer_size(),
             FullType::Array { elem, .. } => {
                 let ea = elem.alignment();
                 if self.byte_size() >= 16 {
@@ -556,6 +580,7 @@ impl FullType {
                     ea
                 }
             }
+            FullType::Vector { complex: false, .. } => self.byte_size().clamp(1, 16),
             FullType::Vector { elem, .. } => elem.alignment(),
             FullType::Struct(_) => 1, // need struct_defs; caller should use alignment_with
         }
@@ -566,6 +591,7 @@ impl FullType {
         match self {
             FullType::Struct(tag) => struct_defs.get(tag).map(|d| d.alignment).unwrap_or(1),
             FullType::Array { elem, .. } => elem.alignment_with(struct_defs),
+            FullType::Vector { complex: false, .. } => self.alignment(),
             FullType::Vector { elem, .. } => elem.alignment_with(struct_defs),
             _ => self.alignment(),
         }
@@ -590,8 +616,32 @@ impl FullType {
         }
     }
 
+    /// The result type of a call via a function designator or function pointer.
+    /// Resolving this must never evaluate the operands of an unevaluated call.
+    pub(crate) fn call_result(&self) -> Option<&FullType> {
+        let callee = match self {
+            FullType::Pointer(pointee) => &**pointee,
+            other => other,
+        };
+        match callee {
+            FullType::Function { return_type, .. } => Some(return_type),
+            _ => None,
+        }
+    }
+
     pub fn is_array(&self) -> bool {
         matches!(self, FullType::Array { .. })
+    }
+
+    pub(crate) fn with_lanes(self, lanes: usize) -> Self {
+        match self {
+            Self::Vector { elem, complex, .. } => Self::Vector {
+                elem,
+                complex,
+                lanes,
+            },
+            scalar => scalar,
+        }
     }
 
     pub fn is_vector(&self) -> bool {
@@ -600,6 +650,20 @@ impl FullType {
 
     pub fn is_complex(&self) -> bool {
         matches!(self, FullType::Vector { complex: true, .. })
+    }
+
+    /// C 6.3.1.8: use the common real type for both components if either
+    /// operand is complex. Storage size alone cannot distinguish double
+    /// from float _Complex, or determine the result of their sum.
+    pub fn common_complex(&self, other: &Self) -> Option<Self> {
+        (self.is_complex() || other.is_complex()).then(|| Self::Vector {
+            elem: Box::new(Self::Scalar(CType::common(
+                self.to_ctype(),
+                other.to_ctype(),
+            ))),
+            lanes: 2,
+            complex: true,
+        })
     }
 
     pub fn is_pointer(&self) -> bool {
@@ -1384,12 +1448,8 @@ fn member_size_align(
     struct_defs: &IndexMap<String, StructDef>,
 ) -> Result<(usize, usize), String> {
     match ft {
-        FullType::Scalar(t) => Ok((
-            std::cmp::max(t.size() as usize, 1),
-            std::cmp::max(t.size() as usize, 1),
-        )),
-        FullType::Pointer(_) => Ok((8, 8)),
-        FullType::Function { .. } => Ok((8, 8)),
+        FullType::Scalar(t) => Ok((std::cmp::max(t.size() as usize, 1), t.alignment())),
+        FullType::Pointer(_) | FullType::Function { .. } => Ok((pointer_size(), pointer_size())),
         FullType::Array { elem, size } => {
             let (elem_size, elem_align) = member_size_align(elem, struct_defs)?;
             let total = elem_size
@@ -1434,7 +1494,7 @@ pub enum StaticInit {
     UCharInit(u8),
     DoubleInit(f64),
     FloatInit(f32),
-    LongDoubleInit(f64),
+    LongDoubleInit(LongDouble),
     ZeroInit(usize),                      // zero-fill N bytes
     StringInit(String, bool),             // (string_content, null_terminated) → .asciz or .ascii
     PointerInit(String),                  // label name → .quad label_name
@@ -1448,15 +1508,12 @@ impl StaticInit {
             StaticInit::CharInit(_) | StaticInit::UCharInit(_) => 1,
             StaticInit::ShortInit(_) | StaticInit::UShortInit(_) => 2,
             StaticInit::IntInit(_) | StaticInit::UIntInit(_) => 4,
-            StaticInit::LongInit(_)
-            | StaticInit::ULongInit(_)
-            | StaticInit::DoubleInit(_)
-            | StaticInit::PointerInit(_)
-            | StaticInit::PointerInitOffset(_, _) => 8,
+            StaticInit::LongInit(_) | StaticInit::ULongInit(_) | StaticInit::DoubleInit(_) => 8,
+            StaticInit::PointerInit(_) | StaticInit::PointerInitOffset(_, _) => pointer_size(),
             StaticInit::LabelDiffInit(_, _, bytes) => *bytes,
             StaticInit::Int128Init(_) | StaticInit::UInt128Init(_) => 16,
             StaticInit::FloatInit(_) => 4,
-            StaticInit::LongDoubleInit(_) => 16,
+            StaticInit::LongDoubleInit(_) => CType::LongDouble.size() as usize,
             StaticInit::ZeroInit(n) => *n,
             StaticInit::StringInit(s, null_terminated) => {
                 c_string_byte_len(s) + if *null_terminated { 1 } else { 0 }
@@ -1469,10 +1526,12 @@ impl StaticInit {
 // Tokens
 // ============================================================
 
-/// GNU attributes that change how a symbol is linked, not how it is compiled.
+/// GNU attributes attached to a named declaration or definition.
 /// They reach the backends as marker statics named after the symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SymbolAttribute {
+    Visibility(ElfVisibility),
+    NoInline,
     Error,
     Section(String),
     Weak,
@@ -1480,9 +1539,41 @@ pub enum SymbolAttribute {
     Used,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ElfVisibility {
+    #[default]
+    Default,
+    Hidden,
+    Protected,
+    Internal,
+}
+
+impl ElfVisibility {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "default" => Self::Default,
+            "hidden" => Self::Hidden,
+            "protected" => Self::Protected,
+            "internal" => Self::Internal,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Hidden => "hidden",
+            Self::Protected => "protected",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 impl SymbolAttribute {
     pub fn marker_name(&self, symbol: &str) -> String {
         match self {
+            Self::Visibility(v) => format!("__rnqcc_visibility_{}:{symbol}", v.name()),
+            Self::NoInline => format!("__rnqcc_noinline_{symbol}"),
             Self::Error => format!("__rnqcc_error_{symbol}"),
             Self::Weak => format!("__rnqcc_weak_{symbol}"),
             Self::Used => format!("__rnqcc_used_{symbol}"),
@@ -1492,9 +1583,16 @@ impl SymbolAttribute {
 
     /// Splits a marker static's name into its attribute and symbol.
     pub fn from_marker(name: &str) -> Option<(Self, &str)> {
+        if let Some(marker) = name.strip_prefix("__rnqcc_visibility_") {
+            let (v, symbol) = marker.split_once(':')?;
+            return Some((Self::Visibility(ElfVisibility::parse(v)?), symbol));
+        }
         if let Some(marker) = name.strip_prefix("__rnqcc_section_") {
             let (section, symbol) = marker.split_once(':')?;
             return Some((Self::Section(section.to_owned()), symbol));
+        }
+        if let Some(symbol) = name.strip_prefix("__rnqcc_noinline_") {
+            return Some((Self::NoInline, symbol));
         }
         if let Some(symbol) = name.strip_prefix("__rnqcc_error_") {
             return Some((Self::Error, symbol));
@@ -1523,7 +1621,7 @@ pub enum Token {
     UInt128Literal(u128),
     DoubleLiteral(f64),
     FloatLiteral(f64),
-    LongDoubleLiteral(f64),
+    LongDoubleLiteral(String),
     ImaginaryIntLiteral(i64),
     ImaginaryDoubleLiteral(f64),
     CharLiteral(i64),
@@ -1593,6 +1691,8 @@ pub enum Token {
     AttributeNoInstrumentFunction,
     AttributeDeprecated(Option<String>),
     AsmStackPointer(Arch),
+    AsmArgumentRegister(Arch, char),
+    AsmRiscvPointer(FixedPointer),
     AttributeAlias(String),
     AttributeWeakRef(String),
     /// GNU `cleanup(function)` variable attribute.
@@ -1607,6 +1707,7 @@ pub enum Token {
     AttributeReadOnly,
     AttributeMode(String),
     AttributeVectorSize(String),
+    AttributeVectorLanes(String),
     AttributeScalarStorageOrderReverse,
     Skip,
     Ellipsis, // ...
@@ -1722,7 +1823,7 @@ pub enum Exp {
     ULongConstant(i64),
     UInt128Constant(u128),
     DoubleConstant(f64),
-    LongDoubleConstant(f64),
+    LongDoubleConstant(LongDouble),
     ImaginaryIntConstant(i64),
     ImaginaryDoubleConstant(f64),
     StringLiteral(String),
@@ -1743,12 +1844,13 @@ pub enum Exp {
     Subscript(Box<Exp>, Box<Exp>), // arr[index]
     ArrayInit(Vec<Exp>),           // {1, 2, 3} or {{1,2}, {3,4}}
     DesignatedInit(Vec<Designator>, Box<Exp>),
-    SizeOf(Box<Exp>),                                         // sizeof expr
-    SizeOfType(CType, FullType),                              // sizeof(type)
-    AlignOfType(FullType),                                    // _Alignof(type)
-    Dot(Box<Exp>, String),                                    // expr.member
-    Arrow(Box<Exp>, String),                                  // expr->member
-    Comma(Box<Exp>, Box<Exp>),                                // a, b — evaluate both, result is b
+    SizeOf(Box<Exp>), // sizeof expr
+    VaArg(Box<Exp>, FullType),
+    SizeOfType(CType, FullType), // sizeof(type)
+    AlignOfType(FullType),       // _Alignof(type)
+    Dot(Box<Exp>, String),       // expr.member
+    Arrow(Box<Exp>, String),     // expr->member
+    Comma(Box<Exp>, Box<Exp>),   // a, b — evaluate both, result is b
     StatementExpr(Block, Option<Box<Exp>>, Option<FullType>), // GNU ({ ... expr; })
     IndirectCall(Box<Exp>, Vec<Exp>), // expr(args) — call through function pointer expression
     Unreachable,
@@ -1866,17 +1968,35 @@ pub struct SwitchCaseValue {
     pub ctype: CType,
 }
 
+/// Location in the original translation unit, including line-marker remapping.
+/// File IDs are one-based as required by DWARF 4 .file and .loc directives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePosition {
+    pub file: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
 pub type Block = Vec<BlockItem>;
 
 #[derive(Debug, Clone)]
 pub enum BlockItem {
+    SourceLine(SourcePosition),
     Declaration(Declaration),
     Statement(Statement),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedPointer {
+    Stack,
+    Thread,
+    Global,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageClass {
-    StackPointer,
+    ArgumentRegister(char),
+    FixedPointer(FixedPointer),
     Static,
     Extern,
     Typedef,
@@ -1951,6 +2071,8 @@ pub struct VarDeclaration {
     pub alias: Option<String>,
     /// GNU `cleanup` function run when the variable goes out of scope.
     pub cleanup: Option<String>,
+    /// The base type of this declaration has a volatile qualifier.
+    pub volatile: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1963,6 +2085,8 @@ pub struct FunctionDeclaration {
     pub params: Vec<ParamDecl>,
     /// Full types for each parameter (for proper multi-dim array tracking)
     pub param_full_types: Vec<FullType>,
+    /// Parameter indices with a volatile base type. Indices survive name resolution.
+    pub volatile_params: Vec<usize>,
     /// Parameters annotated with deprecated and their optional message.
     pub deprecated_params: Vec<DeprecatedParam>,
     /// True if the prototype ends in `...`.
@@ -2048,6 +2172,9 @@ impl PartialEq for TackyVal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TackyUnaryOp {
+    /// Deferred until constant propagation and caller specialization finish.
+    IsConstant,
+    BitCount(crate::bit_builtin::BitBuiltinKind, i64),
     Negate,
     Complement,
     LogicalNot,
@@ -2078,7 +2205,7 @@ pub enum TackyBinaryOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TackyAsmOperandKind {
     /// A general-purpose register; `specific` names a fixed register class
-    /// letter (x86 `a`, `b`, `c`, `d`, `S`, `D`).
+    /// letter (x86 `a`, `b`, `c`, `d`, `S`, `D`) or AArch64 x0-x8 digit.
     Reg { specific: Option<char> },
     /// A floating-point/SIMD register (`w` on AArch64, `x` on x86-64).
     Fp,
@@ -2110,6 +2237,9 @@ pub struct TackyAsmOperand {
 /// GNU inline asm after lowering: operands are numbered outputs first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TackyInlineAsm {
+    /// A compiler-selected sequence has no implicit call or stack effects
+    /// and lists all registers it may overwrite, including scratch registers.
+    pub precise_clobbers: bool,
     pub template: String,
     pub operands: Vec<TackyAsmOperand>,
     pub num_outputs: usize,
@@ -2141,6 +2271,7 @@ impl TackyInlineAsm {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TackyInstr {
+    SourceLine(SourcePosition),
     Nop,
     InlineAsm(Box<TackyInlineAsm>),
     Return(TackyVal),
@@ -2289,10 +2420,12 @@ pub enum TackyInstr {
         dst: TackyVal,
     },
     Load {
+        volatile: bool,
         src_ptr: TackyVal,
         dst: TackyVal,
     },
     Store {
+        volatile: bool,
         src: TackyVal,
         dst_ptr: TackyVal,
     },
@@ -2315,7 +2448,7 @@ pub enum TackyInstr {
         scale: i64,
         dst: TackyVal,
     },
-    /// Whole-struct copy annotation (no-op in codegen, used by copy propagation)
+    /// Copy the complete object representation of a struct or union.
     CopyStruct {
         src_name: String,
         dst_name: String,
@@ -2343,6 +2476,8 @@ pub struct TackyFunction {
     pub hfa_param_groups: Vec<(usize, usize, CType, usize)>,
     /// HFA layout of the function return value, when it returns one.
     pub return_hfa: Option<HfaLayout>,
+    /// Whether the function takes anonymous arguments, even when va_start is absent.
+    pub variadic: bool,
     /// The first TACKY parameter is an implicit result buffer pointer.
     pub hidden_return: bool,
 }
@@ -2382,7 +2517,12 @@ pub struct TackyProgram {
     pub extern_vars: std::collections::HashSet<String>,
     pub thread_local_vars: std::collections::HashSet<String>,
     pub symbol_types: IndexMap<String, CType>,
+    /// Declared types keep pointees and aggregate layouts across lowering.
+    pub object_types: IndexMap<String, FullType>,
     pub symbol_alignments: IndexMap<String, usize>,
+    /// Size of each 64/128-bit short vector. Its integer storage type alone
+    /// cannot distinguish it from a scalar in calling convention lowering.
+    pub short_vectors: IndexMap<String, usize>,
     /// Array/struct storage sizes
     pub array_sizes: IndexMap<String, usize>,
     /// Struct definitions for ABI classification
@@ -2396,7 +2536,8 @@ pub struct TackyProgram {
 // ============================================================
 
 pub use crate::backend::common::{
-    AsmBinaryOp, AsmInstr, AsmOperand, AsmType, AsmUnaryOp, AsmX87BinaryOp, CondCode, Reg, XmmReg,
+    AsmBinaryOp, AsmInstr, AsmOperand, AsmType, AsmUnaryOp, AsmX87BinaryOp, CondCode, Reg,
+    TlsModel, XmmReg,
 };
 
 #[derive(Debug, Clone)]
@@ -2432,7 +2573,14 @@ pub enum AsmTopLevel {
 }
 
 #[derive(Debug)]
+pub struct DebugFrame {
+    pub register: u16,
+    pub slots: std::collections::HashMap<String, i64>,
+}
+
+#[derive(Debug)]
 pub struct AsmProgram {
+    pub debug_frames: std::collections::HashMap<String, DebugFrame>,
     pub top_level: Vec<AsmTopLevel>,
 }
 

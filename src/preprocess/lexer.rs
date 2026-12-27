@@ -2,7 +2,13 @@ use super::token::{PpLocation, PpSpan, PpToken, PpTokenKind};
 use crate::types::{universal_character_name_error, validate_universal_character_value};
 
 pub fn lex(input: &str) -> Result<Vec<PpToken>, String> {
-    Lexer::new(&splice_continued_lines(&replace_trigraphs(input))).lex_all()
+    lex_for_language(input, false)
+}
+
+/// Assembler immediates such as $COUNT must expand COUNT independently.
+/// Ordinary C accepts '$' in identifiers (e.g. Darwin close$NOCANCEL).
+pub fn lex_for_language(input: &str, assembly: bool) -> Result<Vec<PpToken>, String> {
+    Lexer::new(&splice_continued_lines(&replace_trigraphs(input)), assembly).lex_all()
 }
 
 pub fn replace_trigraphs(input: &str) -> String {
@@ -61,6 +67,7 @@ fn splice_continued_lines(input: &str) -> String {
 }
 
 struct Lexer {
+    assembly: bool,
     chars: Vec<char>,
     pos: usize,
     line: usize,
@@ -69,8 +76,9 @@ struct Lexer {
 }
 
 impl Lexer {
-    fn new(input: &str) -> Self {
+    fn new(input: &str, assembly: bool) -> Self {
         Self {
+            assembly,
             chars: input.chars().collect(),
             pos: 0,
             line: 1,
@@ -111,6 +119,7 @@ impl Lexer {
                 {
                     self.read_string_or_char()?
                 }
+                Some('$') if self.assembly => self.read_punct()?,
                 Some(ch) if is_ident_start(ch) => self.read_ident(),
                 Some('\\') if self.peek_ucn().is_some_and(|(ch, _)| is_ident_start(ch)) => {
                     self.read_ident()
@@ -135,6 +144,7 @@ impl Lexer {
             };
             tokens.push(PpToken {
                 kind,
+                no_expand: false,
                 span: PpSpan {
                     start,
                     end: self.location(),
@@ -193,6 +203,9 @@ impl Lexer {
     }
 
     fn peek_ident_continue(&self) -> Option<(char, usize)> {
+        if self.assembly && self.peek() == Some('$') {
+            return None;
+        }
         if let Some(ch) = self.peek().filter(|ch| is_ident_continue(*ch)) {
             Some((ch, 1))
         } else {

@@ -85,6 +85,7 @@ fn reg_name(reg: &Reg, t: AsmType) -> io::Result<&'static str> {
         (Reg::SP, AsmType::Word) => Ok("%sp"),
         (Reg::BP, AsmType::Byte) => Ok("%bpl"),
         (Reg::BP, AsmType::Word) => Ok("%bp"),
+        (Reg::ArmSaved(_), _) => invalid_input("AArch64 register in x86-64 assembly"),
         (_, AsmType::Octword) => invalid_input("x86-64 emitter needs 128-bit integer lowering"),
         (_, AsmType::LongDouble) => invalid_input("x86-64 long double uses the x87 stack"),
         (r, AsmType::Float | AsmType::Double) => {
@@ -262,7 +263,7 @@ fn show_operand(op: &AsmOperand, t: AsmType, target: &Target) -> io::Result<Stri
         AsmOperand::Indirect(reg, offset) => {
             Ok(format!("{}({})", offset, reg_name(reg, AsmType::Quadword)?))
         }
-        AsmOperand::TlsData(name, offset) => show_tls_operand(name, *offset, target),
+        AsmOperand::TlsData(name, offset, _) => show_tls_operand(name, *offset, target),
         AsmOperand::Indexed(base, index, scale) => Ok(format!(
             "({}, {}, {})",
             reg_name(base, AsmType::Quadword)?,
@@ -299,7 +300,7 @@ fn show_operand_byte(op: &AsmOperand, target: &Target) -> io::Result<String> {
         AsmOperand::Indirect(reg, offset) => {
             Ok(format!("{}({})", offset, reg_name(reg, AsmType::Quadword)?))
         }
-        AsmOperand::TlsData(name, offset) => show_tls_operand(name, *offset, target),
+        AsmOperand::TlsData(name, offset, _) => show_tls_operand(name, *offset, target),
         other => invalid_input(format!("Cannot get byte-sized version of {:?}", other)),
     }
 }
@@ -649,10 +650,10 @@ fn emit_instruction(
     match instr {
         AsmInstr::Mov(t, src, dst) => {
             if platform.os == TargetOs::MacOs {
-                if let AsmOperand::TlsData(name, offset) = src {
+                if let AsmOperand::TlsData(name, offset, _) = src {
                     return emit_macho_tls_load(w, *t, name, *offset, dst, platform);
                 }
-                if let AsmOperand::TlsData(name, offset) = dst {
+                if let AsmOperand::TlsData(name, offset, _) = dst {
                     return emit_macho_tls_store(w, *t, src, name, *offset, platform);
                 }
             }
@@ -1210,7 +1211,7 @@ fn emit_instruction(
             )
         }
         AsmInstr::Lea(src, dst) => {
-            if let AsmOperand::TlsData(name, offset) = src {
+            if let AsmOperand::TlsData(name, offset, _) = src {
                 return emit_tls_address(w, name, *offset, dst, platform);
             }
             writeln!(
@@ -1422,6 +1423,7 @@ fn emit_instruction(
                 show_operand_byte(operand, platform)?
             )
         }
+        AsmInstr::SourceLine(pos) => writeln!(w, "\t.loc {} {} {}", pos.file, pos.line, pos.column),
         AsmInstr::Label(label) => writeln!(w, "{}:", platform.local_label(label)),
         AsmInstr::LoadLabelAddress(label, dst) => writeln!(
             w,
@@ -1768,17 +1770,42 @@ fn emit_function(
     if func.global {
         writeln!(w, "\t.globl {}", label)?;
     }
+    let debug = platform.os == TargetOs::Linux
+        && func
+            .instructions
+            .iter()
+            .any(|i| matches!(i, AsmInstr::SourceLine(_)));
+    if debug {
+        writeln!(w, "\t.type {label}, @function")?;
+    }
     writeln!(w, "{}:", label)?;
+    if debug {
+        writeln!(w, "\t.cfi_startproc")?;
+    }
+    let mut first_line = debug;
     let instrs = &func.instructions;
     let mut start = 0;
     if let Some(AsmInstr::Push(AsmOperand::Reg(Reg::AX))) = instrs.first() {
         writeln!(w, "\tpushq %rbp")?;
         writeln!(w, "\tmovq %rsp, %rbp")?;
+        if debug {
+            writeln!(w, "\t.cfi_def_cfa %rbp, 16\n\t.cfi_offset %rbp, -16")?;
+        }
         start = 1;
     }
     let mut idx = start;
     while idx < instrs.len() {
         let instr = &instrs[idx];
+        if let (true, AsmInstr::SourceLine(pos)) = (first_line, instr) {
+            writeln!(
+                w,
+                ".Lrnq_body_{label}:\n\t.loc {} {} {} prologue_end",
+                pos.file, pos.line, pos.column
+            )?;
+            first_line = false;
+            idx += 1;
+            continue;
+        }
         // An asm "m" operand denotes a memory access, just like a normal
         // load. Fold its address into the instruction so the access stays
         // RIP-relative even when a pointer value needs an absolute relocation.
@@ -1820,6 +1847,12 @@ fn emit_function(
         }
         emit_instruction(w, instr, platform, kernel_code_model)?;
         idx += 1;
+    }
+    if debug {
+        writeln!(
+            w,
+            ".Lrnq_end_{label}:\n\t.cfi_endproc\n\t.size {label}, .-{label}"
+        )?;
     }
     Ok(())
 }
@@ -2014,37 +2047,6 @@ fn emit_string_init(w: &mut dyn Write, s: &str, null_terminated: bool) -> std::i
     }
 }
 
-fn x87_long_double_bytes(value: f64) -> [u8; 16] {
-    let bits = value.to_bits();
-    let sign = ((bits >> 63) as u16) << 15;
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (significand, exponent) = if exp == 0 {
-        if frac == 0 {
-            (0, 0)
-        } else {
-            let top_bit = 63 - frac.leading_zeros() as i32;
-            let significand = frac << (63 - top_bit);
-            let unbiased = top_bit - 1074;
-            (significand, unbiased + 16383)
-        }
-    } else if exp == 0x7ff {
-        let significand = if frac == 0 {
-            1u64 << 63
-        } else {
-            (1u64 << 63) | (frac << 11)
-        };
-        (significand, 0x7fff)
-    } else {
-        let unbiased = exp - 1023;
-        ((1u64 << 63) | (frac << 11), unbiased + 16383)
-    };
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&significand.to_le_bytes());
-    bytes[8..10].copy_from_slice(&(sign | exponent as u16).to_le_bytes());
-    bytes
-}
-
 fn emit_static_init(
     w: &mut dyn Write,
     init: &StaticInit,
@@ -2070,7 +2072,7 @@ fn emit_static_init(
         StaticInit::FloatInit(v) => writeln!(w, "\t.long {}", v.to_bits()),
         StaticInit::DoubleInit(v) => writeln!(w, "\t.quad {}", v.to_bits()),
         StaticInit::LongDoubleInit(v) => {
-            for byte in x87_long_double_bytes(*v) {
+            for byte in v.x87_bits().to_le_bytes() {
                 writeln!(w, "\t.byte {}", byte)?;
             }
             Ok(())

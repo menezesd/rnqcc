@@ -40,8 +40,11 @@ def compile_c(cc, src, out, optimize, kernel=False):
 
 
 def boot(tree, tmp, cc, image, qemu):
-    compile_c(cc, FIXTURE / "init.c", tmp / "main.o", True)
-    assemble(FIXTURE / "init.s", tmp / "start.o")
+    # Exercise the internal preprocessor and integrated assembler for PID 1
+    # as well as for Kbuild. The .s startup file needs no preprocessing.
+    for src, obj in (("init.c", "main.o"), ("init.s", "start.o")):
+        run(cc, "--target", "x86_64-linux", "--internal-cpp", "-fintegrated-as",
+            "-ffreestanding", "-O2", "-c", FIXTURE / src, "-o", tmp / obj)
     run(
         "ld.lld",
         "-m",

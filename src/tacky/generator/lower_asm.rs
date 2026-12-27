@@ -42,6 +42,8 @@ fn classify_constraint(constraint: &str, arch: Arch) -> Result<ConstraintClass, 
             }
             (Arch::X86_64, 'q' | 'Q' | 'R' | 'l' | 'U') => has_reg = true,
             (Arch::X86_64, 'x' | 'v' | 'Y') => has_fp = true,
+            (Arch::Riscv64, 'm' | 'A') => has_mem = true,
+            (Arch::Riscv64, 'f') => has_fp = true,
             (Arch::AArch64, 'w'..='y') => has_fp = true,
             (Arch::AArch64, 'Q' | 'U' | 'm' | 'o' | 'V' | 'Z')
             | (Arch::X86_64, 'm' | 'o' | 'V') => has_mem = true,
@@ -126,7 +128,10 @@ fn goto_template(
             Arch::AArch64 => {
                 write!(result, "\n\tmov %w{outputs}, #{edge}\n\tb Lrnqcc_done_%=").unwrap()
             }
-            Arch::X86_64 => write!(
+            Arch::Riscv64 => {
+                write!(result, "\n\tli %{outputs}, {edge}\n\tj Lrnqcc_done_%=").unwrap()
+            }
+            Arch::I386 | Arch::Code16 | Arch::X86_64 => write!(
                 result,
                 "\n\tmovl ${edge}, %k{outputs}\n\tjmp Lrnqcc_done_%="
             )
@@ -138,13 +143,58 @@ fn goto_template(
 }
 
 impl TackyGen {
+    // A general register holds the object representation of a small struct
+    // or union. Use exactly the object's width, including for an unaligned
+    // member. No reading past the end of an odd-sized aggregate.
+    fn asm_register_storage(&self, ft: &FullType, kind: TackyAsmOperandKind) -> Option<CType> {
+        if !matches!(kind, TackyAsmOperandKind::Reg { .. })
+            || !(ft.is_struct() || matches!(ft.to_ctype(), CType::Float | CType::Double))
+        {
+            return None;
+        }
+        Some(match ft.byte_size_with(&self.struct_defs) {
+            1 => CType::UChar,
+            2 => CType::UShort,
+            4 => CType::UInt,
+            8 if !self.target.arch.is_ilp32() => CType::ULong,
+            _ => return None,
+        })
+    }
+
+    fn asm_register_input(
+        &mut self,
+        exp: Exp,
+        ft: &FullType,
+        kind: TackyAsmOperandKind,
+    ) -> TackyResult<TackyVal> {
+        if let Some(ty) = self.asm_register_storage(ft, kind) {
+            let ptr = self.emit_asm_operand_address(exp)?;
+            let dst = self.fresh_tmp(ty);
+            self.emit(TackyInstr::Load {
+                volatile: false,
+                src_ptr: ptr,
+                dst: dst.clone(),
+            });
+            Ok(dst)
+        } else if ft.is_struct() {
+            Err("asm input aggregate must fit a single integer register".into())
+        } else {
+            Ok(self.emit_exp(exp)?.0)
+        }
+    }
+
     pub(super) fn emit_inline_asm(&mut self, asm: InlineAsmStatement) -> TackyResult<()> {
-        let arch = self.target.arch;
+        let arch = if self.target.arch.is_x86() {
+            Arch::X86_64
+        } else {
+            self.target.arch
+        };
         let num_outputs = asm.outputs.len();
         let mut template = asm.template;
         let mut operands: Vec<TackyAsmOperand> = Vec::with_capacity(num_outputs + asm.inputs.len());
         // Outputs that must be stored through a pointer after the asm runs.
         let mut write_backs: Vec<(TackyVal, TackyVal)> = Vec::new();
+        let mut vector_write_backs = Vec::new();
         // `+` outputs become an extra input tied to the output.
         let mut tied_inputs: Vec<TackyAsmOperand> = Vec::new();
 
@@ -235,28 +285,54 @@ impl TackyGen {
                         ConstraintClass::Fp => TackyAsmOperandKind::Fp,
                         ConstraintClass::Reg(None)
                             if read_write
-                                && matches!(&output.expr, Exp::Var(n) if self.stack_pointer_vars.contains(n)) =>
+                                && matches!(&output.expr, Exp::Var(n) if self.fixed_pointers.get(n)==Some(&FixedPointer::Stack)) =>
                         {
                             TackyAsmOperandKind::StackPointer
                         }
-                        ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg { specific },
+                        ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg {
+                            specific: specific.or_else(|| match &output.expr {
+                                Exp::Var(name) => self.asm_registers.get(name).copied(),
+                                _ => None,
+                            }),
+                        },
                         _ => unreachable!(),
                     };
                     let ft = self.typeof_exp(&output.expr);
-                    if !(ft.is_scalar() || ft.is_pointer()) {
+                    let vector = arch == Arch::AArch64
+                        && kind == TackyAsmOperandKind::Fp
+                        && ft.is_vector()
+                        && !ft.is_complex()
+                        && matches!(ft.byte_size_with(&self.struct_defs), 8 | 16);
+                    let repr = self.asm_register_storage(&ft, kind);
+                    if !(ft.is_scalar() || ft.is_pointer() || vector || repr.is_some()) {
                         return Err("asm output operand must have scalar type".to_string());
                     }
                     let dst = match &output.expr {
-                        Exp::Var(name) if !self.array_sizes.contains_key(name) => {
+                        Exp::Var(name)
+                            if repr.is_none()
+                                && (vector || !self.array_sizes.contains_key(name)) =>
+                        {
                             TackyVal::Var(name.clone())
+                        }
+                        _ if vector => {
+                            let address = self.emit_asm_operand_address(output.expr)?;
+                            let size = ft.byte_size_with(&self.struct_defs);
+                            let tmp = self.fresh_tmp_full(&ft);
+                            if read_write {
+                                let ptr = self.get_struct_addr(tmp.clone());
+                                self.emit_struct_copy_ptr_to_ptr(address.clone(), ptr, size);
+                            }
+                            vector_write_backs.push((tmp.clone(), address, size));
+                            tmp
                         }
                         _ => {
                             let address = self.emit_asm_operand_address(output.expr)?;
-                            let tmp = self.fresh_tmp(ft.to_ctype());
+                            let tmp = self.fresh_tmp(repr.unwrap_or_else(|| ft.to_ctype()));
                             // A read-write lvalue such as a[i++] is evaluated
                             // once, before either edge of an asm goto.
                             if read_write {
                                 self.emit(TackyInstr::Load {
+                                    volatile: false,
                                     src_ptr: address.clone(),
                                     dst: tmp.clone(),
                                 });
@@ -310,7 +386,8 @@ impl TackyGen {
                         ));
                     };
                     let kind = output.kind;
-                    let (val, _) = self.emit_exp(input.expr)?;
+                    let ft = self.typeof_exp(&input.expr);
+                    let val = self.asm_register_input(input.expr, &ft, kind)?;
                     TackyAsmOperand {
                         name: input.name,
                         kind,
@@ -343,7 +420,7 @@ impl TackyGen {
                         name: input.name,
                         kind: if input.constraint == "i"
                             && self.target.os == TargetOs::Linux
-                            && arch == Arch::X86_64
+                            && matches!(arch, Arch::X86_64 | Arch::AArch64 | Arch::Riscv64)
                         {
                             TackyAsmOperandKind::Relocatable
                         } else {
@@ -365,40 +442,29 @@ impl TackyGen {
                         {
                             TackyAsmOperandKind::Mem
                         }
-                        ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg { specific },
+                        ConstraintClass::Reg(specific) => TackyAsmOperandKind::Reg {
+                            specific: specific.or_else(|| match &input.expr {
+                                Exp::Var(name) => self.asm_registers.get(name).copied(),
+                                _ => None,
+                            }),
+                        },
                         _ => unreachable!(),
                     };
                     let ft = self.typeof_exp(&input.expr);
-                    let (mut val, ty) = self.emit_exp(input.expr)?;
-                    // A general register constraint requests the representation,
-                    // not a numeric conversion. Materialize a same-width load.
-                    if matches!(kind, TackyAsmOperandKind::Reg { .. })
-                        && matches!(ty, CType::Float | CType::Double)
-                    {
-                        let slot = self.fresh_tmp(ty);
-                        self.emit(TackyInstr::Copy {
-                            src: val,
-                            dst: slot.clone(),
-                        });
-                        let ptr = self.fresh_tmp(CType::Pointer);
-                        self.emit(TackyInstr::GetAddress {
-                            src: slot,
-                            dst: ptr.clone(),
-                        });
-                        val = self.fresh_tmp(if ty == CType::Float {
-                            CType::UInt
-                        } else {
-                            CType::ULong
-                        });
-                        self.emit(TackyInstr::Load {
-                            src_ptr: ptr,
-                            dst: val.clone(),
-                        });
-                    }
-                    if !(ft.is_scalar() || ft.is_pointer()) && !matches!(ft, FullType::Array { .. })
+                    let vector = arch == Arch::AArch64
+                        && kind == TackyAsmOperandKind::Fp
+                        && ft.is_vector()
+                        && !ft.is_complex()
+                        && matches!(ft.byte_size_with(&self.struct_defs), 8 | 16);
+                    if !(ft.is_scalar()
+                        || ft.is_pointer()
+                        || vector
+                        || ft.is_array()
+                        || ft.is_struct())
                     {
                         return Err("asm input operand must have scalar type".to_string());
                     }
+                    let val = self.asm_register_input(input.expr, &ft, kind)?;
                     TackyAsmOperand {
                         name: input.name,
                         kind,
@@ -432,14 +498,20 @@ impl TackyGen {
             Some(dst)
         };
         self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
+            precise_clobbers: false,
             template,
             operands,
             num_outputs,
             clobbers: asm.clobbers,
             basic: asm.basic,
         })));
+        for (value, address, size) in vector_write_backs {
+            let ptr = self.get_struct_addr(value);
+            self.emit_struct_copy_ptr_to_ptr(ptr, address, size);
+        }
         for (value, address) in write_backs {
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: value,
                 dst_ptr: address,
             });
@@ -479,6 +551,9 @@ impl TackyGen {
         }
         let ft = self.typeof_exp(&exp);
         let (value, _) = self.emit_exp(exp)?;
+        if ft.is_struct() || ft.is_vector() {
+            return Ok(self.get_struct_addr(value));
+        }
         let tmp = self.fresh_tmp(ft.to_ctype());
         self.emit(TackyInstr::Copy {
             src: value,

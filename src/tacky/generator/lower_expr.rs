@@ -48,6 +48,24 @@ fn field_parts(mem: &StructMember, width: u8) -> impl Iterator<Item = FieldPart>
     })
 }
 
+/// The fallback value of a constant query is valid in a static initializer,
+/// but a parameter may become constant after inlining in an ordinary branch.
+fn contains_constant_query(exp: &Exp) -> bool {
+    match exp {
+        Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _) => {
+            name == "__builtin_constant_p"
+        }
+        Exp::Cast(_, _, arg) | Exp::Unary(_, arg) => contains_constant_query(arg),
+        Exp::Binary(_, a, b) | Exp::Comma(a, b) => {
+            contains_constant_query(a) || contains_constant_query(b)
+        }
+        Exp::Conditional(c, a, b) => {
+            contains_constant_query(c) || contains_constant_query(a) || contains_constant_query(b)
+        }
+        _ => false,
+    }
+}
+
 impl TackyGen {
     pub(super) fn emit_function_call(
         &mut self,
@@ -55,9 +73,88 @@ impl TackyGen {
         args: Vec<Exp>,
         no_visible_prototype: bool,
     ) -> TackyResult<(TackyVal, CType)> {
+        if name == "__builtin_shufflevector" {
+            return self.shuffle_vector(args);
+        }
+        if self.target.arch == Arch::AArch64 {
+            if let Some(op) = name
+                .strip_prefix("__builtin_neon_")
+                .filter(|op| crate::backend::aarch64::neon::supports(op))
+            {
+                return self.neon_intrinsic(op, args);
+            }
+        }
         if name == "__builtin_constant_p" {
-            // A deferred query for which propagation could not prove a value.
+            // Retain a query on a plain, nonvolatile parameter without
+            // evaluating the operand or materializing any memory access.
+            if self.defer_intrinsics {
+                if let [Exp::Var(n)] = args.as_slice() {
+                    if self.current_function_params.contains(n)
+                        && !self.volatile_objects.contains(n)
+                        && matches!(
+                            self.var_types.get(n),
+                            Some(
+                                CType::Bool
+                                    | CType::Char
+                                    | CType::UnsignedPlainChar
+                                    | CType::SChar
+                                    | CType::UChar
+                                    | CType::Short
+                                    | CType::UShort
+                                    | CType::Int
+                                    | CType::UInt
+                                    | CType::Long
+                                    | CType::ULong
+                            )
+                        )
+                    {
+                        let result = self.fresh_tmp(CType::Int);
+                        self.emit(TackyInstr::Unary {
+                            op: TackyUnaryOp::IsConstant,
+                            src: TackyVal::Var(n.clone()),
+                            dst: result.clone(),
+                        });
+                        return Ok((result, CType::Int));
+                    }
+                }
+            }
             return Ok((TackyVal::Constant(0), CType::Int));
+        }
+        if self.target.arch == Arch::AArch64
+            && matches!(name.as_str(), "__builtin_fma" | "__builtin_fmaf")
+        {
+            if args.len() != 3 {
+                return Err(format!("{name} requires three arguments"));
+            }
+            let ty = if name == "__builtin_fma" {
+                CType::Double
+            } else {
+                CType::Float
+            };
+            let dst = self.fresh_tmp(ty);
+            let fp = |val| TackyAsmOperand {
+                name: None,
+                kind: TackyAsmOperandKind::Fp,
+                val,
+                tied_to: None,
+                early_clobber: false,
+            };
+            let mut operands = vec![fp(dst.clone())];
+            for arg in args {
+                let (value, from) = self.emit_exp(arg)?;
+                let value = self.convert_to(value, from, ty);
+                operands.push(fp(value));
+            }
+            // Explicit fma requires a single rounding, including at -O0.
+            self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
+                precise_clobbers: true,
+                template: "fmadd %0, %1, %2, %3".into(),
+                operands,
+                num_outputs: 1,
+                clobbers: vec![],
+                basic: false,
+            })));
+            return Ok((dst, ty));
         }
         if name == "__builtin_flt_rounds" && !args.is_empty() {
             return Err("__builtin_flt_rounds requires no arguments".to_string());
@@ -162,14 +259,18 @@ impl TackyGen {
             return Ok((dst, CType::Pointer));
         }
         if args.len() == 1 {
-            if let Some(signature) = Self::bit_builtin_signature(&name) {
+            if let Some((kind, width)) = BitBuiltinKind::parse(&name, self.target.arch.is_ilp32()) {
                 let Some(arg_exp) = args.into_iter().next() else {
                     return Err(format!("{} requires an argument", name));
                 };
                 return self.emit_bit_builtin(
-                    signature.kind,
-                    signature.arg_type,
-                    signature.width,
+                    kind,
+                    if width == 32 {
+                        CType::UInt
+                    } else {
+                        CType::ULong
+                    },
+                    width,
                     arg_exp,
                 );
             }
@@ -236,66 +337,21 @@ impl TackyGen {
         }
         if matches!(
             name.as_str(),
-            "__builtin_isinf" | "__builtin_isinff" | "__builtin_isinfl"
-        ) && args.len() == 1
-        {
-            let arg_type = match name.as_str() {
-                "__builtin_isinff" => CType::Float,
-                "__builtin_isinfl" => self.long_double_ctype(),
-                _ => CType::Double,
-            };
-            let Some(arg_exp) = args.into_iter().next() else {
-                return Err(format!("{} requires an argument", name));
-            };
-            let (arg, from_type) = self.emit_exp(arg_exp)?;
-            let value = self.convert_to(arg, from_type, arg_type);
-            let (high_op, low_op, limit) = match arg_type {
-                CType::Float => (
-                    TackyBinaryOp::GreaterEqual,
-                    TackyBinaryOp::LessEqual,
-                    f32::MAX as f64,
-                ),
-                CType::Double => (
-                    TackyBinaryOp::GreaterEqual,
-                    TackyBinaryOp::LessEqual,
-                    f64::MAX,
-                ),
-                _ => (TackyBinaryOp::Equal, TackyBinaryOp::Equal, f64::INFINITY),
-            };
-            let raw_high_limit = self.fresh_tmp(CType::Double);
-            self.emit(TackyInstr::Copy {
-                src: TackyVal::DoubleConstant(limit),
-                dst: raw_high_limit.clone(),
-            });
-            let high_limit = self.convert_to(raw_high_limit, CType::Double, arg_type);
-            let high = self.fresh_tmp(CType::Int);
-            self.emit(TackyInstr::Binary {
-                op: high_op,
-                left: value.clone(),
-                right: high_limit,
-                dst: high.clone(),
-            });
-            let raw_low_limit = self.fresh_tmp(CType::Double);
-            self.emit(TackyInstr::Copy {
-                src: TackyVal::DoubleConstant(-limit),
-                dst: raw_low_limit.clone(),
-            });
-            let low_limit = self.convert_to(raw_low_limit, CType::Double, arg_type);
-            let low = self.fresh_tmp(CType::Int);
-            self.emit(TackyInstr::Binary {
-                op: low_op,
-                left: value,
-                right: low_limit,
-                dst: low.clone(),
-            });
-            let result = self.fresh_tmp(CType::Int);
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::BitwiseOr,
-                left: high,
-                right: low,
-                dst: result.clone(),
-            });
-            return Ok((result, CType::Int));
+            "__builtin_isinf"
+                | "__builtin_isinff"
+                | "__builtin_isinfl"
+                | "__builtin_isnan"
+                | "__builtin_isnanf"
+                | "__builtin_isnanl"
+                | "__builtin_signbit"
+                | "__builtin_signbitf"
+                | "__builtin_signbitl"
+                | "__builtin_isinf_sign"
+                | "__builtin_isnormal"
+                | "__builtin_isfinite"
+                | "__builtin_fpclassify"
+        ) {
+            return self.fp_classification(&name, args);
         }
         if name == "__builtin_shuffle" && args.len() == 2 {
             let src_exp = args[0].clone();
@@ -347,6 +403,7 @@ impl TackyGen {
                     self.emit_subscript_addr(src_exp.clone(), Exp::Var(index_name))?;
                 let lane_val = self.fresh_tmp(elem_type);
                 self.emit(TackyInstr::Load {
+                    volatile: false,
                     src_ptr,
                     dst: lane_val.clone(),
                 });
@@ -385,7 +442,9 @@ impl TackyGen {
             self.emit(TackyInstr::BuiltinLongjmp { buf, value });
             return Ok((TackyVal::Constant(0), CType::Void));
         }
-        if self.target == Target::aarch64_linux() && !args.is_empty() {
+        if (self.target == Target::aarch64_linux() || self.target.arch == Arch::X86_64)
+            && !args.is_empty()
+        {
             let source = match name.as_str() {
                 "__builtin_va_start" | "__builtin_c23_va_start" => {
                     let dst = self.fresh_tmp(CType::Pointer);
@@ -399,7 +458,15 @@ impl TackyGen {
             };
             if let Some(src) = source {
                 let dst = self.va_address(args[0].clone())?;
-                self.emit_struct_copy_ptr_to_ptr(src, dst, 32);
+                self.emit_struct_copy_ptr_to_ptr(
+                    src,
+                    dst,
+                    if self.target.arch == Arch::X86_64 {
+                        24
+                    } else {
+                        32
+                    },
+                );
                 return Ok((TackyVal::Constant(0), CType::Void));
             }
         }
@@ -423,6 +490,7 @@ impl TackyGen {
                         dst: current.clone(),
                     });
                     self.emit(TackyInstr::Store {
+                        volatile: false,
                         src: current,
                         dst_ptr: ap_addr,
                     });
@@ -445,6 +513,7 @@ impl TackyGen {
                         return Err("__builtin_va_copy requires a va_list destination".to_string());
                     };
                     self.emit(TackyInstr::Store {
+                        volatile: false,
                         src,
                         dst_ptr: dst_addr,
                     });
@@ -585,142 +654,6 @@ impl TackyGen {
             });
             return Ok((result, CType::UInt));
         }
-        if let Some(tag) = name.strip_prefix("__rnqcc_va_arg_struct_") {
-            if args.len() != 1 {
-                return Err("__builtin_va_arg requires one va_list argument".to_string());
-            }
-            let tag = self.resolve_struct_tag_name(tag);
-            let ft = FullType::Struct(tag.to_string());
-            if self.target == Target::aarch64_linux() {
-                return self.aapcs_va_arg(args[0].clone(), ft);
-            }
-            let struct_size = ft.byte_size_with(&self.struct_defs);
-            let indirect = self.target.arch == Arch::AArch64
-                && self.target.os == crate::target::TargetOs::MacOs
-                && struct_size > 16
-                && self
-                    .struct_defs
-                    .get(&tag)
-                    .is_some_and(|def| def.hfa_fields_with(&self.struct_defs).is_none());
-            let (slot_ptr, ap_store) = match &args[0] {
-                Exp::Var(ap_name) => (
-                    self.emit_exp(args[0].clone())?.0,
-                    TackyVal::Var(ap_name.clone()),
-                ),
-                _ => {
-                    let Some((ap_addr, _, _)) = self.scalar_lvalue_address(args[0].clone())? else {
-                        return Err("__builtin_va_arg requires a va_list object".to_string());
-                    };
-                    let current = self.fresh_tmp(CType::Pointer);
-                    self.emit(TackyInstr::Load {
-                        src_ptr: ap_addr.clone(),
-                        dst: current.clone(),
-                    });
-                    (current, ap_addr)
-                }
-            };
-            let dst = self.fresh_tmp_full(&ft);
-            let slot_ptr = self.emit_aligned_pointer(
-                slot_ptr,
-                if indirect {
-                    8
-                } else {
-                    ft.alignment_with(&self.struct_defs).min(16)
-                },
-            );
-            let value_ptr = if indirect {
-                let ptr = self.fresh_tmp(CType::Pointer);
-                self.emit(TackyInstr::Load {
-                    src_ptr: slot_ptr.clone(),
-                    dst: ptr.clone(),
-                });
-                ptr
-            } else {
-                slot_ptr.clone()
-            };
-            if let TackyVal::Var(ref dst_name) = dst {
-                self.emit_struct_copy_to(value_ptr, dst_name, struct_size);
-            }
-            let next = self.fresh_tmp(CType::Pointer);
-            let slot_size = if indirect { 8 } else { struct_size }
-                .checked_add(7)
-                .map(|rounded| rounded / 8 * 8)
-                .ok_or_else(|| "__builtin_va_arg struct slot size overflow".to_string())?;
-            let slot_size = i64::try_from(slot_size)
-                .map_err(|_| "__builtin_va_arg struct slot size is too large".to_string())?;
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::Add,
-                left: slot_ptr,
-                right: TackyVal::Constant(slot_size),
-                dst: next.clone(),
-            });
-            match args[0] {
-                Exp::Var(_) => self.emit(TackyInstr::Copy {
-                    src: next,
-                    dst: ap_store,
-                }),
-                _ => self.emit(TackyInstr::Store {
-                    src: next,
-                    dst_ptr: ap_store,
-                }),
-            }
-            return Ok((dst, CType::Struct));
-        }
-        if let Some(arg_type) = name
-            .strip_prefix("__rnqcc_va_arg_")
-            .and_then(Self::va_arg_helper_type)
-        {
-            if args.len() != 1 {
-                return Err("__builtin_va_arg requires one va_list argument".to_string());
-            }
-            if self.target == Target::aarch64_linux() {
-                return self.aapcs_va_arg(args[0].clone(), FullType::Scalar(arg_type));
-            }
-            let (slot_ptr, ap_store) = match &args[0] {
-                Exp::Var(ap_name) => (
-                    self.emit_exp(args[0].clone())?.0,
-                    TackyVal::Var(ap_name.clone()),
-                ),
-                _ => {
-                    let Some((ap_addr, _, _)) = self.scalar_lvalue_address(args[0].clone())? else {
-                        return Err("__builtin_va_arg requires a va_list object".to_string());
-                    };
-                    let current = self.fresh_tmp(CType::Pointer);
-                    self.emit(TackyInstr::Load {
-                        src_ptr: ap_addr.clone(),
-                        dst: current.clone(),
-                    });
-                    (current, ap_addr)
-                }
-            };
-            let dst = self.fresh_tmp(arg_type);
-            let slot_ptr =
-                self.emit_aligned_pointer(slot_ptr, std::cmp::min(arg_type.size() as usize, 16));
-            self.emit(TackyInstr::Load {
-                src_ptr: slot_ptr.clone(),
-                dst: dst.clone(),
-            });
-            let next = self.fresh_tmp(CType::Pointer);
-            let size = arg_type.size();
-            let slot_size = std::cmp::max(8, ((size + 7) / 8) * 8);
-            self.emit(TackyInstr::Binary {
-                op: TackyBinaryOp::Add,
-                left: slot_ptr,
-                right: TackyVal::Constant(slot_size as i64),
-                dst: next.clone(),
-            });
-            match args[0] {
-                Exp::Var(_) => self.emit(TackyInstr::Copy {
-                    src: next,
-                    dst: ap_store,
-                }),
-                _ => self.emit(TackyInstr::Store {
-                    src: next,
-                    dst_ptr: ap_store,
-                }),
-            }
-            return Ok((dst, arg_type));
-        }
         if name == "__builtin___sprintf_chk" && args.len() >= 4 {
             self.func_types.insert(
                 "sprintf".to_string(),
@@ -833,6 +766,7 @@ impl TackyGen {
                 });
                 let product = self.convert_to(product_wide, CType::Int128, target_type);
                 self.emit(TackyInstr::Store {
+                    volatile: false,
                     src: product,
                     dst_ptr: out_ptr,
                 });
@@ -848,6 +782,7 @@ impl TackyGen {
                 dst: product.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: product.clone(),
                 dst_ptr: out_ptr,
             });
@@ -938,6 +873,7 @@ impl TackyGen {
                 });
                 let sum = self.convert_to(sum_wide, CType::Int128, target_type);
                 self.emit(TackyInstr::Store {
+                    volatile: false,
                     src: sum,
                     dst_ptr: out_ptr,
                 });
@@ -960,6 +896,7 @@ impl TackyGen {
                 dst: overflow.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: sum,
                 dst_ptr: out_ptr,
             });
@@ -1021,6 +958,7 @@ impl TackyGen {
                 });
                 let diff = self.convert_to(diff_wide, CType::Int128, target_type);
                 self.emit(TackyInstr::Store {
+                    volatile: false,
                     src: diff,
                     dst_ptr: out_ptr,
                 });
@@ -1043,6 +981,7 @@ impl TackyGen {
                 dst: overflow.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: diff,
                 dst_ptr: out_ptr,
             });
@@ -1087,82 +1026,12 @@ impl TackyGen {
             });
             return Ok((dst, CType::Int));
         }
-        if matches!(name.as_str(), "__builtin_ctz" | "__builtin_clz") && args.len() == 1 {
-            let (arg, arg_ty) = self.emit_exp(args[0].clone())?;
-            let value = self.convert_to(arg, arg_ty, CType::UInt);
-            let count = self.fresh_tmp(CType::Int);
-            self.emit(TackyInstr::Copy {
-                src: TackyVal::Constant(0),
-                dst: count.clone(),
-            });
-            if name == "__builtin_ctz" {
-                let current = self.fresh_tmp(CType::UInt);
-                self.emit(TackyInstr::Copy {
-                    src: value,
-                    dst: current.clone(),
-                });
-                let loop_label = self.fresh_label("builtin_ctz_loop");
-                let end_label = self.fresh_label("builtin_ctz_end");
-                self.emit(TackyInstr::Label(loop_label.clone()));
-                let bit = self.fresh_tmp(CType::UInt);
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::BitwiseAnd,
-                    left: current.clone(),
-                    right: TackyVal::Constant(1),
-                    dst: bit.clone(),
-                });
-                self.emit(TackyInstr::JumpIfNotZero(bit, end_label.clone()));
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::Add,
-                    left: count.clone(),
-                    right: TackyVal::Constant(1),
-                    dst: count.clone(),
-                });
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::ShiftRight,
-                    left: current.clone(),
-                    right: TackyVal::Constant(1),
-                    dst: current,
-                });
-                self.emit(TackyInstr::Jump(loop_label));
-                self.emit(TackyInstr::Label(end_label));
-            } else {
-                let mask = self.fresh_tmp(CType::UInt);
-                self.emit(TackyInstr::Copy {
-                    src: TackyVal::Constant(1_i64 << 31),
-                    dst: mask.clone(),
-                });
-                let loop_label = self.fresh_label("builtin_clz_loop");
-                let end_label = self.fresh_label("builtin_clz_end");
-                self.emit(TackyInstr::Label(loop_label.clone()));
-                let bit = self.fresh_tmp(CType::UInt);
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::BitwiseAnd,
-                    left: value.clone(),
-                    right: mask.clone(),
-                    dst: bit.clone(),
-                });
-                self.emit(TackyInstr::JumpIfNotZero(bit, end_label.clone()));
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::Add,
-                    left: count.clone(),
-                    right: TackyVal::Constant(1),
-                    dst: count.clone(),
-                });
-                self.emit(TackyInstr::Binary {
-                    op: TackyBinaryOp::ShiftRight,
-                    left: mask.clone(),
-                    right: TackyVal::Constant(1),
-                    dst: mask,
-                });
-                self.emit(TackyInstr::Jump(loop_label));
-                self.emit(TackyInstr::Label(end_label));
-            }
-            return Ok((count, CType::Int));
-        }
         let pointer_sig = self
             .full_types
             .get(&name)
+            // Direct declarations (including K&R definitions) are checked
+            // below using their original prototype information.
+            .filter(|ty| matches!(ty, FullType::Pointer(_)))
             .and_then(Self::function_signature_from_full);
         let user_declares_function = self.func_types.contains_key(&name) || pointer_sig.is_some();
         let builtin_info = if user_declares_function && !name.starts_with("__builtin_") {
@@ -1174,7 +1043,11 @@ impl TackyGen {
             .as_ref()
             .map(|(call_name, _, _, _, _)| (*call_name).to_string())
             .unwrap_or_else(|| name.clone());
-        if matches!(name.as_str(), "alloca" | "__builtin_alloca") && args.len() == 1 {
+        if matches!(
+            name.as_str(),
+            "alloca" | "__builtin_alloca" | "__builtin_alloca_uninitialized"
+        ) && args.len() == 1
+        {
             let size = eval_static_integer_constant_exp_with_context(
                 &args[0],
                 &self.struct_defs,
@@ -1418,6 +1291,15 @@ impl TackyGen {
                 }
                 continue;
             }
+            // A short vector occupies one SIMD argument register, including
+            // for unnamed arguments. Do not apply scalar float promotions.
+            if matches!(&val_ft, FullType::Vector { complex: false, .. }) {
+                tacky_args.push(val);
+                if i + 1 == param_types.len() {
+                    fixed_flat_arg_count = tacky_args.len();
+                }
+                continue;
+            }
             let expected_ft_is_complex = param_full_types.get(i).is_some_and(FullType::is_complex);
             let is_complex_arg =
                 expected_ft_is_complex || val_ft.is_complex() || source_ft.is_complex();
@@ -1495,8 +1377,8 @@ impl TackyGen {
                     let classes = self.classify_struct_abi(&def);
                     let is_variadic_extra = variadic
                         && i >= param_types.len()
-                        && !(self.target.arch == Arch::AArch64
-                            && self.target.os == crate::target::TargetOs::Linux);
+                        && self.target.arch == Arch::AArch64
+                        && self.target.os == crate::target::TargetOs::MacOs;
                     let is_aarch64_hfa = self.target.arch == Arch::AArch64
                         && def.hfa_fields_with(&self.struct_defs).is_some();
                     if self.target.arch == Arch::AArch64 && !is_aarch64_hfa && def.size > 16 {
@@ -1873,6 +1755,15 @@ impl TackyGen {
                 }
                 continue;
             }
+            // A short vector occupies one SIMD argument register, including
+            // for unnamed arguments. Do not apply scalar float promotions.
+            if matches!(&val_ft, FullType::Vector { complex: false, .. }) {
+                tacky_args.push(val);
+                if i + 1 == param_types.len() {
+                    fixed_flat_arg_count = tacky_args.len();
+                }
+                continue;
+            }
             let expected_ft_is_complex = param_full_types.get(i).is_some_and(FullType::is_complex);
             let is_complex_arg =
                 expected_ft_is_complex || val_ft.is_complex() || source_ft.is_complex();
@@ -1950,8 +1841,8 @@ impl TackyGen {
                     let classes = self.classify_struct_abi(&def);
                     let is_variadic_extra = variadic
                         && i >= param_types.len()
-                        && !(self.target.arch == Arch::AArch64
-                            && self.target.os == crate::target::TargetOs::Linux);
+                        && self.target.arch == Arch::AArch64
+                        && self.target.os == crate::target::TargetOs::MacOs;
                     let is_aarch64_hfa = self.target.arch == Arch::AArch64
                         && def.hfa_fields_with(&self.struct_defs).is_some();
                     if self.target.arch == Arch::AArch64 && !is_aarch64_hfa && def.size > 16 {
@@ -2176,7 +2067,7 @@ impl TackyGen {
     }
 
     pub(super) fn emit_addr_of(&mut self, inner: Exp) -> TackyResult<(TackyVal, CType)> {
-        if matches!(&inner, Exp::Var(name) if self.stack_pointer_vars.contains(name)) {
+        if matches!(&inner, Exp::Var(name) if self.fixed_pointers.contains_key(name)) {
             return Err("cannot take the address of a register variable".into());
         }
         if let Exp::Unary(UnaryOp::Deref, ptr_exp) = inner {
@@ -2221,6 +2112,18 @@ impl TackyGen {
         }
 
         if let Exp::Cast(target_type, Some(ft), boxed) = inner.clone() {
+            if ft.is_array() && matches!(boxed.as_ref(), Exp::ArrayInit(_)) {
+                // Array compound literal lowering already returns the storage
+                // address. Preserve the array type for pointer arithmetic.
+                let (ptr, _) =
+                    self.emit_compound_literal_cast(target_type, Some(ft.clone()), *boxed)?;
+                let dst = self.fresh_tmp_full(&FullType::Pointer(Box::new(ft)));
+                self.emit(TackyInstr::Copy {
+                    src: ptr,
+                    dst: dst.clone(),
+                });
+                return Ok((dst, CType::Pointer));
+            }
             if (ft.is_scalar() || ft.is_pointer()) && matches!(boxed.as_ref(), Exp::ArrayInit(_)) {
                 let tmp_name = self.fresh_var_name();
                 self.register_var(&tmp_name, ft.clone());
@@ -2353,6 +2256,7 @@ impl TackyGen {
         };
         let dst = self.fresh_tmp_full(&pointee_full);
         self.emit(TackyInstr::Load {
+            volatile: false,
             src_ptr: ptr.clone(),
             dst: dst.clone(),
         });
@@ -2402,6 +2306,7 @@ impl TackyGen {
         let elem_ctype = elem_full.to_ctype();
         let result = self.fresh_tmp_full(&elem_full);
         self.emit(TackyInstr::Load {
+            volatile: false,
             src_ptr: ptr,
             dst: result.clone(),
         });
@@ -2417,12 +2322,13 @@ impl TackyGen {
         // A struct read through `->`/`*` is carried as a pointer to the object,
         // so decide "struct-valued" from the arms' static types, not the value.
         let then_ft = self.typeof_exp(&then_exp);
-        let arms_are_struct = then_ft.is_struct() && self.typeof_exp(&else_exp).is_struct();
+        let else_ft = self.typeof_exp(&else_exp);
+        let arms_are_struct = then_ft.is_struct() && else_ft.is_struct();
         // `c ? NULL : (T *)p` has type `T *`; type the result from the whole
         // expression rather than from whichever arm is emitted first.
         let null_then_arm_type = self
             .is_c_null_pointer_constant(&then_exp, &then_ft)
-            .then(|| self.typeof_exp(&else_exp))
+            .then(|| else_ft.clone())
             .filter(FullType::is_pointer);
         let cond_val = self.emit_condition_value(cond)?;
         let else_label = self.fresh_label("cond_else");
@@ -2507,10 +2413,24 @@ impl TackyGen {
             return Ok((result, CType::Struct));
         }
 
+        if let Some(common) = then_ft.common_complex(&else_ft) {
+            // Each arm converts both lanes on its own path. Only the selected
+            // arm is evaluated, and a real operand gets an imaginary +0.
+            let result = self.fresh_tmp_full(&common);
+            let TackyVal::Var(ref name) = result else {
+                return Err("complex conditional result must be addressable".to_string());
+            };
+            self.emit_complex_value_to_offset(name, &common, then_val, then_type, then_ft, 0)?;
+            self.emit(TackyInstr::Jump(end_label.clone()));
+            self.emit(TackyInstr::Label(else_label));
+            let (else_val, else_type) = self.emit_exp(else_exp)?;
+            self.emit_complex_value_to_offset(name, &common, else_val, else_type, else_ft, 0)?;
+            self.emit(TackyInstr::Label(end_label));
+            return Ok((result, common.to_ctype()));
+        }
         let then_ft = self.val_full_type(&then_val);
         if then_ft.is_vector() {
-            // Vector and complex arms are aggregates: copy them byte-wise into
-            // one result object rather than through a scalar temporary.
+            // Copy vector arms byte-wise into the result object.
             let size = then_ft
                 .checked_byte_size_with(&self.struct_defs)
                 .ok_or_else(|| "conditional arm is too large".to_string())?;
@@ -2732,6 +2652,7 @@ impl TackyGen {
             ptr = lane_ptr;
         }
         self.emit(TackyInstr::Store {
+            volatile: false,
             src: rhs_conv.clone(),
             dst_ptr: ptr,
         });
@@ -2793,6 +2714,7 @@ impl TackyGen {
             }
             let current = self.fresh_tmp(elem_type);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr.clone(),
                 dst: current.clone(),
             });
@@ -2814,6 +2736,7 @@ impl TackyGen {
         let result_conv = self.convert_to(result, common, elem_type);
         if let Some(ptr) = dst_ptr {
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: result_conv.clone(),
                 dst_ptr: ptr,
             });
@@ -2955,6 +2878,7 @@ impl TackyGen {
         let (real, imag, _elem_type, elem_size) =
             self.emit_complex_value_parts(target_ft, value, value_type, value_ft)?;
         self.emit(TackyInstr::Store {
+            volatile: false,
             src: real,
             dst_ptr: dst_ptr.clone(),
         });
@@ -2966,6 +2890,7 @@ impl TackyGen {
             dst: imag_ptr.clone(),
         });
         self.emit(TackyInstr::Store {
+            volatile: false,
             src: imag,
             dst_ptr: imag_ptr,
         });
@@ -3207,8 +3132,8 @@ impl TackyGen {
 
     pub(super) fn emit_lvalue(&self, exp: Exp) -> TackyResult<TackyVal> {
         match exp {
-            Exp::Var(name) if self.stack_pointer_vars.contains(&name) => {
-                Err("writing the stack pointer register is unsupported".into())
+            Exp::Var(name) if self.fixed_pointers.contains_key(&name) => {
+                Err("writing a fixed pointer register is unsupported".into())
             }
             Exp::Var(name) => Ok(TackyVal::Var(name)),
             _ => Err("Expression is not a simple lvalue".to_string()),
@@ -3293,6 +3218,7 @@ impl TackyGen {
                 self.fresh_tmp(pt)
             };
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr.clone(),
                 dst: current.clone(),
             });
@@ -3313,6 +3239,7 @@ impl TackyGen {
                 dst: result.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: result.clone(),
                 dst_ptr: ptr,
             });
@@ -3332,6 +3259,7 @@ impl TackyGen {
                 self.fresh_tmp(pt)
             };
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr.clone(),
                 dst: current.clone(),
             });
@@ -3352,6 +3280,7 @@ impl TackyGen {
                 dst: result.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: result.clone(),
                 dst_ptr: ptr,
             });
@@ -3361,6 +3290,7 @@ impl TackyGen {
         if let Some((ptr, var_type, var_ft)) = self.scalar_lvalue_address(inner.clone())? {
             let current = self.fresh_tmp_full(&var_ft);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr.clone(),
                 dst: current.clone(),
             });
@@ -3377,6 +3307,7 @@ impl TackyGen {
                 dst: result.clone(),
             });
             self.emit(TackyInstr::Store {
+                volatile: false,
                 src: result.clone(),
                 dst_ptr: ptr,
             });
@@ -3867,6 +3798,7 @@ impl TackyGen {
                 dst: dst.clone(),
             },
             FieldLocation::Pointer(ptr) => TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr.clone(),
                 dst: dst.clone(),
             },
@@ -3881,7 +3813,11 @@ impl TackyGen {
                 offset,
                 src,
             },
-            FieldLocation::Pointer(dst_ptr) => TackyInstr::Store { dst_ptr, src },
+            FieldLocation::Pointer(dst_ptr) => TackyInstr::Store {
+                volatile: false,
+                dst_ptr,
+                src,
+            },
         });
     }
 
@@ -4043,6 +3979,7 @@ impl TackyGen {
             } else {
                 let result = self.fresh_tmp_full(&mem_ft);
                 self.emit(TackyInstr::Load {
+                    volatile: false,
                     src_ptr: mem_ptr,
                     dst: result.clone(),
                 });
@@ -4131,6 +4068,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Long);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr,
                 dst: tmp.clone(),
             });
@@ -4151,6 +4089,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Int);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr,
                 dst: tmp.clone(),
             });
@@ -4171,6 +4110,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Char);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr,
                 dst: tmp.clone(),
             });
@@ -4219,6 +4159,7 @@ impl TackyGen {
                 });
             }
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr,
                 dst: tmp.clone(),
             });
@@ -4299,6 +4240,7 @@ impl TackyGen {
             });
             let word = self.fresh_tmp(CType::Long);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr,
                 dst: word.clone(),
             });
@@ -4309,7 +4251,11 @@ impl TackyGen {
                 right: offset.clone(),
                 dst: dst_ptr.clone(),
             });
-            self.emit(TackyInstr::Store { src: word, dst_ptr });
+            self.emit(TackyInstr::Store {
+                volatile: false,
+                src: word,
+                dst_ptr,
+            });
             self.emit(TackyInstr::Binary {
                 op: TackyBinaryOp::Add,
                 left: offset.clone(),
@@ -4336,6 +4282,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Long);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr,
                 dst: tmp.clone(),
             });
@@ -4346,7 +4293,11 @@ impl TackyGen {
                 right: TackyVal::Constant(off as i64),
                 dst: dst_ptr.clone(),
             });
-            self.emit(TackyInstr::Store { src: tmp, dst_ptr });
+            self.emit(TackyInstr::Store {
+                volatile: false,
+                src: tmp,
+                dst_ptr,
+            });
             off += 8;
         }
         while off + 4 <= struct_size {
@@ -4359,6 +4310,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Int);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr,
                 dst: tmp.clone(),
             });
@@ -4369,7 +4321,11 @@ impl TackyGen {
                 right: TackyVal::Constant(off as i64),
                 dst: dst_ptr.clone(),
             });
-            self.emit(TackyInstr::Store { src: tmp, dst_ptr });
+            self.emit(TackyInstr::Store {
+                volatile: false,
+                src: tmp,
+                dst_ptr,
+            });
             off += 4;
         }
         while off < struct_size {
@@ -4382,6 +4338,7 @@ impl TackyGen {
             });
             let tmp = self.fresh_tmp(CType::Char);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr,
                 dst: tmp.clone(),
             });
@@ -4392,7 +4349,11 @@ impl TackyGen {
                 right: TackyVal::Constant(off as i64),
                 dst: dst_ptr.clone(),
             });
-            self.emit(TackyInstr::Store { src: tmp, dst_ptr });
+            self.emit(TackyInstr::Store {
+                volatile: false,
+                src: tmp,
+                dst_ptr,
+            });
             off += 1;
         }
     }
@@ -4420,7 +4381,7 @@ impl TackyGen {
                 let elem_type = elem_full.to_ctype();
                 let (base, _) = self.emit_exp(Exp::Unary(UnaryOp::AddrOf, Box::new(arr)))?;
                 let (index, index_type) = self.emit_exp(idx)?;
-                let index = self.convert_to(index, index_type, CType::Long);
+                let index = self.convert_to(index, index_type, CType::ptrdiff_type());
                 let scale = elem_full
                     .checked_byte_size_with(&self.struct_defs)
                     .and_then(|size| i64::try_from(size).ok())
@@ -4443,7 +4404,7 @@ impl TackyGen {
         if let FullType::Vector { elem, .. } = first_full.clone() {
             let elem_full = elem.as_ref().clone();
             let elem_type = elem_full.to_ctype();
-            let idx_long = self.convert_to(second_val, second_type, CType::Long);
+            let idx_long = self.convert_to(second_val, second_type, CType::ptrdiff_type());
             let scale = elem_full
                 .checked_byte_size_with(&self.struct_defs)
                 .and_then(|size| i64::try_from(size).ok())
@@ -4495,7 +4456,7 @@ impl TackyGen {
         };
         let elem_type = elem_full.to_ctype();
 
-        let idx_long = self.convert_to(idx_val, idx_type, CType::Long);
+        let idx_long = self.convert_to(idx_val, idx_type, CType::ptrdiff_type());
         // A stride only known at run time cannot be part of an addressing mode.
         let (index, scale) = match stride {
             TackyVal::Constant(scale) => (idx_long, scale),
@@ -4562,6 +4523,7 @@ impl TackyGen {
             });
             let lane_value = self.fresh_tmp(elem_type);
             self.emit(TackyInstr::Load {
+                volatile: false,
                 src_ptr: ptr,
                 dst: lane_value.clone(),
             });
@@ -4609,6 +4571,51 @@ impl TackyGen {
         }
     }
 
+    // Lower full-width vector operations through the existing memory
+    // operand and clobber machinery. Both sources are read before storing.
+    fn simd_binary(
+        &mut self,
+        op: &TackyBinaryOp,
+        ty: CType,
+        lanes: usize,
+        values: [&TackyVal; 3],
+    ) -> bool {
+        let Some((template, [left, right])) =
+            crate::backend::simd::binary(self.target.arch, op, ty, lanes)
+        else {
+            return false;
+        };
+        if values.iter().any(|v| !matches!(v, TackyVal::Var(_))) {
+            return false;
+        }
+        let operands = values
+            .into_iter()
+            .map(|v| {
+                let addr = self.fresh_tmp(CType::Pointer);
+                self.emit(TackyInstr::GetAddress {
+                    src: v.clone(),
+                    dst: addr.clone(),
+                });
+                TackyAsmOperand {
+                    name: None,
+                    kind: TackyAsmOperandKind::Mem,
+                    val: addr,
+                    tied_to: None,
+                    early_clobber: false,
+                }
+            })
+            .collect();
+        self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
+            precise_clobbers: true,
+            template,
+            operands,
+            num_outputs: 1,
+            clobbers: vec![left.into(), right.into(), "memory".into()],
+            basic: false,
+        })));
+        true
+    }
+
     pub(super) fn emit_binary(
         &mut self,
         op: BinaryOp,
@@ -4631,12 +4638,7 @@ impl TackyGen {
         let l_full = self.val_full_type(&l);
         let r_full = self.val_full_type(&r);
 
-        if l_full.is_complex() || r_full.is_complex() {
-            let complex_ft = if l_full.is_complex() {
-                l_full.clone()
-            } else {
-                r_full.clone()
-            };
+        if let Some(complex_ft) = l_full.common_complex(&r_full) {
             let FullType::Vector { elem, .. } = complex_ft.clone() else {
                 return Err("internal error: expected complex vector type".to_string());
             };
@@ -4970,8 +4972,14 @@ impl TackyGen {
             let TackyVal::Var(result_name) = result.clone() else {
                 return Err("vector binary result must be addressable".to_string());
             };
-            self.zero_init_local(&result_name, vector_ft.byte_size_with(&self.struct_defs));
             let tacky_op = Self::convert_binop(op)?;
+            if self.simd
+                && l_full == r_full
+                && self.simd_binary(&tacky_op, elem_type, lanes, [&result, &l, &r])
+            {
+                return Ok((result, vector_ft.to_ctype()));
+            }
+            self.zero_init_local(&result_name, vector_ft.byte_size_with(&self.struct_defs));
             for lane in 0..lanes {
                 let left_lane = self.emit_vector_lane_value(
                     l.clone(),
@@ -5027,7 +5035,7 @@ impl TackyGen {
                 };
 
             if is_ptr_arith && !matches!(stride, TackyVal::Constant(..=1)) {
-                let int_long = self.convert_to(int_val, int_type, CType::Long);
+                let int_long = self.convert_to(int_val, int_type, CType::ptrdiff_type());
                 let scaled = self.emit_scaled_index(int_long, stride);
                 let ptr_ft = self.val_full_type(&ptr_val);
                 let dst = self.fresh_tmp_full(&ptr_ft);
@@ -5047,7 +5055,7 @@ impl TackyGen {
                 }
                 return Ok((dst, CType::Pointer));
             } else if is_ptr_arith {
-                let int_long = self.convert_to(int_val, int_type, CType::Long);
+                let int_long = self.convert_to(int_val, int_type, CType::ptrdiff_type());
                 let ptr_ft = self.val_full_type(&ptr_val);
                 let dst = self.fresh_tmp_full(&ptr_ft);
                 let tacky_op = Self::convert_binop(op)?;
@@ -5068,7 +5076,7 @@ impl TackyGen {
             }
 
             if l_type == CType::Pointer && r_type == CType::Pointer && matches!(op, BinaryOp::Sub) {
-                let raw_diff = self.fresh_tmp(CType::Long);
+                let raw_diff = self.fresh_tmp(CType::ptrdiff_type());
                 self.emit(TackyInstr::Binary {
                     op: TackyBinaryOp::Sub,
                     left: l,
@@ -5077,16 +5085,16 @@ impl TackyGen {
                 });
                 let es = self.emit_value_stride(&ptr_val)?;
                 if !matches!(es, TackyVal::Constant(..=1)) {
-                    let result = self.fresh_tmp(CType::Long);
+                    let result = self.fresh_tmp(CType::ptrdiff_type());
                     self.emit(TackyInstr::Binary {
                         op: TackyBinaryOp::Div,
                         left: raw_diff,
                         right: es,
                         dst: result.clone(),
                     });
-                    return Ok((result, CType::Long));
+                    return Ok((result, CType::ptrdiff_type()));
                 }
-                return Ok((raw_diff, CType::Long));
+                return Ok((raw_diff, CType::ptrdiff_type()));
             }
         }
 
@@ -5441,14 +5449,18 @@ impl TackyGen {
                     || else_stmt
                         .as_deref()
                         .is_some_and(Self::statement_contains_label);
-                if !branch_has_label {
-                    if let Some(value) = eval_static_integer_constant_exp_with_context(
+                let known = if self.defer_intrinsics && contains_constant_query(&cond) {
+                    None
+                } else {
+                    eval_static_integer_constant_exp_with_context(
                         &cond,
                         &self.struct_defs,
                         &self.full_types,
                     )
                     .map(|constant| constant.value)
-                    {
+                };
+                if !branch_has_label {
+                    if let Some(value) = known {
                         if value != 0 {
                             self.emit_statement(*then_stmt)?;
                         } else if let Some(else_s) = else_stmt {
@@ -5456,13 +5468,7 @@ impl TackyGen {
                         }
                         return Ok(());
                     }
-                } else if let Some(value) = eval_static_integer_constant_exp_with_context(
-                    &cond,
-                    &self.struct_defs,
-                    &self.full_types,
-                )
-                .map(|constant| constant.value)
-                {
+                } else if let Some(value) = known {
                     if value == 0 && else_stmt.is_none() {
                         let end_label = self.fresh_label("if_end");
                         self.emit(TackyInstr::Jump(end_label.clone()));
@@ -5752,6 +5758,7 @@ impl TackyGen {
             vec![Exp::Var(total_name)],
         ))?;
         self.emit(TackyInstr::Store {
+            volatile: false,
             src: TackyVal::Var(head.clone()),
             dst_ptr: block.clone(),
         });
@@ -5780,6 +5787,7 @@ impl TackyGen {
         ));
         let next = self.fresh_tmp_full(&Self::void_pointer_type());
         self.emit(TackyInstr::Load {
+            volatile: false,
             src_ptr: TackyVal::Var(head.to_string()),
             dst: next.clone(),
         });

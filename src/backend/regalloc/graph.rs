@@ -2,7 +2,7 @@
 
 use crate::bitset::BitSet;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 /// A register-to-register move between two graph nodes.
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +152,51 @@ impl Graph {
         });
         if self.degree[into as usize] >= self.hard {
             significant.insert(into);
+        }
+    }
+
+    /// Color spilled live ranges into reusable stack slots. Unlike machine
+    /// registers, slots have a type and an unbounded number of colors.
+    /// Visit high-degree nodes first and break ties by original pseudo ID.
+    pub(super) fn share_spills(
+        &self,
+        roots: &mut [u32],
+        colors: &[Option<u32>],
+        kind: impl Fn(u32) -> Option<crate::types::CType>,
+    ) {
+        let mut spilled: Vec<_> = (self.hard..roots.len() as u32)
+            .filter(|&i| roots[i as usize] == i && colors[i as usize].is_none())
+            .collect();
+        if spilled.len() < 2 {
+            return;
+        }
+        spilled.sort_unstable_by_key(|&i| (Reverse(self.degree[i as usize]), i));
+        let mut slots = HashMap::<_, Vec<u32>>::new();
+        let mut assigned = vec![None; roots.len()];
+        // A stamp per slot avoids clearing a large set at every node.
+        let mut forbidden = vec![u32::MAX; roots.len()];
+        for node in spilled {
+            let Some(ty) = kind(node) else { continue };
+            self.neighbors[node as usize].for_each(|neighbor| {
+                if let Some(slot) = assigned[neighbor as usize] {
+                    forbidden[slot as usize] = node;
+                }
+            });
+            let homes = slots.entry(ty).or_default();
+            let home = homes
+                .iter()
+                .copied()
+                .find(|&slot| forbidden[slot as usize] != node)
+                .unwrap_or_else(|| {
+                    homes.push(node);
+                    node
+                });
+            assigned[node as usize] = Some(home);
+        }
+        for node in roots {
+            if let Some(home) = assigned[*node as usize] {
+                *node = home;
+            }
         }
     }
 
@@ -312,5 +357,27 @@ mod tests {
         assert_eq!(colors[3], None);
         assert!(colors[2].is_some() && colors[4].is_some());
         assert_ne!(colors[2], colors[4]);
+    }
+
+    #[test]
+    fn spilled_values_can_share_only_compatible_noninterfering_slots() {
+        use crate::types::CType;
+        let mut g = Graph::new(1, vec![1.; 8]);
+        g.add_edges(1, &[2, 3].into_iter().collect(), None);
+        g.add_edges(2, &[3].into_iter().collect(), None);
+        g.add_edges(4, &[2, 3].into_iter().collect(), None);
+        let mut roots = [0, 1, 2, 3, 4, 5, 4, 7];
+        let colors = [Some(0), None, None, None, None, None, None, Some(0)];
+        g.share_spills(&mut roots, &colors, |n| {
+            Some(if n == 5 { CType::Long } else { CType::Int })
+        });
+        assert_eq!(roots[0], 0);
+        assert_eq!(roots[7], 7);
+        assert_eq!(roots[1], roots[4]);
+        assert_eq!(roots[6], roots[4]);
+        assert_ne!(roots[1], roots[2]);
+        assert_ne!(roots[1], roots[3]);
+        assert_ne!(roots[2], roots[3]);
+        assert_ne!(roots[5], roots[4]);
     }
 }

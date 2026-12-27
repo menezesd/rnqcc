@@ -41,7 +41,7 @@ pub(super) fn constant_returns(
         let mut trivial = true;
         for instr in &f.body {
             match instr {
-                TackyInstr::Label(_) | TackyInstr::Nop => (),
+                TackyInstr::Label(_) | TackyInstr::Nop | TackyInstr::SourceLine(_) => (),
                 TackyInstr::Return(TackyVal::Constant(v)) if result.is_none_or(|n| n == *v) => {
                     result = Some(*v)
                 }
@@ -539,11 +539,21 @@ fn rewrite_ipcp_instr(instr: TackyInstr, active: &HashMap<String, TackyVal>) -> 
             return_old,
             dst,
         },
-        TackyInstr::Load { src_ptr, dst } => TackyInstr::Load {
+        TackyInstr::Load {
+            volatile,
+            src_ptr,
+            dst,
+        } => TackyInstr::Load {
+            volatile,
             src_ptr: rewrite_ipcp_val(src_ptr, active),
             dst,
         },
-        TackyInstr::Store { src, dst_ptr } => TackyInstr::Store {
+        TackyInstr::Store {
+            volatile,
+            src,
+            dst_ptr,
+        } => TackyInstr::Store {
+            volatile,
             src: rewrite_ipcp_val(src, active),
             dst_ptr: rewrite_ipcp_val(dst_ptr, active),
         },

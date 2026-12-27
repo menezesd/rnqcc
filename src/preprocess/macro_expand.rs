@@ -225,255 +225,171 @@ fn expand_macros_inner(
     stats: &mut MacroExpansionStats,
     depth: usize,
 ) -> Result<Vec<PpToken>, String> {
-    Ok(expand_macros_rescan(tokens, &[], macros, hooks, disabled, stats, depth)?.0)
-}
-
-fn is_blank(token: &PpToken) -> bool {
-    matches!(
-        token.kind,
-        PpTokenKind::Whitespace(_) | PpTokenKind::Newline(_)
-    )
-}
-
-/// If the tokens following a replacement list (the enclosing call's remaining
-/// tokens, then its own trailing tokens) start with a parenthesized group, returns
-/// that group (with leading blanks). A function-like macro name that ends the
-/// rescan, including one produced by a nested expansion or `##`, takes its
-/// arguments from it: `#define G F` / `G(1)`, `VFUNC_N(name, n) (args)`.
-fn following_parenthesized_group(
-    after_local: &[PpToken],
-    after_trail: &[PpToken],
-) -> Option<Vec<PpToken>> {
-    let mut iter = after_local.iter().chain(after_trail.iter()).peekable();
-    let mut group = Vec::new();
-    while iter.peek().is_some_and(|t| is_blank(t)) {
-        group.push(iter.next()?.clone());
-    }
-    if !iter.peek().is_some_and(|t| is_punct(Some(*t), "(")) {
-        return None;
-    }
-    let mut depth = 0usize;
-    for token in iter {
-        if is_punct(Some(token), "(") {
-            depth += 1;
-        } else if is_punct(Some(token), ")") {
-            depth -= 1;
+    // The replacement list and its caller's remaining tokens form one
+    // stream. When a call starts in a replacement but consumes a closing
+    // parenthesis in its caller, that replacement is no longer active.
+    // In particular CAT(F, 1)(x) may call CAT again inside F1.
+    let mut frames = vec![Frame {
+        tokens: std::borrow::Cow::Borrowed(tokens),
+        pos: 0,
+    }];
+    let mut out = Vec::new();
+    stats.record_call(tokens, disabled.len());
+    while let Some((frame, enclosing)) = frames.split_last_mut() {
+        let index = frame.pos;
+        frame.pos += 1;
+        let Some(token) = frame.tokens.get(index) else {
+            frames.pop();
+            if !frames.is_empty() {
+                disabled.pop();
+            }
+            continue;
+        };
+        let PpTokenKind::Ident(name) = &token.kind else {
+            out.push(token.clone());
+            continue;
+        };
+        if token.no_expand || disabled.iter().any(|n| n == name) {
+            let mut unavailable = token.clone();
+            unavailable.no_expand = true;
+            out.push(unavailable);
+            continue;
         }
-        group.push(token.clone());
-        if depth == 0 {
-            return Some(group);
+        let Some((name, definition)) = macros.get_key_value(name) else {
+            if is_expression_probe_operator(name) {
+                if let Some((replacement, next)) =
+                    hooks.expand_probe_operator(&frame.tokens, index)?
+                {
+                    stats.record_hook_expansion(name);
+                    out.extend(replacement);
+                    frame.pos = next;
+                    continue;
+                }
+            }
+            if let Some(replacement) = hooks.expand_unknown_ident(token, name)? {
+                stats.record_hook_expansion(name);
+                check_depth(depth + frames.len())?;
+                out.extend(expand_macros_inner(
+                    &replacement,
+                    macros,
+                    hooks,
+                    disabled,
+                    stats,
+                    depth + frames.len(),
+                )?);
+            } else {
+                out.push(token.clone());
+            }
+            continue;
+        };
+        let span = token.span;
+        let mut replacement = match definition {
+            MacroDef::Object(body) => {
+                stats.record_object_macro(name);
+                paste_tokens(body, macros)?
+            }
+            MacroDef::Function {
+                params,
+                variadic,
+                body,
+            } => {
+                let following = frame.tokens[frame.pos..]
+                    .iter()
+                    .chain(enclosing.iter().rev().flat_map(|f| &f.tokens[f.pos..]));
+                let Some(invocation) = parse_invocation_args(following)? else {
+                    out.push(token.clone());
+                    continue;
+                };
+                let args = if invocation.args.is_empty() && params.len() == 1 {
+                    vec![Vec::new()]
+                } else {
+                    invocation.args
+                };
+                if (!variadic && args.len() != params.len()) || args.len() < params.len() {
+                    out.push(token.clone());
+                    continue;
+                }
+                consume(&mut frames, disabled, invocation.next_index);
+                stats.record_function_macro(name);
+                check_depth(depth + frames.len())?;
+                substitute_function_macro(
+                    body,
+                    params,
+                    *variadic,
+                    &args,
+                    macros,
+                    hooks,
+                    disabled,
+                    stats,
+                    depth + frames.len() - 1,
+                )?
+            }
+        };
+        if !replacement.is_empty() {
+            check_depth(depth + frames.len())?;
+            // Actual arguments were prescanned at their own locations.
+            // Builtins in the replacement refer to the invocation site.
+            for t in &mut replacement {
+                t.span = span;
+            }
+            disabled.push(name.clone());
+            stats.record_call(&replacement, disabled.len());
+            frames.push(Frame {
+                tokens: std::borrow::Cow::Owned(replacement),
+                pos: 0,
+            });
         }
     }
-    None
+    stats.record_output(&out);
+    Ok(out)
 }
 
-/// Rescans a macro replacement. `after_local` and `after_trail` are the tokens
-/// that follow the replacement in the enclosing stream (the enclosing call's own
-/// remaining tokens, then its trailing tokens). A function-like macro name that
-/// ends the replacement takes its `(...)` from them.
-/// Returns the expansion and how many following tokens were consumed.
-#[allow(clippy::too_many_arguments)]
-fn rescan_replacement(
-    replacement: &[PpToken],
-    after_local: &[PpToken],
-    after_trail: &[PpToken],
-    macros: &MacroTable,
-    hooks: &mut dyn MacroExpansionHooks,
-    disabled: &mut Vec<String>,
-    stats: &mut MacroExpansionStats,
-    depth: usize,
-) -> Result<(Vec<PpToken>, usize), String> {
-    match following_parenthesized_group(after_local, after_trail) {
-        Some(following) => expand_macros_rescan(
-            replacement,
-            &following,
-            macros,
-            hooks,
-            disabled,
-            stats,
-            depth,
-        ),
-        None => Ok((
-            expand_macros_rescan(replacement, &[], macros, hooks, disabled, stats, depth)?.0,
-            0,
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_macros_rescan(
-    tokens: &[PpToken],
-    trailing: &[PpToken],
-    macros: &MacroTable,
-    hooks: &mut dyn MacroExpansionHooks,
-    disabled: &mut Vec<String>,
-    stats: &mut MacroExpansionStats,
-    depth: usize,
-) -> Result<(Vec<PpToken>, usize), String> {
-    // Number of `trailing` tokens consumed by a macro invocation that began
-    // inside `tokens`.
-    let mut trailing_consumed = 0usize;
+fn check_depth(depth: usize) -> Result<(), String> {
     if depth >= MAX_MACRO_EXPANSION_DEPTH {
         return Err(format!(
             "macro expansion nested too deeply (limit {})",
             MAX_MACRO_EXPANSION_DEPTH
         ));
     }
-    stats.record_call(tokens, disabled.len());
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        let PpTokenKind::Ident(name) = &token.kind else {
-            out.push(token.clone());
-            index += 1;
-            continue;
-        };
-        if disabled.iter().any(|disabled_name| disabled_name == name) {
-            out.push(token.clone());
-            index += 1;
-            continue;
-        }
-        match macros.get(name) {
-            Some(MacroDef::Object(replacement)) => {
-                stats.record_object_macro(name);
-                let replacement = paste_tokens(replacement)?;
-                disabled.push(name.clone());
-                let after_local = &tokens[index + 1..];
-                let (expanded, consumed) = rescan_replacement(
-                    &replacement,
-                    after_local,
-                    trailing,
-                    macros,
-                    hooks,
-                    disabled,
-                    stats,
-                    depth + 1,
-                )?;
-                out.extend(expanded);
-                disabled.pop();
-                if consumed > after_local.len() {
-                    trailing_consumed = consumed - after_local.len();
-                    index = tokens.len();
-                } else {
-                    index += 1 + consumed;
-                }
-            }
-            Some(MacroDef::Function {
-                params,
-                variadic,
-                body,
-            }) => {
-                // The invocation's `(` normally follows in `tokens`; if the name
-                // ends this rescan, it may come from the enclosing stream.
-                let mut from_trailing = false;
-                let invocation = match parse_invocation_args(tokens, index + 1)? {
-                    Some(invocation) => Some(invocation),
-                    None if skip_ws(tokens, index + 1) >= tokens.len() && !trailing.is_empty() => {
-                        let invocation = parse_invocation_args(trailing, 0)?;
-                        from_trailing = invocation.is_some();
-                        invocation
-                    }
-                    None => None,
-                };
-                let Some(invocation) = invocation else {
-                    out.push(token.clone());
-                    index += 1;
-                    continue;
-                };
-                let args = if invocation.args.is_empty() && !*variadic && params.len() == 1 {
-                    vec![Vec::new()]
-                } else {
-                    invocation.args
-                };
-                if (!variadic && args.len() != params.len())
-                    || (*variadic && args.len() < params.len())
-                {
-                    out.push(token.clone());
-                    index += 1;
-                    continue;
-                }
-                stats.record_function_macro(name);
-                let replacement = substitute_function_macro(
-                    body, params, *variadic, &args, macros, hooks, disabled, stats, depth,
-                )?;
-                disabled.push(name.clone());
-                let (after_local, after_trail): (&[PpToken], &[PpToken]) = if from_trailing {
-                    (&[], &trailing[invocation.next_index..])
-                } else {
-                    (&tokens[invocation.next_index..], trailing)
-                };
-                let (expanded, consumed) = rescan_replacement(
-                    &replacement,
-                    after_local,
-                    after_trail,
-                    macros,
-                    hooks,
-                    disabled,
-                    stats,
-                    depth + 1,
-                )?;
-                out.extend(expanded);
-                disabled.pop();
-                if from_trailing {
-                    trailing_consumed = invocation.next_index + consumed;
-                    index = tokens.len();
-                } else if consumed > after_local.len() {
-                    trailing_consumed = consumed - after_local.len();
-                    index = tokens.len();
-                } else {
-                    index = invocation.next_index + consumed;
-                }
-            }
-            None => {
-                if is_expression_probe_operator(name) {
-                    if let Some((replacement, next_index)) =
-                        hooks.expand_probe_operator(tokens, index)?
-                    {
-                        stats.record_hook_expansion(name);
-                        out.extend(replacement);
-                        index = next_index;
-                        continue;
-                    }
-                }
-                if let Some(replacement) = hooks.expand_unknown_ident(token, name)? {
-                    stats.record_hook_expansion(name);
-                    out.extend(expand_macros_inner(
-                        &replacement,
-                        macros,
-                        hooks,
-                        disabled,
-                        stats,
-                        depth + 1,
-                    )?);
-                } else {
-                    out.push(token.clone());
-                }
-                index += 1;
-            }
-        }
-    }
-    stats.record_output(&out);
-    Ok((out, trailing_consumed))
+    Ok(())
 }
 
-fn parse_invocation_args(
-    tokens: &[PpToken],
-    start: usize,
+struct Frame<'a> {
+    tokens: std::borrow::Cow<'a, [PpToken]>,
+    pos: usize,
+}
+
+/// Consume exactly the parsed argument list. Keep the frame containing the
+/// closing parenthesis until its nested invocation has finished.
+fn consume(frames: &mut Vec<Frame<'_>>, disabled: &mut Vec<String>, mut count: usize) {
+    while let Some(top) = frames.last_mut() {
+        let available = top.tokens.len() - top.pos;
+        if count <= available {
+            top.pos += count;
+            return;
+        }
+        count -= available;
+        frames.pop();
+        disabled.pop();
+    }
+}
+
+fn parse_invocation_args<'a>(
+    tokens: impl Iterator<Item = &'a PpToken>,
 ) -> Result<Option<InvocationArgs>, String> {
-    let mut index = skip_ws(tokens, start);
-    if !is_punct(tokens.get(index), "(") {
+    let mut tokens = tokens.enumerate();
+    let first = tokens
+        .find(|(_, t)| !matches!(t.kind, PpTokenKind::Newline(_) | PpTokenKind::Whitespace(_)));
+    if !is_punct(first.map(|(_, t)| t), "(") {
         return Ok(None);
     }
-    index += 1;
     let mut args = Vec::new();
     let mut current = Vec::new();
-    let mut depth = 0usize;
-    while index < tokens.len() {
-        if is_punct(tokens.get(index), "(") {
+    let mut depth = 0;
+    for (index, token) in tokens {
+        if is_punct(Some(token), "(") {
             depth += 1;
-            current.push(tokens[index].clone());
-        } else if is_punct(tokens.get(index), ")") {
+        } else if is_punct(Some(token), ")") {
             if depth == 0 {
                 if !current.is_empty() || !args.is_empty() {
                     args.push(trim_tokens(&current));
@@ -484,14 +400,12 @@ fn parse_invocation_args(
                 }));
             }
             depth -= 1;
-            current.push(tokens[index].clone());
-        } else if depth == 0 && is_punct(tokens.get(index), ",") {
+        } else if depth == 0 && is_punct(Some(token), ",") {
             args.push(trim_tokens(&current));
             current.clear();
-        } else {
-            current.push(tokens[index].clone());
+            continue;
         }
-        index += 1;
+        current.push(token.clone());
     }
     Err("missing ')' in function-like macro invocation".to_string())
 }
@@ -518,27 +432,47 @@ fn substitute_function_macro(
         &[][..]
     };
     let variadic_args_missing = variadic && args.len() == params.len();
-    let has_variadic_args = variadic_args.iter().any(|arg| !arg.is_empty());
-    let body = process_va_opt_tokens(body, has_variadic_args);
     let joined_variadic_args = if variadic {
         join_variadic_args(variadic_args)
     } else {
         Vec::new()
     };
+    // Prescan each argument at most once, and only when expansion is
+    // requested. Raw arguments next to # or ## and unused arguments must
+    // not advance __COUNTER__. Reuse the same tokens in nested wrappers.
+    let mut prescanned = vec![None; params.len() + usize::from(variadic)];
+    let mut expand_arg = |index: usize| -> Result<Vec<PpToken>, String> {
+        expand_macros_inner(
+            macro_arg(index, fixed_args, &joined_variadic_args),
+            macros,
+            hooks,
+            &mut disabled.to_vec(),
+            stats,
+            depth + 1,
+        )
+    };
+    let mut expanded = |index: usize, output: &mut Vec<PpToken>| -> Result<(), String> {
+        let cached = &mut prescanned[index];
+        if cached.is_none() {
+            *cached = Some(expand_arg(index)?);
+        }
+        output.extend_from_slice(cached.as_deref().unwrap());
+        Ok(())
+    };
+    let mut va_opt = false;
+    if variadic && body.iter().any(|t| is_ident(Some(t), "__VA_OPT__")) {
+        let mut tokens = Vec::new();
+        expanded(params.len(), &mut tokens)?;
+        va_opt = skip_ws(&tokens, 0) != tokens.len();
+    }
+    let body = process_va_opt_tokens(body, va_opt);
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < body.len() {
         if let Some(arg_index) = comma_va_args_paste(&body, index, params, variadic) {
             if !variadic_args_missing {
                 out.push(body[index].clone());
-                out.extend(expand_macros_inner(
-                    &joined_variadic_args,
-                    macros,
-                    hooks,
-                    &mut disabled.to_vec(),
-                    stats,
-                    depth + 1,
-                )?);
+                expanded(params.len(), &mut out)?;
             }
             index = arg_index + 1;
             continue;
@@ -584,14 +518,7 @@ fn substitute_function_macro(
                 }
                 out.extend_from_slice(macro_arg);
             } else {
-                out.extend(expand_macros_inner(
-                    macro_arg,
-                    macros,
-                    hooks,
-                    &mut disabled.to_vec(),
-                    stats,
-                    depth + 1,
-                )?);
+                expanded(param_index, &mut out)?;
             }
             index += 1;
         } else {
@@ -599,7 +526,7 @@ fn substitute_function_macro(
             index += 1;
         }
     }
-    paste_tokens(&out)
+    paste_tokens(&out, macros)
 }
 
 fn process_va_opt_tokens(body: &[PpToken], has_variadic_args: bool) -> Vec<PpToken> {
@@ -647,7 +574,7 @@ fn collect_balanced(tokens: &[PpToken], open_index: usize) -> Option<BalancedTok
     None
 }
 
-fn paste_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
+fn paste_tokens(tokens: &[PpToken], macros: &MacroTable) -> Result<Vec<PpToken>, String> {
     let mut out: Vec<PpToken> = Vec::with_capacity(tokens.len());
     let mut index = 0usize;
     while index < tokens.len() {
@@ -671,7 +598,16 @@ fn paste_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
             let mut pasted = String::with_capacity(pasted_len);
             pasted.push_str(left.text());
             pasted.push_str(right.text());
-            out.push(lex_pasted_token(&left, &pasted)?);
+            // Assembly and linker scripts paste pieces such as the
+            // ".init" suffix of a section name and GAS macro escapes.
+            // Preserve their exact spelling when no single C token exists.
+            out.push(match lex_pasted_token(&left, &pasted) {
+                Ok(token) => token,
+                Err(_) if macros.contains_key("__ASSEMBLER__") => {
+                    left.clone_with_text(PpTokenKind::Punct(pasted))
+                }
+                Err(error) => return Err(error),
+            });
             index = right_index + 1;
         } else {
             out.push(tokens[index].clone());
@@ -753,10 +689,24 @@ fn stringify_arg(anchor: &PpToken, arg: &[PpToken]) -> PpToken {
             text.push(' ');
             need_space = false;
         }
-        text.push_str(token.text());
+        // Only quotes and backslashes inside a string/character token
+        // need another escape. Literal assembler macro arguments such as
+        // \\sreg already have the spelling required in the resulting string.
+        if matches!(
+            token.kind,
+            PpTokenKind::StringLit(_) | PpTokenKind::CharLit(_)
+        ) {
+            for c in token.text().chars() {
+                if matches!(c, '\\' | '"') {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+        } else {
+            text.push_str(token.text());
+        }
     }
-    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-    anchor.clone_with_text(PpTokenKind::StringLit(format!("\"{}\"", escaped)))
+    anchor.clone_with_text(PpTokenKind::StringLit(format!("\"{text}\"")))
 }
 
 fn join_variadic_args(args: &[Vec<PpToken>]) -> Vec<PpToken> {
@@ -885,6 +835,70 @@ mod tests {
             };
             Ok(Some(vec![token.clone_with_text(kind)]))
         }
+    }
+
+    #[test]
+    fn recursive_member_survives_argument_rescans() -> Result<(), String> {
+        let mut macros = MacroTable::new();
+        macros.insert("pid".into(), MacroDef::Object(lex("fields.pid")?));
+        macros.insert(
+            "wrap".into(),
+            MacroDef::Function {
+                params: vec!["x".into()],
+                variadic: false,
+                body: lex("x+x")?,
+            },
+        );
+        assert_eq!(
+            text(&expand_macros(&lex("wrap(wrap(s.pid))")?, &macros)?),
+            "s.fields.pid+s.fields.pid+s.fields.pid+s.fields.pid"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_pastes_section_names_and_escapes() -> Result<(), String> {
+        let mut macros = MacroTable::new();
+        macros.insert(
+            "SECTION".into(),
+            MacroDef::Function {
+                params: vec!["n".into()],
+                variadic: false,
+                body: lex(r".initcall##n##.init .L_##\name")?,
+            },
+        );
+        let input = lex("SECTION(0)")?;
+        assert!(expand_macros(&input, &macros).is_err());
+        macros.insert("__ASSEMBLER__".into(), MacroDef::Object(lex("1")?));
+        assert_eq!(
+            text(&expand_macros(&input, &macros)?),
+            r".initcall0.init .L_\name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_paste_can_be_used_by_the_selected_function() -> Result<(), String> {
+        let mut macros = MacroTable::new();
+        for (name, params, body) in [
+            ("JOIN", vec!["a", "b"], "a ## b"),
+            ("F1", vec!["x"], "JOIN(G, 1)(x)"),
+            ("G1", vec!["x"], "x+x"),
+        ] {
+            macros.insert(
+                name.into(),
+                MacroDef::Function {
+                    params: params.into_iter().map(String::from).collect(),
+                    variadic: false,
+                    body: lex(body)?,
+                },
+            );
+        }
+        macros.insert("START".into(), MacroDef::Object(lex("JOIN(F,")?));
+        for input in ["JOIN(F,1)(2)", "START 1)(2)"] {
+            assert_eq!(text(&expand_macros(&lex(input)?, &macros)?), "2+2");
+        }
+        Ok(())
     }
 
     #[test]

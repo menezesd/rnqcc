@@ -302,7 +302,9 @@ fn lower_effect(instr: &TackyInstr, vars: &mut VarInterner, operands: &mut Vec<u
             Some(dst) => {
                 let dst = vars.intern(dst);
                 operands.push(dst);
-                if is_unknown_memory_write(instr) {
+                if is_unknown_memory_write(instr)
+                    || matches!(instr, TackyInstr::Load { volatile: true, .. })
+                {
                     EffectKind::Pinned
                 } else {
                     EffectKind::Define(dst)

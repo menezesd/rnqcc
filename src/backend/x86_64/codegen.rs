@@ -1032,6 +1032,22 @@ impl StackArgLayout {
     }
 }
 
+// The x86 emitter uses movsd for an eight-byte raw XMM move and
+// movups for a sixteen-byte one. No floating-point conversion is involved.
+fn vector_move(size: usize) -> AsmType {
+    if size == 16 {
+        AsmType::LongDouble
+    } else {
+        AsmType::Double
+    }
+}
+fn vector_size(v: &TackyVal, vectors: &IndexMap<String, usize>) -> Option<usize> {
+    match v {
+        TackyVal::Var(name) => vectors.get(name).copied(),
+        _ => None,
+    }
+}
+
 struct InstructionContext<'a> {
     function_name: &'a str,
     return_type: CType,
@@ -1040,10 +1056,10 @@ struct InstructionContext<'a> {
     static_doubles: &'a mut Vec<(String, f64)>,
     static_floats: &'a mut Vec<(String, f32)>,
     label_counter: &'a mut usize,
+    vectors: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
-    va_start_stack_offset: i32,
 }
 
 /// Caller-saved registers given to inline asm operands.
@@ -1148,8 +1164,8 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
     let var_struct_tags = ctx.var_struct_tags;
     let struct_defs = ctx.struct_defs;
     let local_function_names = ctx.local_function_names;
-    let va_start_stack_offset = ctx.va_start_stack_offset;
     match instr {
+        TackyInstr::SourceLine(pos) => out.push(AsmInstr::SourceLine(*pos)),
         TackyInstr::Nop => { /* skip */ }
         TackyInstr::Unreachable => {
             out.push(AsmInstr::Unreachable);
@@ -1355,6 +1371,15 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 TackyVal::Var(_) => val_type(val, types),
                 _ => ctx.return_type.into(),
             };
+            if let Some(size) = vector_size(val, ctx.vectors) {
+                out.push(AsmInstr::Mov(
+                    vector_move(size),
+                    convert_val(val),
+                    AsmOperand::Xmm(XmmReg::XMM0),
+                ));
+                out.push(AsmInstr::Ret);
+                return Ok(());
+            }
             // Check if returning a struct
             if let TackyVal::Var(ref name) = val {
                 if types.get(name).copied() == Some(CType::Struct) {
@@ -1623,6 +1648,9 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 ));
             } else {
                 let asm_op = match op {
+                    TackyUnaryOp::IsConstant | TackyUnaryOp::BitCount(..) => {
+                        return Err(format!("unlowered unary intrinsic {op:?}"))
+                    }
                     TackyUnaryOp::Negate => AsmUnaryOp::Neg,
                     TackyUnaryOp::Complement => AsmUnaryOp::Not,
                     TackyUnaryOp::LogicalNot => {
@@ -2537,12 +2565,9 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
             out.push(AsmInstr::Lea(convert_val(src), convert_val(dst)));
         }
         TackyInstr::VaStart { dst } => {
-            out.push(AsmInstr::Lea(
-                AsmOperand::Stack(i64::from(va_start_stack_offset)),
-                convert_val(dst),
-            ));
+            out.push(AsmInstr::Lea(va_frame(176), convert_val(dst)));
         }
-        TackyInstr::Load { src_ptr, dst } => {
+        TackyInstr::Load { src_ptr, dst, .. } => {
             let dst_t = val_type(dst, types);
             if dst_t == AsmType::Octword {
                 emit_i128_load(out, src_ptr, dst)?;
@@ -2564,7 +2589,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 out.push(AsmInstr::LoadIndirect(dst_t, Reg::R11, convert_val(dst)));
             }
         }
-        TackyInstr::Store { src, dst_ptr } => {
+        TackyInstr::Store { src, dst_ptr, .. } => {
             let src_t = val_type(src, types);
             if src_t == AsmType::Octword {
                 emit_i128_store(out, src, dst_ptr)?;
@@ -2930,11 +2955,12 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
             struct_arg_groups,
             hfa_arg_groups: _,
             variadic,
-            fixed_flat_arg_count,
+            fixed_flat_arg_count: _,
             hidden_return,
             indirect,
         } => {
             let mut ctx = FuncallContext {
+                vectors: ctx.vectors,
                 types,
                 out,
                 static_doubles,
@@ -2942,7 +2968,6 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 struct_defs,
                 local_function_names,
                 variadic: *variadic,
-                fixed_flat_arg_count: *fixed_flat_arg_count,
                 hidden_return: *hidden_return,
             };
             let call = FuncallArgs {
@@ -2964,11 +2989,11 @@ struct FuncallContext<'a> {
     types: &'a IndexMap<String, CType>,
     out: &'a mut Vec<AsmInstr>,
     static_doubles: &'a mut Vec<(String, f64)>,
+    vectors: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
     variadic: bool,
-    fixed_flat_arg_count: usize,
     hidden_return: bool,
 }
 
@@ -2980,22 +3005,6 @@ struct FuncallArgs<'a> {
     memory_arg_blocks: &'a [(usize, usize, usize)],
     struct_arg_groups: &'a [(usize, usize, Vec<bool>)],
     indirect: bool,
-}
-
-/// libc entry points that take a `va_list`, and the 1-based index of that
-/// argument. Both x86-64 System V platforms (Linux and macOS) use the same
-/// `__va_list_tag` layout, so the bridge below applies to either.
-fn x86_64_libc_va_list_arg(name: &str) -> Option<usize> {
-    match name {
-        "vprintf" => Some(1),
-        "vfprintf" => Some(2),
-        "vsnprintf" => Some(3),
-        "__vprintf_chk" => Some(2),
-        "__vfprintf_chk" => Some(3),
-        "__vsnprintf_chk" => Some(5),
-        "vsyslog" => Some(2),
-        _ => None,
-    }
 }
 
 fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Result<(), String> {
@@ -3011,39 +3020,6 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
     let static_doubles = &mut *ctx.static_doubles;
     let var_struct_tags = ctx.var_struct_tags;
     let struct_defs = ctx.struct_defs;
-    // An indirect variadic call can target either an rnqcc function (which
-    // reads shadow arguments) or an external function (which reads ABI
-    // registers). Supply both when all arguments fit in registers, so the
-    // shadow area does not displace any platform ABI stack arguments.
-    let dual_indirect_varargs = ctx.variadic
-        && indirect
-        && memory_arg_blocks.is_empty()
-        && stack_arg_indices.is_empty()
-        && struct_arg_groups.is_empty()
-        && args
-            .iter()
-            .all(|arg| val_type(arg, types) != AsmType::LongDouble)
-        && args
-            .iter()
-            .map(|arg| match val_type(arg, types) {
-                AsmType::Float | AsmType::Double => 0,
-                AsmType::Octword => 2,
-                _ => 1,
-            })
-            .sum::<usize>()
-            <= 6
-        && args
-            .iter()
-            .filter(|arg| matches!(val_type(arg, types), AsmType::Float | AsmType::Double))
-            .count()
-            <= 8;
-    let use_shadow_varargs = ctx.variadic
-        && (dual_indirect_varargs || (!indirect && ctx.local_function_names.contains(name)));
-    let libc_va_list_arg = if !indirect && !ctx.local_function_names.contains(name) {
-        x86_64_libc_va_list_arg(name)
-    } else {
-        None
-    };
     let mut memory_blocks: std::collections::HashMap<usize, (usize, usize)> =
         std::collections::HashMap::with_capacity(memory_arg_blocks.len());
     for (index, size, align) in memory_arg_blocks {
@@ -3085,7 +3061,9 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                     continue;
                 }
                 let t = val_type(arg, types);
-                if t == AsmType::LongDouble {
+                if vector_size(arg, ctx.vectors).is_some() {
+                    sim_xmm = (sim_xmm + 1).min(8);
+                } else if t == AsmType::LongDouble {
                     force_stack_args.insert(arg_idx);
                 } else if matches!(t, AsmType::Float | AsmType::Double) {
                     if sim_xmm < 8 {
@@ -3138,7 +3116,6 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
         let mut xmm_idx = 0usize;
 
         for (arg_idx, arg) in args.iter().enumerate() {
-            let is_variadic_extra = use_shadow_varargs && arg_idx >= ctx.fixed_flat_arg_count;
             if let Some((size, align)) = memory_blocks.get(&arg_idx).copied() {
                 stack_args_list.push(StackArg::MemoryBlock {
                     src_ptr: arg,
@@ -3156,21 +3133,16 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 continue;
             }
             let t = val_type(arg, types);
-            if is_variadic_extra {
-                // rnqcc-defined variadic callees read unnamed arguments from
-                // this ordered shadow area instead of the platform va_list ABI.
-                if t == AsmType::LongDouble {
-                    stack_args_list.push(StackArg::LongDouble(arg));
-                } else if t == AsmType::Octword {
+            if let Some(size) = vector_size(arg, ctx.vectors) {
+                if xmm_idx < 8 {
+                    xmm_reg_args.push((xmm_idx, arg));
+                    xmm_idx += 1;
+                } else if size == 16 {
                     stack_args_list.push(StackArg::WideScalar(arg));
                 } else {
                     stack_args_list.push(StackArg::Scalar(arg));
                 }
-                if !dual_indirect_varargs {
-                    continue;
-                }
-            }
-            if t == AsmType::LongDouble {
+            } else if t == AsmType::LongDouble {
                 stack_args_list.push(StackArg::LongDouble(arg));
             } else if matches!(t, AsmType::Float | AsmType::Double) {
                 if xmm_idx < 8 {
@@ -3188,7 +3160,7 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 }
             } else {
                 if int_idx < 6 {
-                    int_reg_args.push((int_idx, arg_idx, arg));
+                    int_reg_args.push((int_idx, arg));
                     int_idx += 1;
                 } else {
                     stack_args_list.push(StackArg::Scalar(arg));
@@ -3204,32 +3176,12 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 .checked_add(layout.size)
                 .ok_or_else(|| "x86-64 outgoing stack argument size overflow".to_string())?;
         }
-        let libc_va_list_bridge_arg = libc_va_list_arg.and_then(|arg_idx| {
-            int_reg_args
-                .iter()
-                .find(|(_, actual_arg_idx, _)| *actual_arg_idx == arg_idx)
-                .map(|(reg_idx, _, arg)| (*reg_idx, *arg))
-        });
-        let libc_va_list_bridge = libc_va_list_bridge_arg
-            .map(|(reg_idx, arg)| {
-                i32::try_from(stack_bytes)
-                    .map(|offset| (reg_idx, arg, offset))
-                    .map_err(|_| "x86-64 va_list bridge offset overflow".to_string())
-            })
-            .transpose()?;
-        let stack_bytes_with_bridge = if libc_va_list_bridge.is_some() {
-            stack_bytes
-                .checked_add(32)
-                .ok_or_else(|| "x86-64 outgoing stack argument size overflow".to_string())?
-        } else {
-            stack_bytes
-        };
-        let padding = if !stack_bytes_with_bridge.is_multiple_of(16) {
+        let padding = if !stack_bytes.is_multiple_of(16) {
             8
         } else {
             0
         };
-        let outgoing_bytes = stack_bytes_with_bridge
+        let outgoing_bytes = stack_bytes
             .checked_add(padding)
             .ok_or_else(|| "x86-64 outgoing stack argument size overflow".to_string())?;
         if outgoing_bytes > 0 {
@@ -3314,59 +3266,10 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                     }
                 }
             }
-            if let Some((_, va_list_arg, va_list_offset)) = libc_va_list_bridge {
-                // SysV x86-64 va_list is an array of one struct:
-                // { unsigned gp_offset; unsigned fp_offset; void *overflow; void *reg_save; }.
-                // rnqcc va_list values already point at the ordered shadow overflow area.
-                out.push(AsmInstr::Mov(
-                    AsmType::Longword,
-                    AsmOperand::Imm(48),
-                    AsmOperand::StackArg(va_list_offset),
-                ));
-                out.push(AsmInstr::Mov(
-                    AsmType::Longword,
-                    AsmOperand::Imm(304),
-                    AsmOperand::StackArg(
-                        va_list_offset
-                            .checked_add(4)
-                            .ok_or_else(|| "x86-64 va_list bridge offset overflow".to_string())?,
-                    ),
-                ));
-                out.push(AsmInstr::Mov(
-                    AsmType::Quadword,
-                    convert_val(va_list_arg),
-                    AsmOperand::StackArg(
-                        va_list_offset
-                            .checked_add(8)
-                            .ok_or_else(|| "x86-64 va_list bridge offset overflow".to_string())?,
-                    ),
-                ));
-                out.push(AsmInstr::Mov(
-                    AsmType::Quadword,
-                    AsmOperand::Imm(0),
-                    AsmOperand::StackArg(
-                        va_list_offset
-                            .checked_add(16)
-                            .ok_or_else(|| "x86-64 va_list bridge offset overflow".to_string())?,
-                    ),
-                ));
-            }
         }
         // Move int register args
-        for (i, arg_idx, arg) in &int_reg_args {
+        for (i, arg) in &int_reg_args {
             let t = val_type(arg, types);
-            let bridge_va_list_offset =
-                libc_va_list_bridge.and_then(|(bridge_reg_idx, _, va_list_offset)| {
-                    (bridge_reg_idx == *i && Some(*arg_idx) == libc_va_list_arg)
-                        .then_some(va_list_offset)
-                });
-            if let Some(va_list_offset) = bridge_va_list_offset {
-                out.push(AsmInstr::Lea(
-                    AsmOperand::StackArg(va_list_offset),
-                    AsmOperand::Reg(ARG_REGISTERS[*i]),
-                ));
-                continue;
-            }
             // For constants going into registers: use Quadword when value is negative
             // (movl zero-extends, which changes the meaning of negative values)
             let t = match arg {
@@ -3391,7 +3294,9 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
         }
         // Move xmm register args
         for (i, arg) in &xmm_reg_args {
-            let t = val_type(arg, types);
+            let t = vector_size(arg, ctx.vectors)
+                .map(vector_move)
+                .unwrap_or_else(|| val_type(arg, types));
             let src = convert_double_val(arg, static_doubles);
             out.push(AsmInstr::Mov(
                 t,
@@ -3423,6 +3328,14 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
             out.push(AsmInstr::DeallocateStack(bytes_to_dealloc));
         }
         if ctx.hidden_return {
+            return Ok(());
+        }
+        if let Some(size) = vector_size(dst, ctx.vectors) {
+            out.push(AsmInstr::Mov(
+                vector_move(size),
+                AsmOperand::Xmm(XmmReg::XMM0),
+                convert_val(dst),
+            ));
             return Ok(());
         }
         let ret_t = val_type(dst, types);
@@ -4352,10 +4265,19 @@ const XMM_ARG_REGISTERS: [XmmReg; 8] = [
 ];
 
 struct X86FunctionContext<'a> {
+    general_regs_only: bool,
     types: &'a IndexMap<String, CType>,
+    vectors: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
+}
+
+// One aligned frame object holds the register save area and an immutable
+// initial va_list. Each va_start copies the latter into the caller's object.
+const VA_FRAME: &str = ".sysv.va.frame";
+fn va_frame(offset: i32) -> AsmOperand {
+    AsmOperand::PseudoMem(VA_FRAME.into(), offset)
 }
 
 fn convert_function(
@@ -4423,6 +4345,14 @@ fn convert_function(
                 // Skip non-first eightbytes (already handled)
                 continue;
             }
+            if ctx.vectors.contains_key(param) {
+                if sim_xmm_idx == 8 {
+                    force_stack.insert(i);
+                } else {
+                    sim_xmm_idx += 1;
+                }
+                continue;
+            }
             // Regular param
             let t: AsmType = ctx.types.get(param).copied().unwrap_or(CType::Int).into();
             if t == AsmType::LongDouble {
@@ -4470,6 +4400,17 @@ fn convert_function(
                 .checked_add(layout.size)
                 .ok_or_else(|| "x86-64 incoming stack argument offset overflow".to_string())?;
             continue;
+        }
+        if let Some(&size) = ctx.vectors.get(param) {
+            if !force_stack.contains(&i) {
+                register_param_instructions.push(AsmInstr::Mov(
+                    vector_move(size),
+                    AsmOperand::Xmm(XMM_ARG_REGISTERS[xmm_reg_idx]),
+                    AsmOperand::PseudoMem(param.clone(), 0),
+                ));
+                xmm_reg_idx += 1;
+                continue;
+            }
         }
         if force_stack.contains(&i) || func.stack_params.contains(param) {
             let t: AsmType = ctx.types.get(param).copied().unwrap_or(CType::Long).into();
@@ -4598,12 +4539,59 @@ fn convert_function(
             }
         }
     }
+    if func
+        .body
+        .iter()
+        .any(|i| matches!(i, TackyInstr::VaStart { .. }))
+    {
+        use AsmInstr::{Lea, Mov};
+        use AsmType::{Longword, Quadword};
+        // Save unnamed registers before parameter moves can clobber them.
+        for (i, &reg) in ARG_REGISTERS.iter().enumerate().skip(int_reg_idx) {
+            instructions.push(Mov(Quadword, AsmOperand::Reg(reg), va_frame(8 * i as i32)));
+        }
+        if ctx.general_regs_only {
+            xmm_reg_idx = 8;
+        }
+        if xmm_reg_idx < 8 {
+            let skip = format!("va_skip_xmm_{}", func.name);
+            instructions.push(AsmInstr::Cmp(
+                AsmType::Byte,
+                AsmOperand::Imm(0),
+                AsmOperand::Reg(Reg::AX),
+            ));
+            instructions.push(AsmInstr::JmpCC(CondCode::E, skip.clone()));
+            for (i, &reg) in XMM_ARG_REGISTERS.iter().enumerate().skip(xmm_reg_idx) {
+                instructions.push(Mov(
+                    vector_move(16),
+                    AsmOperand::Xmm(reg),
+                    va_frame(48 + 16 * i as i32),
+                ));
+            }
+            instructions.push(AsmInstr::Label(skip));
+        }
+        instructions.push(Mov(
+            Longword,
+            AsmOperand::Imm(8 * int_reg_idx as i64),
+            va_frame(176),
+        ));
+        instructions.push(Mov(
+            Longword,
+            AsmOperand::Imm(48 + 16 * xmm_reg_idx as i64),
+            va_frame(180),
+        ));
+        instructions.push(Lea(
+            AsmOperand::Stack(i64::from(stack_arg_offset_i32(stack_arg_offset)?)),
+            va_frame(184),
+        ));
+        instructions.push(Lea(va_frame(0), va_frame(192)));
+    }
     instructions.extend(register_param_instructions);
     instructions.extend(stack_param_instructions);
 
     for instr in &func.body {
-        let va_start_stack_offset = stack_arg_offset_i32(stack_arg_offset)?;
         let mut instruction_ctx = InstructionContext {
+            vectors: ctx.vectors,
             function_name: &func.name,
             return_type: func.return_type,
             types: ctx.types,
@@ -4614,7 +4602,6 @@ fn convert_function(
             var_struct_tags: ctx.var_struct_tags,
             struct_defs: ctx.struct_defs,
             local_function_names: ctx.local_function_names,
-            va_start_stack_offset,
         };
         convert_instruction(instr, &mut instruction_ctx)?;
     }
@@ -4708,11 +4695,17 @@ struct ReplacePseudoContext<'a> {
     struct_defs: &'a IndexMap<String, StructDef>,
 }
 
-fn replace_pseudos(func: &mut AsmFunction, ctx: &ReplacePseudoContext<'_>) -> Result<i64, String> {
+fn replace_pseudos(
+    func: &mut AsmFunction,
+    ctx: &ReplacePseudoContext<'_>,
+) -> Result<(i64, HashMap<String, i64>), String> {
     let mut pseudo_map: HashMap<String, i64> = HashMap::with_capacity(func.instructions.len());
     let mut stack_offset: i64 = 0;
 
     fn stack_size_for_name(name: &str, ctx: &ReplacePseudoContext<'_>) -> Result<i64, String> {
+        if name == VA_FRAME {
+            return Ok(176 + 24);
+        }
         if let Some(&arr_size) = ctx.arr_sizes.get(name) {
             return i64::try_from(arr_size)
                 .map_err(|_| format!("stack object `{}` is too large", name));
@@ -4784,7 +4777,7 @@ fn replace_pseudos(func: &mut AsmFunction, ctx: &ReplacePseudoContext<'_>) -> Re
             AsmOperand::Pseudo(name) => {
                 let name = name.clone();
                 if ctx.tls_vars.contains(&name) {
-                    *op = AsmOperand::TlsData(name, 0);
+                    *op = AsmOperand::TlsData(name, 0, TlsModel::LocalExec);
                 } else if ctx.externs.contains(&name) {
                     *op = AsmOperand::ExternData(name);
                 } else if ctx.statics.contains(&name) {
@@ -4798,7 +4791,7 @@ fn replace_pseudos(func: &mut AsmFunction, ctx: &ReplacePseudoContext<'_>) -> Re
                 let name = name.clone();
                 let mem_off = *mem_offset;
                 if ctx.tls_vars.contains(&name) {
-                    *op = AsmOperand::TlsData(name, mem_off);
+                    *op = AsmOperand::TlsData(name, mem_off, TlsModel::LocalExec);
                 } else if ctx.externs.contains(&name) {
                     if mem_off != 0 {
                         *op = AsmOperand::ExternData(format!(
@@ -4923,7 +4916,7 @@ fn replace_pseudos(func: &mut AsmFunction, ctx: &ReplacePseudoContext<'_>) -> Re
         }
     }
 
-    Ok(-stack_offset)
+    Ok((-stack_offset, pseudo_map))
 }
 
 // ============================================================
@@ -4937,7 +4930,7 @@ fn is_memory(op: &AsmOperand) -> bool {
             | AsmOperand::Data(_)
             | AsmOperand::ExternData(_)
             | AsmOperand::Indirect(_, _)
-            | AsmOperand::TlsData(_, _)
+            | AsmOperand::TlsData(..)
             | AsmOperand::StackArg(_)
     )
 }
@@ -5924,6 +5917,7 @@ fn verify_final_function(func: &AsmFunction) -> Result<(), String> {
 
 fn compute_ret_regs(
     func: &TackyFunction,
+    vectors: &IndexMap<String, usize>,
     types: &IndexMap<String, CType>,
     var_struct_tags: &HashMap<String, String>,
     struct_defs: &IndexMap<String, StructDef>,
@@ -5947,6 +5941,9 @@ fn compute_ret_regs(
             TackyInstr::Return(TackyVal::Int128Constant(_))
             | TackyInstr::Return(TackyVal::UInt128Constant(_)) => {
                 return vec![RegId::Gp(Reg::AX), RegId::Gp(Reg::DX)];
+            }
+            TackyInstr::Return(TackyVal::Var(name)) if vectors.contains_key(name) => {
+                return vec![RegId::Xmm(XmmReg::XMM0)];
             }
             TackyInstr::Return(TackyVal::Var(name)) => {
                 let ct = types.get(name).copied().unwrap_or(CType::Int);
@@ -6004,7 +6001,7 @@ pub fn gen_with_options(
     program: &TackyProgram,
     target: &Target,
     no_coalescing: bool,
-    freestanding: bool,
+    general_regs_only: bool,
 ) -> Result<AsmProgram, String> {
     let static_vars = &program.global_vars;
     let types = &program.symbol_types;
@@ -6025,30 +6022,15 @@ pub fn gen_with_options(
     for tl in &program.top_level {
         if let TackyTopLevel::Function(tf) = tl {
             local_function_names.insert(tf.name.clone());
-            // A freestanding image provides its own variadic routines, including
-            // functions such as vsnprintf. Their callers and definitions must
-            // agree on rnqcc's stack-based va_list across translation units.
-            if freestanding {
-                for instr in &tf.body {
-                    if let TackyInstr::FunCall {
-                        name,
-                        indirect: false,
-                        variadic,
-                        ..
-                    } = instr
-                    {
-                        if *variadic || x86_64_libc_va_list_arg(name).is_some() {
-                            local_function_names.insert(name.clone());
-                        }
-                    }
-                }
-            }
         }
     }
     let mut top_level = Vec::with_capacity(program.top_level.len());
+    let mut debug_frames = HashMap::new();
     let mut static_doubles = Vec::with_capacity(program.top_level.len());
     let mut static_floats = Vec::with_capacity(program.top_level.len());
     let function_ctx = X86FunctionContext {
+        vectors: &program.short_vectors,
+        general_regs_only,
         types,
         var_struct_tags: &program.var_struct_tags,
         struct_defs: &program.struct_defs,
@@ -6067,13 +6049,23 @@ pub fn gen_with_options(
                 let aliased = crate::backend::common::AliasedVars::new(&tf.body, static_vars);
 
                 // Compute return value registers for EXIT node liveness
-                let ret_regs =
-                    compute_ret_regs(tf, types, &program.var_struct_tags, &program.struct_defs);
+                let ret_regs = compute_ret_regs(
+                    tf,
+                    &program.short_vectors,
+                    types,
+                    &program.var_struct_tags,
+                    &program.struct_defs,
+                );
 
-                // Register allocation
+                let debug = tf
+                    .body
+                    .iter()
+                    .any(|i| matches!(i, TackyInstr::SourceLine(_)));
+                // Pin user objects in a stable home when requesting line and
+                // variable information. Temporaries are still register allocated.
                 let allocation = crate::backend::regalloc::allocate_registers(
                     &mut asm_func,
-                    |name| aliased.contains(name),
+                    |name| aliased.contains(name) || (debug && !name.starts_with("__rnqcc_")),
                     types,
                     array_sizes,
                     &ret_regs,
@@ -6092,7 +6084,10 @@ pub fn gen_with_options(
                     var_struct_tags: &program.var_struct_tags,
                     struct_defs: &program.struct_defs,
                 };
-                let stack_size = replace_pseudos(&mut asm_func, &replace_ctx)?;
+                let (stack_size, slots) = replace_pseudos(&mut asm_func, &replace_ctx)?;
+                if debug {
+                    debug_frames.insert(tf.name.clone(), DebugFrame { register: 6, slots });
+                }
 
                 // Phase 3: fix up instructions + callee-saved register handling
                 fixup_instructions(&mut asm_func, stack_size, &allocation.callee_saved)?;
@@ -6148,7 +6143,10 @@ pub fn gen_with_options(
         }));
     }
 
-    Ok(AsmProgram { top_level })
+    Ok(AsmProgram {
+        top_level,
+        debug_frames,
+    })
 }
 
 #[cfg(test)]
@@ -6212,6 +6210,7 @@ mod tests {
             struct_param_groups: Vec::new(),
             hfa_param_groups: Vec::new(),
             return_hfa: None,
+            variadic: false,
             hidden_return: false,
         }
     }
@@ -6274,6 +6273,7 @@ mod tests {
         let types = IndexMap::new();
         let regs = compute_ret_regs(
             &function_returning(CType::Int128, TackyVal::Int128Constant(1)),
+            &IndexMap::new(),
             &types,
             &HashMap::new(),
             &IndexMap::new(),
@@ -6288,6 +6288,7 @@ mod tests {
         types.insert("v".to_string(), CType::UInt128);
         let regs = compute_ret_regs(
             &function_returning(CType::UInt128, TackyVal::Var("v".to_string())),
+            &IndexMap::new(),
             &types,
             &HashMap::new(),
             &IndexMap::new(),

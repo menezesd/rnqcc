@@ -51,7 +51,7 @@ impl<'a> Walk<'a> {
     fn block(&mut self, items: &'a [BlockItem], entered: bool) -> bool {
         items.iter().fold(entered, |reached, item| match item {
             BlockItem::Statement(stmt) => self.statement(stmt, reached),
-            BlockItem::Declaration(_) => reached,
+            BlockItem::SourceLine(_) | BlockItem::Declaration(_) => reached,
         })
     }
 

@@ -115,6 +115,10 @@ macro_rules! define_eval_unary {
     ($name:ident, $ty:ty) => {
         fn $name(op: &TackyUnaryOp, v: $ty) -> Option<$ty> {
             match op {
+                TackyUnaryOp::IsConstant => Some(1),
+                TackyUnaryOp::BitCount(kind, width) => {
+                    Some(kind.evaluate(*width, v as i64).unwrap_or(*width) as $ty)
+                }
                 TackyUnaryOp::Negate => Some(v.wrapping_neg()),
                 TackyUnaryOp::Complement => Some(!v),
                 TackyUnaryOp::LogicalNot => Some(if v == 0 { 1 } else { 0 }),
@@ -167,6 +171,8 @@ pub(super) fn fold_with_arguments(
             })
         })
         .collect();
+    let escaped =
+        arguments.map(|_| crate::cfg::find_aliased_vars(&instructions, &Default::default()));
     let mut const_map = params.clone();
     let mut changed = false;
 
@@ -194,8 +200,15 @@ pub(super) fn fold_with_arguments(
                 }
             }
             if matches!(instr, TackyInstr::Label(_)) || is_constant_folding_barrier(&instr) {
-                const_map.clear();
-                if !params.is_empty() {
+                // Evaluation of a later argument may call a function. It
+                // cannot change an earlier argument already materialized
+                // in an unaddressed temporary. Keep its exact typed value.
+                if let (Some(escaped), TackyInstr::FunCall { .. }) = (&escaped, &instr) {
+                    const_map.retain(|n, _| {
+                        params.contains_key(n)
+                            || (n.starts_with("__rnqcc_tmp.") && !escaped.contains(n))
+                    });
+                } else {
                     const_map.clone_from(&params);
                 }
                 if matches!(instr, TackyInstr::Label(_)) {
@@ -327,7 +340,16 @@ pub(super) fn fold_with_arguments(
                     if let Some(constant) = const_map.get(s).cloned() {
                         let dst_type = types.get(name).copied().unwrap_or(CType::Int);
                         if same_copy_type(constant.value_type, dst_type) {
-                            const_map.insert(name.clone(), constant);
+                            // Equal-width copies can change the type of the
+                            // value, e.g. (unsigned long)(void *)0. Use the
+                            // destination for all later typed comparisons.
+                            const_map.insert(
+                                name.clone(),
+                                KnownConstant {
+                                    value: constant.value,
+                                    value_type: dst_type,
+                                },
+                            );
                         } else if let TackyVal::Constant(n) = constant.value {
                             // A same-width integer conversion can change signedness
                             // before the value reaches an inline asm constraint.
@@ -387,7 +409,11 @@ fn is_constant_folding_barrier(instr: &TackyInstr) -> bool {
 }
 
 fn same_copy_type(src: CType, dst: CType) -> bool {
-    src == dst || (src.is_signed() == dst.is_signed() && src.size() == dst.size())
+    src == dst
+        || (!src.is_floating()
+            && !dst.is_floating()
+            && src.is_signed() == dst.is_signed()
+            && src.size() == dst.size())
 }
 
 fn resolve_constants(instr: &TackyInstr, const_map: &HashMap<String, KnownConstant>) -> TackyInstr {
@@ -489,11 +515,21 @@ fn resolve_constants(instr: &TackyInstr, const_map: &HashMap<String, KnownConsta
             scale: *scale,
             dst: dst.clone(),
         },
-        TackyInstr::Store { src, dst_ptr } => TackyInstr::Store {
+        TackyInstr::Store {
+            volatile,
+            src,
+            dst_ptr,
+        } => TackyInstr::Store {
+            volatile: *volatile,
             src: resolve_val(src, const_map),
             dst_ptr: resolve_val(dst_ptr, const_map),
         },
-        TackyInstr::Load { src_ptr, dst } => TackyInstr::Load {
+        TackyInstr::Load {
+            volatile,
+            src_ptr,
+            dst,
+        } => TackyInstr::Load {
+            volatile: *volatile,
             src_ptr: resolve_val(src_ptr, const_map),
             dst: dst.clone(),
         },
@@ -563,7 +599,7 @@ fn resolve_val_type(
     }
 }
 
-fn get_dst_name(instr: &TackyInstr) -> Option<&str> {
+pub(super) fn get_dst_name(instr: &TackyInstr) -> Option<&str> {
     match instr {
         TackyInstr::Binary {
             dst: TackyVal::Var(n),
@@ -655,6 +691,67 @@ fn get_dst_name(instr: &TackyInstr) -> Option<&str> {
         } => Some(n),
         _ => None,
     }
+}
+
+/// Evaluate a pure assignment only if all operands are known, retaining
+/// their original types for conversions and signed comparisons.
+pub(super) fn evaluate_integer<'a>(
+    i: &'a TackyInstr,
+    types: &indexmap::IndexMap<String, CType>,
+    known: impl Fn(&str) -> Option<i64>,
+) -> Option<(&'a str, i64)> {
+    use TackyInstr as I;
+    use TackyVal as V;
+    let name = get_dst_name(i)?;
+    let ty = *types.get(name)?;
+    if !is_integer_scalar_type(ty) || ty.size() > 8 {
+        return None;
+    }
+    let operand = |v: &V| match v {
+        V::Constant(k) => Some((*k, CType::Int)),
+        V::Var(n) => {
+            let ty = *types.get(n)?;
+            if !is_integer_scalar_type(ty) || ty.size() > 8 {
+                return None;
+            }
+            Some((known(n)?, ty))
+        }
+        _ => None,
+    };
+    if let I::Copy { src, .. } = i {
+        return Some((name, cast_integer_constant(operand(src)?.0, ty)));
+    }
+    let mut folded = i.clone();
+    let hint = match &mut folded {
+        I::Unary {
+            op: TackyUnaryOp::IsConstant,
+            ..
+        } => return None,
+        I::Unary { src, .. }
+        | I::SignExtend { src, .. }
+        | I::Truncate { src, .. }
+        | I::ZeroExtend { src, .. } => {
+            let (v, source_type) = operand(src)?;
+            *src = V::Constant(v);
+            source_type
+        }
+        I::Binary { left, right, .. } => {
+            let (a, l) = operand(left)?;
+            let (b, r) = operand(right)?;
+            *left = V::Constant(a);
+            *right = V::Constant(b);
+            CType::common(l, r)
+        }
+        _ => return None,
+    };
+    let I::Copy {
+        src: V::Constant(result),
+        ..
+    } = fold_instruction(folded, types, Some(hint))
+    else {
+        return None;
+    };
+    Some((name, cast_integer_constant(result, ty)))
 }
 
 fn fold_instruction(
@@ -1529,7 +1626,7 @@ fn const_u128_val(val: &TackyVal) -> Option<u128> {
     }
 }
 
-fn cast_integer_constant(value: i64, dst_type: CType) -> i64 {
+pub(super) fn cast_integer_constant(value: i64, dst_type: CType) -> i64 {
     match dst_type {
         CType::Bool => (value != 0) as i64,
         CType::Char | CType::SChar => value as i8 as i64,
@@ -1659,7 +1756,10 @@ fn eval_binary_typed(
             eval_binary_u32(op, l as u32, r as u32).map(|v| v as i64)
         }
         CType::Long => eval_binary(op, l, r),
-        CType::ULong => eval_binary_u64(op, l as u64, r as u64).map(|v| v as i64),
+        CType::Pointer if CType::Pointer.size() == 4 => {
+            eval_binary_u32(op, l as u32, r as u32).map(|v| v as i64)
+        }
+        CType::ULong | CType::Pointer => eval_binary_u64(op, l as u64, r as u64).map(|v| v as i64),
         CType::Int128 | CType::UInt128 => None,
         _ => eval_binary(op, l, r),
     }

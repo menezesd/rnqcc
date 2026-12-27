@@ -53,6 +53,14 @@ jobs:
       - name: Runtime differential fuzz smoke
         run: python3 scripts/fuzz_smoke.py --seed 4242 --cases 6 --rnqcc target/debug/rnqcc --target x86_64-linux --compare-runtime
 
+      - name: x86-64 variadic caller assembly
+        if: runner.os != 'Linux'
+        run: python3 scripts/x86_64_varargs_abi_smoke.py --rnqcc target/debug/rnqcc
+
+      - name: x86-64 variadic ABI with GCC and Clang
+        if: runner.os == 'Linux'
+        run: python3 scripts/x86_64_varargs_abi_smoke.py --rnqcc target/debug/rnqcc --host-cc gcc --host-cc clang
+
       - name: Layout oracle
         run: python3 scripts/layout_oracle.py
 

@@ -109,7 +109,7 @@ pub(crate) fn simplify(program: &mut Program, facts: &OptimizationFacts, library
     for decl in &program.declarations {
         match decl {
             Declaration::VarDecl(v)
-                if facts.constant_scalars.contains(&v.name)
+                if facts.readonly_objects.contains(&v.name)
                     && !weak.contains(&v.name)
                     && v.alias.is_none() =>
             {
@@ -400,7 +400,9 @@ impl Context<'_> {
                 if name == "__builtin_constant_p" {
                     let known =
                         matches!(args.as_slice(),[Exp::Var(n)] if values.constants.contains(n));
-                    *exp = Exp::Constant(i64::from(known));
+                    if known || !matches!(args.as_slice(), [Exp::Var(_)]) {
+                        *exp = Exp::Constant(i64::from(known));
+                    }
                     return;
                 }
                 if args.len() == 1 {

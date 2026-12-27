@@ -23,12 +23,29 @@ struct MemberAttributes {
     mode: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum VectorExtent {
+    Bytes(usize),
+    Lanes(usize),
+}
+
+impl VectorExtent {
+    fn lanes(self, bytes_per_lane: usize) -> usize {
+        match self {
+            Self::Bytes(n) => (n / bytes_per_lane.max(1)).max(1),
+            Self::Lanes(n) => n,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct DeclarationAttributes {
     stack_pointer: bool,
+    argument_register: Option<char>,
+    riscv_pointer: Option<FixedPointer>,
     alignment: Option<std::num::NonZeroUsize>,
     noreturn: bool,
-    vector_size: Option<usize>,
+    vector_size: Option<VectorExtent>,
     mode: Option<String>,
 }
 
@@ -122,6 +139,7 @@ fn ptr_info_from_full(ft: &FullType) -> (CType, usize) {
 /// Stored typedef: the base CType, the optional struct tag, and the FullType.
 #[derive(Debug, Clone)]
 struct TypedefInfo {
+    qualifiers: u8,
     base_type: CType,
     full_type: FullType,
     struct_tag: Option<String>,
@@ -141,11 +159,12 @@ pub(crate) struct OptimizationFacts {
     pub inline_definitions: std::collections::HashSet<String>,
     pub readonly_functions: std::collections::HashSet<String>,
     pub constant_arrays: std::collections::HashSet<String>,
-    pub constant_scalars: std::collections::HashSet<String>,
+    pub readonly_objects: std::collections::HashSet<String>,
     pub volatile_functions: std::collections::HashSet<String>,
 }
 
 pub struct Parser {
+    locations: Vec<SourcePosition>,
     optimization_facts: Option<OptimizationFacts>,
     tokens: Vec<Token>,
     pos: usize,
@@ -162,8 +181,9 @@ pub struct Parser {
     /// Full type from the last typedef used as a type specifier
     last_typedef_full_type: Option<FullType>,
     /// Scoped enum constant table: maps constant names to their integer values.
+    forward_enums: std::collections::HashSet<String>,
     enum_types: Vec<std::collections::HashMap<String, CType>>,
-    enum_scopes: Vec<std::collections::HashMap<String, i64>>,
+    enum_scopes: Vec<std::collections::HashMap<String, i128>>,
     /// Scoped object table for parser-time typeof(expr) support.
     member_qualifiers: std::collections::HashMap<String, std::collections::HashMap<String, u8>>,
     base_qualifier_scopes: Vec<std::collections::HashMap<String, u8>>,
@@ -312,6 +332,7 @@ impl Parser {
         builtin_typedefs.insert(
             "__builtin_va_list".to_string(),
             TypedefInfo {
+                qualifiers: 0,
                 base_type: CType::Pointer,
                 full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::plain_char_for(
                     target,
@@ -324,6 +345,7 @@ impl Parser {
         builtin_typedefs.insert(
             "__gnuc_va_list".to_string(),
             TypedefInfo {
+                qualifiers: 0,
                 base_type: CType::Pointer,
                 full_type: FullType::Pointer(Box::new(FullType::Scalar(CType::plain_char_for(
                     target,
@@ -336,6 +358,7 @@ impl Parser {
         builtin_typedefs.insert(
             "__int128_t".to_string(),
             TypedefInfo {
+                qualifiers: 0,
                 base_type: CType::Int128,
                 full_type: FullType::Scalar(CType::Int128),
                 struct_tag: None,
@@ -346,6 +369,7 @@ impl Parser {
         builtin_typedefs.insert(
             "__uint128_t".to_string(),
             TypedefInfo {
+                qualifiers: 0,
                 base_type: CType::UInt128,
                 full_type: FullType::Scalar(CType::UInt128),
                 struct_tag: None,
@@ -354,7 +378,40 @@ impl Parser {
             },
         );
 
-        if target == Target::aarch64_linux() {
+        // Clang and GCC expose sizeless SVE types even without +sve.
+        // Glibc declares its vector math ABI in terms of these. Treat each
+        // as a distinct incomplete type: declarations are legal, but they
+        // must not silently acquire a fixed width or a scalar calling ABI.
+        if target.arch == crate::target::Arch::AArch64 {
+            for ty in [
+                "Bool", "Float16", "Float32", "Float64", "BFloat16", "Int8", "Int16", "Int32",
+                "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
+            ] {
+                let name = format!("__SV{ty}_t");
+                let tag = format!("<sizeless {name}>");
+                builtin_typedefs.insert(
+                    name,
+                    TypedefInfo {
+                        qualifiers: 0,
+                        base_type: CType::Struct,
+                        full_type: FullType::Struct(tag.clone()),
+                        struct_tag: Some(tag),
+                        is_enum: false,
+                        alignment: None,
+                    },
+                );
+            }
+        }
+        if target.arch == crate::target::Arch::X86_64 {
+            for name in ["__builtin_va_list", "__gnuc_va_list"] {
+                let info = builtin_typedefs.get_mut(name).unwrap();
+                info.full_type = FullType::Array {
+                    elem: Box::new(FullType::Struct("__va_list_tag".into())),
+                    size: 1,
+                };
+                info.base_type = info.full_type.to_ctype();
+            }
+        } else if target == Target::aarch64_linux() {
             for name in ["__builtin_va_list", "__gnuc_va_list"] {
                 let info = builtin_typedefs.get_mut(name).unwrap();
                 info.base_type = CType::Struct;
@@ -364,6 +421,7 @@ impl Parser {
         }
         Parser {
             optimization_facts: None,
+            locations: Vec::new(),
             tokens,
             pos: 0,
             target,
@@ -374,6 +432,7 @@ impl Parser {
             struct_defs: IndexMap::new(),
             last_typedef_full_type: None,
             enum_types: vec![Default::default()],
+            forward_enums: Default::default(),
             enum_scopes: vec![std::collections::HashMap::new()],
             member_qualifiers: Default::default(),
             base_qualifier_scopes: vec![std::collections::HashMap::new()],
@@ -634,7 +693,7 @@ impl Parser {
                 ) && matches!(full_type, FullType::Scalar(_))
                 {
                     if let Some(value) = self.eval_integer_constant_exp_with_layout(init) {
-                        self.add_enum_constant(name.clone(), value)?;
+                        self.add_enum_constant(name.clone(), value.into())?;
                     }
                 }
             }
@@ -674,6 +733,7 @@ impl Parser {
                 alignment,
                 alias: self.pending_alias.take(),
                 cleanup,
+                volatile: false,
             });
         }
         let var_type = if array_dims.is_some() {
@@ -700,6 +760,7 @@ impl Parser {
             alignment,
             alias: self.pending_alias.take(),
             cleanup,
+            volatile: false,
         })
     }
 
@@ -735,6 +796,7 @@ impl Parser {
             alignment,
             alias: None,
             cleanup,
+            volatile: false,
         })
     }
 
@@ -888,7 +950,12 @@ impl Parser {
                 .checked_add(1)
                 .ok_or_else(|| self.format_error("array designator index is too large"))?;
             max_len = max_len.max(next_index);
-            if matches!(elem, Exp::ArrayInit(_)) {
+            // A whole structure expression consumes an array element, just
+            // like a braced initializer. Only scalars use brace elision.
+            let whole = matches!(elem, Exp::ArrayInit(_))
+                || matches!(elem, Exp::DesignatedInit(ds,_) if ds.len()==1)
+                || matches!(self.typeof_expression(elem),Ok(FullType::Struct(ref name)) if name==tag);
+            if whole {
                 next = next_index;
                 member_index = 0;
             } else {
@@ -927,7 +994,7 @@ impl Parser {
             .collect()
     }
 
-    fn add_enum_constant(&mut self, name: String, value: i64) -> ParseResult<()> {
+    fn add_enum_constant(&mut self, name: String, value: i128) -> ParseResult<()> {
         let Some(scope) = self.enum_scopes.last_mut() else {
             return Err(self.format_error("parser enum scope stack is empty"));
         };
@@ -935,10 +1002,23 @@ impl Parser {
         Ok(())
     }
 
-    fn lookup_enum_constant(&self, name: &str) -> Option<i64> {
-        for scope in self.enum_scopes.iter().rev() {
-            if let Some(&val) = scope.get(name) {
-                return Some(val);
+    fn lookup_enum_constant(&self, name: &str) -> Option<Exp> {
+        for (enums, values) in self.enum_scopes.iter().zip(&self.value_scopes).rev() {
+            if let Some(&val) = enums.get(name) {
+                // C enumerators that fit in int have type int even if the
+                // completed enumeration uses an unsigned representation.
+                return Some(if i32::try_from(val).is_ok() {
+                    Exp::Constant(val as i64)
+                } else if u32::try_from(val).is_ok() {
+                    Exp::UIntConstant(val as i64)
+                } else if val < 0 {
+                    Exp::LongConstant(val as i64)
+                } else {
+                    Exp::ULongConstant(val as i64)
+                });
+            }
+            if values.contains_key(name) {
+                break;
             }
         }
         None
@@ -1242,6 +1322,18 @@ impl Parser {
         exp: &Exp,
     ) -> Option<IntegerConstantValue> {
         match exp {
+            // GNU statement expressions containing only compile-time
+            // declarations and a value can be folded without executing code.
+            Exp::StatementExpr(block, Some(value), _)
+                if block.iter().all(|item| {
+                    matches!(
+                        item,
+                        BlockItem::SourceLine(_) | BlockItem::Declaration(Declaration::TypedefDecl)
+                    )
+                }) =>
+            {
+                self.eval_integer_constant_value_with_layout(value)
+            }
             Exp::FunctionCall(name, _) if name == "__builtin_constant_p" => {
                 Some(IntegerConstantValue::signed(0))
             }
@@ -1256,10 +1348,13 @@ impl Parser {
             }
             Exp::Cast(target, _, inner) => {
                 if *target == CType::Bool {
-                    if let Exp::DoubleConstant(value) | Exp::LongDoubleConstant(value) =
-                        inner.as_ref()
-                    {
-                        return Some(IntegerConstantValue::signed(i64::from(*value != 0.0)));
+                    let truth = match inner.as_ref() {
+                        Exp::DoubleConstant(d) => Some(*d != 0.0),
+                        Exp::LongDoubleConstant(d) => Some(!d.is_zero()),
+                        _ => None,
+                    };
+                    if let Some(truth) = truth {
+                        return Some(IntegerConstantValue::signed(i64::from(truth)));
                     }
                 }
                 let value = self.eval_integer_constant_value_with_layout(inner)?;
@@ -1566,6 +1661,7 @@ impl Parser {
             alignment: None,
             alias: None,
             cleanup: None,
+            volatile: false,
         })
     }
 
@@ -1582,6 +1678,7 @@ impl Parser {
             alignment: None,
             alias: None,
             cleanup: None,
+            volatile: false,
         })
     }
 
@@ -1605,6 +1702,7 @@ impl Parser {
             alignment: None,
             alias: None,
             cleanup: None,
+            volatile: false,
         })
     }
 
@@ -1844,10 +1942,10 @@ impl Parser {
         }
     }
 
-    fn qualifier_mask(tokens: &[Token]) -> u8 {
+    fn qualifier_mask(&self, tokens: &[Token]) -> u8 {
         let mut depth = 0;
         let mut mask = 0;
-        for token in tokens {
+        for (i, token) in tokens.iter().enumerate() {
             match token {
                 Token::OpenParen | Token::OpenBrace => depth += 1,
                 Token::CloseParen | Token::CloseBrace => depth -= 1,
@@ -1857,6 +1955,17 @@ impl Parser {
                 Token::KWVolatile => mask |= 2,
                 Token::KWRestrict => mask |= 4,
                 Token::KWAtomic => mask |= 8,
+                Token::Identifier(name)
+                    if i == 0
+                        || !matches!(
+                            tokens[i - 1],
+                            Token::KWStruct | Token::KWUnion | Token::KWEnum
+                        ) =>
+                {
+                    if let Some(td) = self.lookup_visible_typedef(name) {
+                        mask |= td.qualifiers;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1938,9 +2047,9 @@ impl Parser {
                 self.base_qualifiers(name)
             }
             [Token::KWTypeOf, Token::OpenParen, inner @ .., Token::CloseParen] => {
-                Self::qualifier_mask(inner)
+                self.qualifier_mask(inner)
             }
-            _ => Self::qualifier_mask(tokens),
+            _ => self.qualifier_mask(tokens),
         };
         let long_double = tokens
             .windows(2)
@@ -2033,6 +2142,17 @@ impl Parser {
         Self::validate_alignment_value(value).map_err(|err| self.format_error(&err))
     }
 
+    fn vector_extent(&self, expression: &str) -> ParseResult<VectorExtent> {
+        let size = self.parse_attribute_vector_size(expression)?;
+        Ok(
+            if matches!(self.peek(), Some(Token::AttributeVectorLanes(_))) {
+                VectorExtent::Lanes(size)
+            } else {
+                VectorExtent::Bytes(size)
+            },
+        )
+    }
+
     fn parse_attribute_vector_size(&self, expression: &str) -> ParseResult<usize> {
         let tokens = lex::lex(expression).map_err(|err| self.format_error(&err))?;
         let mut parser = Parser::new(tokens);
@@ -2056,7 +2176,12 @@ impl Parser {
     fn ctype_for_gnu_mode(mode: &str, unsigned: bool) -> Option<CType> {
         let normalized = mode.trim_matches('_').to_ascii_uppercase();
         match normalized.as_str() {
-            "QI" => Some(if unsigned { CType::UChar } else { CType::SChar }),
+            "BYTE" | "QI" => Some(if unsigned { CType::UChar } else { CType::SChar }),
+            "POINTER" | "WORD" => Some(if unsigned {
+                CType::size_type()
+            } else {
+                CType::ptrdiff_type()
+            }),
             "HI" => Some(if unsigned {
                 CType::UShort
             } else {
@@ -2212,7 +2337,7 @@ impl Parser {
                     attrs.mode = Some(mode);
                     self.advance()?;
                 }
-                Some(Token::AttributeVectorSize(_))
+                Some(Token::AttributeVectorSize(_) | Token::AttributeVectorLanes(_))
                 | Some(Token::AttributeDeprecated(_))
                 | Some(Token::AttributeScalarStorageOrderReverse) => {
                     self.advance()?;
@@ -2255,8 +2380,22 @@ impl Parser {
                     self.advance()?;
                     self.pending_no_instrument_function = true;
                 }
+                Some(Token::AsmRiscvPointer(reg)) => {
+                    if self.target.arch == Arch::Riscv64 {
+                        attrs.riscv_pointer = Some(reg);
+                    }
+                    self.advance()?;
+                }
+                Some(Token::AsmArgumentRegister(arch, reg)) => {
+                    if self.target.arch == arch {
+                        attrs.argument_register = Some(reg);
+                    }
+                    self.advance()?;
+                }
                 Some(Token::AsmStackPointer(arch)) => {
-                    attrs.stack_pointer = arch == self.target.arch;
+                    attrs.stack_pointer = arch == self.target.arch
+                        || (arch == Arch::I386 && self.target.arch.is_ilp32())
+                        || (arch == Arch::AArch64 && self.target.arch == Arch::Riscv64);
                     self.advance()?;
                 }
                 Some(Token::AttributeAlias(target)) => {
@@ -2314,8 +2453,11 @@ impl Parser {
                 | Some(Token::AttributeScalarStorageOrderReverse) => {
                     self.advance()?;
                 }
-                Some(Token::AttributeVectorSize(expression)) => {
-                    attrs.vector_size = Some(self.parse_attribute_vector_size(&expression)?);
+                Some(
+                    Token::AttributeVectorSize(expression)
+                    | Token::AttributeVectorLanes(expression),
+                ) => {
+                    attrs.vector_size = Some(self.vector_extent(&expression)?);
                     self.advance()?;
                 }
                 _ => break,
@@ -2339,7 +2481,11 @@ impl Parser {
         attrs
     }
 
-    fn apply_vector_size_attr(&self, full_type: FullType, vector_size: Option<usize>) -> FullType {
+    fn apply_vector_size_attr(
+        &self,
+        full_type: FullType,
+        vector_size: Option<VectorExtent>,
+    ) -> FullType {
         let Some(vector_size) = vector_size else {
             return full_type;
         };
@@ -2350,7 +2496,7 @@ impl Parser {
         let lane_size = elem.byte_size_with(&self.struct_defs).max(1);
         FullType::Vector {
             elem: Box::new(elem),
-            lanes: std::cmp::max(vector_size / lane_size, 1),
+            lanes: vector_size.lanes(lane_size),
             complex: false,
         }
     }
@@ -2390,7 +2536,7 @@ impl Parser {
                     attrs.packed = true;
                 }
                 Some(Token::AttributeMode(_))
-                | Some(Token::AttributeVectorSize(_))
+                | Some(Token::AttributeVectorSize(_) | Token::AttributeVectorLanes(_))
                 | Some(Token::AttributeDeprecated(_)) => {
                     self.advance()?;
                 }
@@ -2534,6 +2680,9 @@ impl Parser {
                         return Ok(right_type);
                     }
                 }
+                if let Some(common) = left_type.common_complex(&right_type) {
+                    return Ok(common);
+                }
                 Ok(FullType::Scalar(CType::common(
                     left_type.to_ctype(),
                     right_type.to_ctype(),
@@ -2572,6 +2721,9 @@ impl Parser {
                         other => other,
                     });
                 }
+                if let Some(common) = then_type.common_complex(&else_type) {
+                    return Ok(common);
+                }
                 Ok(FullType::Scalar(CType::common(
                     then_type.to_ctype(),
                     else_type.to_ctype(),
@@ -2602,6 +2754,11 @@ impl Parser {
             {
                 Ok(FullType::Scalar(CType::Void))
             }
+            Exp::FunctionCall(name, args)
+                if name == "__builtin_shufflevector" && args.len() > 2 =>
+            {
+                Ok(self.typeof_expression(&args[0])?.with_lanes(args.len() - 2))
+            }
             Exp::FunctionCall(name, _) => match self.lookup_value_type(name) {
                 Some(FullType::Function { return_type, .. }) => Ok(*return_type),
                 Some(FullType::Pointer(inner)) => match *inner {
@@ -2623,6 +2780,7 @@ impl Parser {
             Exp::SizeOf(_) | Exp::SizeOfType(_, _) | Exp::AlignOfType(_) => {
                 Ok(FullType::Scalar(CType::ULong))
             }
+            Exp::VaArg(_, ft) => Ok(ft.clone()),
             Exp::AtomicFence => Ok(FullType::Scalar(CType::Int)),
             Exp::AtomicOrdered(inner) => self.typeof_expression(inner),
             Exp::Unreachable => Ok(FullType::Scalar(CType::Void)),
@@ -2706,6 +2864,7 @@ impl Parser {
             alignment: None,
             alias: None,
             cleanup: None,
+            volatile: false,
         };
         if is_param {
             self.pending_param_vla_bounds.push(capture);
@@ -2716,9 +2875,22 @@ impl Parser {
         Ok(vla_length(id))
     }
 
+    fn enum_attributes(&mut self, packed: &mut bool, mode: &mut Option<String>) -> ParseResult<()> {
+        loop {
+            match self.peek() {
+                Some(Token::AttributePacked) => *packed = true,
+                Some(Token::AttributeMode(name)) => *mode = Some(name.clone()),
+                _ => return Ok(()),
+            }
+            self.advance()?;
+        }
+    }
+
     fn parse_enum_specifier(&mut self) -> ParseResult<CType> {
         self.expect_token(Token::KWEnum)?;
-        let packed = self.eat(&Token::AttributePacked);
+        let mut packed = false;
+        let mut mode = None;
+        self.enum_attributes(&mut packed, &mut mode)?;
         let tag = if matches!(self.peek(), Some(Token::Identifier(_))) {
             Some(self.parse_identifier()?)
         } else {
@@ -2727,20 +2899,35 @@ impl Parser {
         let fixed = self.parse_enum_fixed_underlying_type()?;
         let ty = if self.at(&Token::OpenBrace) {
             let (lo, hi) = self.parse_enum_body()?;
-            let packed = self.eat(&Token::AttributePacked) || packed;
-            let ty = fixed.unwrap_or_else(|| {
-                if !packed {
-                    CType::Int
-                } else if lo >= 0 {
+            self.enum_attributes(&mut packed, &mut mode)?;
+            let mode = if let Some(name) = mode {
+                // GCC chooses signedness from the range of the enumerators.
+                let ty = Self::ctype_for_gnu_mode(&name, lo >= 0)
+                    .ok_or_else(|| self.format_error("invalid integer mode for enum"))?;
+                let bits = ty.size() * 8;
+                if bits < 64 {
+                    let high = 1i128 << (bits - i32::from(ty.is_signed()));
+                    if lo < -high || hi >= high {
+                        return Err(
+                            self.format_error("specified mode too small for enumerated values")
+                        );
+                    }
+                }
+                Some(ty)
+            } else {
+                None
+            };
+            let ty = fixed.or(mode).unwrap_or_else(|| {
+                if lo >= 0 {
                     match hi {
-                        0..=255 => CType::UChar,
-                        256..=65535 => CType::UShort,
-                        65536..=4294967295 => CType::UInt,
+                        0..=255 if packed => CType::UChar,
+                        0..=65535 if packed => CType::UShort,
+                        0..=4294967295 => CType::UInt,
                         _ => CType::ULong,
                     }
-                } else if i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok() {
+                } else if packed && i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok() {
                     CType::SChar
-                } else if i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok() {
+                } else if packed && i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok() {
                     CType::Short
                 } else if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() {
                     CType::Int
@@ -2752,26 +2939,29 @@ impl Parser {
                 scope.insert(tag, ty);
             }
             ty
+        } else if let Some(tag) = tag {
+            let known = self
+                .enum_types
+                .iter()
+                .rev()
+                .find_map(|s| s.get(&tag).copied());
+            if let Some(ty) = fixed {
+                self.enum_types.last_mut().unwrap().insert(tag, ty);
+            } else if known.is_none() && self.enum_types.len() == 1 {
+                self.forward_enums.insert(tag);
+            }
+            fixed.or(known).unwrap_or(CType::Int)
         } else {
-            fixed
-                .or_else(|| {
-                    tag.and_then(|tag| {
-                        self.enum_types
-                            .iter()
-                            .rev()
-                            .find_map(|s| s.get(&tag).copied())
-                    })
-                })
-                .unwrap_or(CType::Int)
+            fixed.unwrap_or(CType::Int)
         };
         self.last_type_was_enum = true;
         Ok(ty)
     }
 
-    fn parse_enum_body(&mut self) -> ParseResult<(i64, i64)> {
+    fn parse_enum_body(&mut self) -> ParseResult<(i128, i128)> {
         let (mut lo, mut hi) = (0, 0);
         self.expect_token(Token::OpenBrace)?;
-        let mut next_val: i64 = 0;
+        let mut next_val: i128 = 0;
         loop {
             if self.at(&Token::CloseBrace) {
                 break;
@@ -2786,7 +2976,15 @@ impl Parser {
                 let val = self
                     .eval_integer_constant_exp_with_layout(&exp)
                     .ok_or_else(|| self.format_error("expected integer constant in enum"))?;
-                next_val = val;
+                next_val = if val < 0
+                    && self
+                        .typeof_expression(&exp)
+                        .is_ok_and(|ty| Self::integer_constant_target_unsigned(ty.to_ctype()))
+                {
+                    i128::from(val as u64)
+                } else {
+                    i128::from(val)
+                };
             }
             self.consume_declarator_qualifiers()?;
             self.add_enum_constant(name, next_val)?;
@@ -2869,17 +3067,78 @@ impl Parser {
     // --------------------------------------------------------
 
     pub fn parse_program(&mut self) -> ParseResult<Program> {
+        let program = self.parse_translation_unit()?;
+        // GNU C allows a file-scope enum declaration before a prototype and
+        // a packed or mode-qualified definition afterwards. We lower enums to
+        // integer types during parsing. Only replay a unit when an earlier
+        // declaration would have used the wrong representation.
+        let completed: Vec<_> = self
+            .forward_enums
+            .iter()
+            .filter_map(|tag| {
+                let ty = *self.enum_types[0].get(tag)?;
+                (ty != CType::Int).then(|| (tag.clone(), ty))
+            })
+            .collect();
+        if completed.is_empty() {
+            return Ok(program);
+        }
+        drop(program);
+        let mut parser = Self::new_with_target(std::mem::take(&mut self.tokens), self.target);
+        parser.locations = std::mem::take(&mut self.locations);
+        parser.gnu_inline_mode = self.gnu_inline_mode;
+        parser.optimization_facts = self
+            .optimization_facts
+            .is_some()
+            .then(OptimizationFacts::default);
+        parser.enum_types[0].extend(completed);
+        *self = parser;
+        self.parse_translation_unit()
+    }
+
+    fn parse_translation_unit(&mut self) -> ParseResult<Program> {
         let mut declarations = Vec::new();
-        // AAPCS64 va_list is passed by value as a 32-byte aggregate. Make
-        // its layout visible to sizeof, the resolver and ABI classification.
-        if self.target == Target::aarch64_linux() && self.tokens.iter().any(|t| matches!(t, Token::Identifier(n) if n=="__builtin_va_list" || n=="__gnuc_va_list")) {
+        // SysV va_list is an array of one record. AAPCS64 passes its
+        // record by value. Expose both layouts to sizeof and ABI classification.
+        let sysv = self.target.arch == crate::target::Arch::X86_64;
+        if (sysv || self.target == Target::aarch64_linux())
+            && self.tokens.iter().any(|token| {
+                matches!(token, Token::Identifier(name) if name == "__builtin_va_list" || name == "__gnuc_va_list")
+            })
+        {
+            let ptr = FullType::Pointer(Box::new(FullType::Scalar(CType::Void)));
+            let fields = if sysv {
+                vec![
+                    ("gp_offset", FullType::Scalar(CType::UInt)),
+                    ("fp_offset", FullType::Scalar(CType::UInt)),
+                    ("overflow_arg_area", ptr.clone()),
+                    ("reg_save_area", ptr),
+                ]
+            } else {
+                vec![
+                    ("__stack", ptr.clone()),
+                    ("__gr_top", ptr.clone()),
+                    ("__vr_top", ptr),
+                    ("__gr_offs", FullType::Scalar(CType::Int)),
+                    ("__vr_offs", FullType::Scalar(CType::Int)),
+                ]
+            };
             let sd = StructDeclaration {
-                tag: "__rnqcc_va_list".to_owned(),
-                members: ["__stack", "__gr_top", "__vr_top", "__gr_offs", "__vr_offs"].into_iter().enumerate().map(|(i,name)|{
-                    let ft=if i<3 {FullType::Pointer(Box::new(FullType::Scalar(CType::Void)))} else {FullType::Scalar(CType::Int)};
-                    MemberDeclaration{name:name.into(),member_type:ft.to_ctype(),member_full_type:ft,bit_width:None,flexible_array:false,alignment:None,packed:false}
+                tag: if sysv { "__va_list_tag" } else { "__rnqcc_va_list" }.into(),
+                members: fields.into_iter().map(|(name, ft)| MemberDeclaration {
+                    name: name.into(),
+                    member_type: ft.to_ctype(),
+                    member_full_type: ft,
+                    bit_width: None,
+                    flexible_array: false,
+                    alignment: None,
+                    packed: false,
                 }).collect(),
-                is_union:false,transparent_union:false,packed:false,alignment:None,reverse_storage_order:false,
+                is_union: false,
+                transparent_union: false,
+                packed: false,
+                alignment: None,
+                reverse_storage_order: false,
             };
             self.record_struct_definition(&sd)?;
             declarations.push(Declaration::StructDecl(sd));
@@ -2905,54 +3164,30 @@ impl Parser {
                 let volatile = tokens
                     .iter()
                     .any(|t| matches!(t, Token::KWVolatile | Token::KWAtomic));
-                match &decl {
-                    Declaration::FunDecl(fd) => {
-                        // GNU89 linkage normalization below clears is_inline
-                        // on plain inline definitions. Keep the source spelling
-                        // available for call-site specialization.
-                        if fd.is_inline && fd.body.is_some() {
-                            facts.inline_definitions.insert(fd.name.clone());
-                        }
-                        if volatile && fd.body.is_some() {
-                            facts.volatile_functions.insert(fd.name.clone());
-                        }
-                        // Ignore attributes attached to parameters or a nested declaration.
-                        let mut depth = 0usize;
-                        for token in tokens {
-                            match token {
-                                Token::OpenParen => depth += 1,
-                                Token::CloseParen => depth = depth.saturating_sub(1),
-                                Token::OpenBrace => break,
-                                Token::AttributeReadOnly if depth == 0 => {
-                                    facts.readonly_functions.insert(fd.name.clone());
-                                    break;
-                                }
-                                _ => {}
+                if let Declaration::FunDecl(fd) = &decl {
+                    // GNU89 linkage normalization below clears is_inline
+                    // on plain inline definitions. Keep the source spelling
+                    // available for call-site specialization.
+                    if fd.is_inline && fd.body.is_some() {
+                        facts.inline_definitions.insert(fd.name.clone());
+                    }
+                    if (volatile || !fd.volatile_params.is_empty()) && fd.body.is_some() {
+                        facts.volatile_functions.insert(fd.name.clone());
+                    }
+                    // Ignore attributes attached to parameters or a nested declaration.
+                    let mut depth = 0usize;
+                    for token in tokens {
+                        match token {
+                            Token::OpenParen => depth += 1,
+                            Token::CloseParen => depth = depth.saturating_sub(1),
+                            Token::OpenBrace => break,
+                            Token::AttributeReadOnly if depth == 0 => {
+                                facts.readonly_functions.insert(fd.name.clone());
+                                break;
                             }
+                            _ => {}
                         }
                     }
-                    Declaration::VarDecl(vd) if !volatile && vd.init.is_some() => {
-                        // Only simple scalar definitions with an explicit qualifier.
-                        let specs = tokens.iter().take_while(|t| {
-                            !matches!(t, Token::Identifier(_) | Token::Assign | Token::OpenBrace)
-                        });
-                        if specs.into_iter().any(|t| matches!(t, Token::KWConst)) {
-                            facts.constant_scalars.insert(vd.name.clone());
-                            // A pointer to const data does not make an array of
-                            // pointers immutable. Only accept direct array declarations.
-                            if vd.array_dims.is_some()
-                                && vd.storage_class == Some(StorageClass::Static)
-                                && vd.alias.is_none()
-                                && !tokens
-                                    .iter()
-                                    .take_while(|t| **t != Token::Assign)
-                                    .any(|t| *t == Token::Star)
-                            {
-                                facts.constant_arrays.insert(vd.name.clone());
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
             let gnu_inline_attribute = std::mem::take(&mut self.pending_gnu_inline);
@@ -2990,6 +3225,7 @@ impl Parser {
         let mut has_bool = false;
         let mut has_int = false;
         let mut has_long = false;
+        let mut has_long_long = false;
         let mut has_short = false;
         let mut has_char = false;
         let mut has_unsigned = false;
@@ -3001,7 +3237,7 @@ impl Parser {
         let mut bitint_width: Option<i64> = None;
         let mut saw_complex = false;
         let mut mode_attr: Option<String> = None;
-        let mut vector_size_attr: Option<usize> = None;
+        let mut vector_size_attr: Option<VectorExtent> = None;
         loop {
             match self.peek().cloned() {
                 // Ignored qualifiers/specifiers
@@ -3082,6 +3318,11 @@ impl Parser {
                     self.advance()?;
                     continue;
                 }
+                Some(Token::AttributeAlias(target)) => {
+                    self.pending_alias = Some(target);
+                    self.advance()?;
+                    continue;
+                }
                 Some(Token::AttributeWeakRef(target)) => {
                     self.pending_weakref = Some(target);
                     self.advance()?;
@@ -3140,8 +3381,11 @@ impl Parser {
                     self.advance()?;
                     continue;
                 }
-                Some(Token::AttributeVectorSize(expression)) => {
-                    vector_size_attr = Some(self.parse_attribute_vector_size(&expression)?);
+                Some(
+                    Token::AttributeVectorSize(expression)
+                    | Token::AttributeVectorLanes(expression),
+                ) => {
+                    vector_size_attr = Some(self.vector_extent(&expression)?);
                     self.advance()?;
                     continue;
                 }
@@ -3216,7 +3460,8 @@ impl Parser {
                 }
                 Some(Token::KWLong) if !has_void && !has_char && !has_int128 => {
                     self.advance()?;
-                    has_long = true; // long long is the same as long (both 64-bit)
+                    has_long_long |= has_long;
+                    has_long = true;
                 }
                 Some(Token::KWChar)
                     if !has_char && !has_int && !has_long && !has_void && !has_int128 =>
@@ -3322,7 +3567,7 @@ impl Parser {
                 if let Some(info) = self.lookup_visible_typedef(name) {
                     let ct = info.base_type;
                     let tag = info.struct_tag.clone();
-                    let ft = info.full_type.clone();
+                    let ft = self.apply_vector_size_attr(info.full_type.clone(), vector_size_attr);
                     let is_enum = info.is_enum;
                     let alignment = info.alignment;
                     self.advance()?;
@@ -3394,6 +3639,13 @@ impl Parser {
             CType::UShort
         } else if has_short {
             CType::Short
+        } else if has_long && !has_long_long && !has_double && self.target.arch.is_ilp32() {
+            // Long remains the 64-bit IR type for long long on ILP32.
+            if has_unsigned {
+                CType::UInt
+            } else {
+                CType::Int
+            }
         } else if has_unsigned && has_long {
             CType::ULong
         } else if has_unsigned {
@@ -3418,7 +3670,7 @@ impl Parser {
 
         if let Some(vector_size) = vector_size_attr {
             let lane_size = ctype.size().max(1) as usize;
-            let lanes = std::cmp::max(vector_size / lane_size, 1);
+            let lanes = vector_size.lanes(lane_size);
             self.last_typedef_full_type = Some(FullType::Vector {
                 elem: Box::new(FullType::Scalar(ctype)),
                 lanes,
@@ -3458,8 +3710,8 @@ impl Parser {
                 ) => {
                     self.advance()?;
                 }
-                Some(Token::AttributeVectorSize(expression)) => {
-                    vector_size_attr = Some(self.parse_attribute_vector_size(&expression)?);
+                Some(Token::AttributeVectorSize(expression) | Token::AttributeVectorLanes(expression)) => {
+                    vector_size_attr = Some(self.vector_extent(&expression)?);
                     self.advance()?;
                 }
                 Some(Token::AttributeMode(mode)) => {
@@ -3516,7 +3768,7 @@ impl Parser {
             if let Some(vector_size) = vector_size_attr {
                 self.last_typedef_full_type = Some(FullType::Vector {
                     elem: Box::new(FullType::Scalar(CType::Double)),
-                    lanes: std::cmp::max(vector_size / CType::Double.size() as usize, 1),
+                    lanes: vector_size.lanes(CType::Double.size() as usize),
                     complex: false,
                 });
             } else if has_complex {
@@ -3535,7 +3787,7 @@ impl Parser {
             if let Some(vector_size) = vector_size_attr {
                 self.last_typedef_full_type = Some(FullType::Vector {
                     elem: Box::new(FullType::Scalar(CType::Float)),
-                    lanes: std::cmp::max(vector_size / CType::Float.size() as usize, 1),
+                    lanes: vector_size.lanes(CType::Float.size() as usize),
                     complex: false,
                 });
             } else if has_complex {
@@ -3604,7 +3856,7 @@ impl Parser {
             if let Some(info) = self.lookup_visible_typedef(name) {
                 let ct = info.base_type;
                 let tag = info.struct_tag.clone();
-                let ft = info.full_type.clone();
+                let ft = self.apply_vector_size_attr(info.full_type.clone(), vector_size_attr);
                 let is_enum = info.is_enum;
                 self.advance()?;
                 if let Some(tag) = tag {
@@ -3631,6 +3883,7 @@ impl Parser {
         self.last_typedef_full_type = None;
         let mut has_int = false;
         let mut has_long = false;
+        let mut has_long_long = false;
         let mut has_short = false;
         let mut has_char = false;
         let mut has_unsigned = false;
@@ -3685,6 +3938,7 @@ impl Parser {
                 }
                 Some(Token::KWLong) if !has_char && !has_int128 => {
                     self.advance()?;
+                    has_long_long |= has_long;
                     has_long = true;
                 }
                 Some(Token::KWDouble)
@@ -3738,6 +3992,13 @@ impl Parser {
             CType::UShort
         } else if has_short {
             CType::Short
+        } else if has_long && !has_long_long && !has_double && self.target.arch.is_ilp32() {
+            // Long remains the 64-bit IR type for long long on ILP32.
+            if has_unsigned {
+                CType::UInt
+            } else {
+                CType::Int
+            }
         } else if has_unsigned && has_long {
             CType::ULong
         } else if has_unsigned {
@@ -3760,7 +4021,7 @@ impl Parser {
             let lane_size = ctype.size().max(1) as usize;
             self.last_typedef_full_type = Some(FullType::Vector {
                 elem: Box::new(FullType::Scalar(ctype)),
-                lanes: std::cmp::max(vector_size / lane_size, 1),
+                lanes: vector_size.lanes(lane_size),
                 complex: false,
             });
         } else if saw_complex {
@@ -3805,6 +4066,7 @@ impl Parser {
             | Token::AttributeNoreturn
             | Token::AttributeNoInstrumentFunction
             | Token::AttributeCleanup(_)
+            | Token::AttributeAlias(_)
             | Token::AttributeInitFunction(_)
             | Token::AttributeSymbol(_)
             | Token::AttributeReadOnly
@@ -3812,6 +4074,7 @@ impl Parser {
             | Token::AttributeDeprecated(_)
             | Token::AttributeMode(_)
             | Token::AttributeVectorSize(_)
+            | Token::AttributeVectorLanes(_)
             | Token::AttributeScalarStorageOrderReverse
             | Token::KWNoreturn => true,
             Token::Identifier(name) => {
@@ -4249,7 +4512,7 @@ pub fn parse_from_spanned_with_inline_mode(
     target: Target,
     gnu_inline_mode: bool,
 ) -> Result<Program, String> {
-    parse_for_compilation(tokens, target, gnu_inline_mode, false).map(|(program, _)| program)
+    parse_for_compilation(tokens, target, gnu_inline_mode, false, None).map(|(program, _)| program)
 }
 
 pub(crate) fn parse_for_compilation(
@@ -4257,11 +4520,31 @@ pub(crate) fn parse_for_compilation(
     target: Target,
     gnu_inline_mode: bool,
     optimize: bool,
-) -> Result<(Program, Option<OptimizationFacts>), String> {
+    debug_files: Option<&mut indexmap::IndexSet<String>>,
+) -> Result<(Program, OptimizationFacts), String> {
     let plain_tokens: Vec<Token> = tokens.iter().map(|spanned| spanned.token.clone()).collect();
     let mut parser = Parser::new_with_target(plain_tokens, target);
     parser.gnu_inline_mode = gnu_inline_mode;
     parser.optimization_facts = optimize.then(OptimizationFacts::default);
+    if let Some(files) = debug_files {
+        parser.locations = tokens
+            .iter()
+            .map(|token| {
+                let position = &token.span.start;
+                let file = position.file.as_ref().map_or(1, |path| {
+                    files
+                        .get_index_of(path)
+                        .unwrap_or_else(|| files.insert_full(path.clone()).0)
+                        + 1
+                });
+                SourcePosition {
+                    file,
+                    line: position.line,
+                    column: position.column,
+                }
+            })
+            .collect();
+    }
     let program = parser.parse_program().map_err(|message| {
         let message = message.trim_start_matches("parse failed: ").to_string();
         let span = parse_token_index(&message)
@@ -4276,7 +4559,27 @@ pub(crate) fn parse_for_compilation(
             });
         Diagnostic::parse(message, span).render()
     })?;
-    Ok((program, parser.optimization_facts))
+    let mut facts = parser.optimization_facts.take().unwrap_or_default();
+    // File-scope qualifiers include typedefs and all declarators of a
+    // declaration. A const *base* does not qualify a pointer (or an array
+    // of pointers), and a volatile or atomic object may change externally.
+    for decl in &program.declarations {
+        let Declaration::VarDecl(v) = decl else {
+            continue;
+        };
+        if v.init.is_none()
+            || v.alias.is_some()
+            || v.var_type == CType::Pointer
+            || parser.base_qualifiers(&v.name) & (1 | 2 | 8) != 1
+        {
+            continue;
+        }
+        facts.readonly_objects.insert(v.name.clone());
+        if v.array_dims.is_some() && v.storage_class == Some(StorageClass::Static) {
+            facts.constant_arrays.insert(v.name.clone());
+        }
+    }
+    Ok((program, facts))
 }
 
 #[cfg(test)]
@@ -4350,8 +4653,10 @@ mod tests {
         let definition = StructDef::from_members("Element", &[member], &IndexMap::new())?;
         parser.struct_defs.insert("Element".to_string(), definition);
 
-        let vector =
-            parser.apply_vector_size_attr(FullType::Struct("Element".to_string()), Some(8));
+        let vector = parser.apply_vector_size_attr(
+            FullType::Struct("Element".to_string()),
+            Some(VectorExtent::Bytes(8)),
+        );
         assert_eq!(
             vector,
             FullType::Vector {
@@ -5045,6 +5350,7 @@ mod tests {
             parser.add_typedef(
                 "T".to_string(),
                 TypedefInfo {
+                    qualifiers: 0,
                     base_type: CType::Int,
                     full_type: FullType::Scalar(CType::Int),
                     struct_tag: None,

@@ -4938,8 +4938,11 @@ fn x86_64_static_long_double_initializers_emit_x87_bytes() {
 fn x86_64_static_long_double_subnormal_initializers_preserve_significand() {
     let src = temp_file("x86-static-ld-subnormal", "c");
     let out = temp_file("x86-static-ld-subnormal", "s");
-    std::fs::write(&src, "long double tiny = 4.9406564584124654e-324L;\n")
-        .expect("failed to write input");
+    std::fs::write(
+        &src,
+        "long double tiny = 4.9406564584124654e-324L;\nlong double exact = 0x1p-1074L;\n",
+    )
+    .expect("failed to write input");
 
     let output = Command::new(rnqcc())
         .args(["--target", "x86_64-linux", "-S", "-o"])
@@ -4950,6 +4953,13 @@ fn x86_64_static_long_double_subnormal_initializers_preserve_significand() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
+    // The decimal value lies just below the exact hexadecimal power of two.
+    // Both round to the same binary64, but differ at extended precision.
+    assert!(asm.contains("tiny:\n\t.byte 100\n\t.byte 255"), "{asm}");
+    assert!(
+        asm.contains("\t.byte 255\n\t.byte 204\n\t.byte 59"),
+        "{asm}"
+    );
     assert!(asm.contains("tiny:\n"), "{asm}");
     assert!(
         asm.contains("\t.byte 128\n\t.byte 205\n\t.byte 59"),
@@ -5071,7 +5081,7 @@ fn x86_64_typedef_alignment_applies_to_static_object() {
 }
 
 #[test]
-fn x86_64_macos_bridges_va_list_to_libc_like_linux() {
+fn x86_64_passes_native_va_list_to_libc() {
     let src = temp_file("x86-macos-valist-bridge", "c");
     std::fs::write(
         &src,
@@ -5086,9 +5096,6 @@ fn x86_64_macos_bridges_va_list_to_libc_like_linux() {
     )
     .expect("failed to write input");
 
-    // macOS and Linux both use the SysV __va_list_tag, so handing rnqcc's
-    // ordered shadow area straight to libc (as macOS used to) makes vprintf
-    // read the four header fields out of raw argument memory.
     for target in ["x86_64-linux", "x86_64-macos"] {
         let out = temp_file(&format!("x86-valist-bridge-{target}"), "s");
         let output = Command::new(rnqcc())
@@ -5099,9 +5106,10 @@ fn x86_64_macos_bridges_va_list_to_libc_like_linux() {
             .expect("failed to run rnqcc");
         assert!(output.status.success(), "{}", stderr(output));
         let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-        // gp_offset/fp_offset saturated, overflow_arg_area set, reg_save_area null.
+        // One named GP argument and no named floating-point arguments.
+        assert!(asm.contains("movl $8, "), "{target}: {asm}");
         assert!(asm.contains("movl $48, "), "{target}: {asm}");
-        assert!(asm.contains("movl $304, "), "{target}: {asm}");
+        assert!(asm.contains("movups %xmm0, "), "{target}: {asm}");
         let _ = std::fs::remove_file(out);
     }
 
@@ -5425,6 +5433,97 @@ fn x86_64_long_double_va_arg_uses_x87_loads_and_conversions() {
 }
 
 #[test]
+fn arm64_binary128_conversions_are_numeric_in_both_directions() {
+    let asm = assembly_for(
+        "quad-convert",
+        r#"
+        long double from_i(int x) { return x; }
+        long double from_ul(unsigned long x) { return x; }
+        long double from_d(double x) { return x; }
+        long double from_f(float x) { return x; }
+        double to_d(long double x) { return x; }
+        float to_f(long double x) { return x; }
+        unsigned long to_ul(long double x) { return x; }
+        int to_i(long double x) { return x; }
+    "#,
+        "aarch64-linux",
+    );
+    for helper in [
+        "__floatsitf",
+        "__floatunditf",
+        "__extenddftf2",
+        "__extendsftf2",
+        "__trunctfdf2",
+        "__trunctfsf2",
+        "__fixunstfdi",
+        "__fixtfsi",
+    ] {
+        assert!(asm.contains(&format!("bl {helper}")), "{asm}");
+    }
+}
+
+#[test]
+fn volatile_access_and_empty_asm_inputs_survive_optimization() {
+    let src = TempPath::new("volatile-input", "c");
+    let out = TempPath::new("volatile-input", "s");
+    std::fs::write(
+        src.path(),
+        r#"
+        extern int external;
+        int inspect(void) { return external; }
+        void consume(double x) { __asm__ __volatile__ ("" : "+w"(x)); }
+        void underflow(double x) { consume(x*x); }
+        void touch(int a) { volatile int x = a; x = 7; (void)x; (void)x; }
+        int read_twice(void) { volatile int *p = &external; return *p - *p; }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--target", "aarch64-linux", "-S", "-O2", "-fPIC", "-o"])
+        .arg(out.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let asm = std::fs::read_to_string(out.path()).unwrap();
+    assert!(
+        asm.contains(":got:external") && asm.contains(":got_lo12:external"),
+        "{asm}"
+    );
+    assert!(asm.contains("fmul "), "{asm}");
+    let touch = asm
+        .split_once("\ntouch:\n")
+        .unwrap()
+        .1
+        .split_once(".size touch")
+        .unwrap()
+        .0;
+    assert!(touch.matches("str w").count() >= 2, "{touch}");
+    assert!(touch.matches("ldr w").count() >= 2, "{touch}");
+    let read = asm.split_once("\nread_twice:\n").unwrap().1;
+    assert!(read.matches("ldr w").count() >= 2, "{read}");
+}
+
+#[test]
+fn compound_literal_array_of_structs_handles_elided_braces() {
+    let source = r#"
+        struct Pair { long sec, nsec; };
+        int check(const struct Pair p[2]) {
+            return p[0].sec + p[0].nsec + p[1].sec + p[1].nsec;
+        }
+        int main(void) {
+            if (check((struct Pair[2]){0})) return 1;
+            if (check((struct Pair[2]){1, 2, 3, 4}) != 10) return 2;
+            return check((struct Pair[2]){{.nsec=42}, {.sec=-42}});
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("compound-struct-array", source, &["-O2"]),
+        Some(0)
+    );
+}
+
+#[test]
 fn aarch64_linux_long_double_uses_binary128_helpers() {
     let src = temp_file("aarch64-ld-binary128", "c");
     let out = temp_file("aarch64-ld-binary128", "s");
@@ -5590,8 +5689,11 @@ fn aarch64_linux_long_double_literals_use_static_constant_pool() {
 fn aarch64_linux_static_long_double_subnormal_initializers_preserve_significand() {
     let src = temp_file("aarch64-static-ld-subnormal", "c");
     let out = temp_file("aarch64-static-ld-subnormal", "s");
-    std::fs::write(&src, "long double tiny = 4.9406564584124654e-324L;\n")
-        .expect("failed to write input");
+    std::fs::write(
+        &src,
+        "long double tiny = 4.9406564584124654e-324L;\nlong double exact = 0x1p-1074L;\n",
+    )
+    .expect("failed to write input");
 
     let output = Command::new(rnqcc())
         .args(["--target", "aarch64-linux", "-S", "-o"])
@@ -5603,8 +5705,19 @@ fn aarch64_linux_static_long_double_subnormal_initializers_preserve_significand(
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
     let high = 0x3bcdu64 << 48;
+    let decimal_lo = 0xfec81f3d47cee6c9u64;
+    assert!(
+        asm.contains(&format!(
+            "tiny:\n\t.quad {decimal_lo}\n\t.quad {}",
+            high - 1
+        )),
+        "{asm}"
+    );
     assert!(asm.contains("tiny:\n"), "{asm}");
-    assert!(asm.contains(&format!("\t.quad 0\n\t.quad {high}")), "{asm}");
+    assert!(
+        asm.contains(&format!("exact:\n\t.quad 0\n\t.quad {high}")),
+        "{asm}"
+    );
     assert!(!asm.contains("tiny:\n\t.zero 16"), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -9614,11 +9727,11 @@ fn emits_aarch64_assembly_for_global_array_read() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("a:\n\t.long 1\n\t.long 2\n\t.long 3"));
-    assert!(asm.contains("adrp x9, a"));
-    assert!(asm.contains("add x9, x9, :lo12:a"));
+    assert!(asm.contains("adrp x1, a"));
+    assert!(asm.contains("add x1, x1, :lo12:a"));
     assert!(asm.contains(", lsl #2"));
     assert!(!asm.contains("\tmul "));
-    assert!(asm.contains("ldr w0, [x10]"));
+    assert!(asm.contains("ldr w0, [x1, x0, lsl #2]"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -9644,9 +9757,9 @@ fn emits_aarch64_assembly_for_global_array_write() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("a:\n\t.zero 12"));
-    assert!(asm.contains("adrp x9, a"));
+    assert!(asm.contains("adrp x1, a"));
     assert!(asm.contains("str w9, [x10]"));
-    assert!(asm.contains("ldr w0, [x10]"));
+    assert!(asm.contains("ldr w0, [x1, x0, lsl #2]"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -9730,7 +9843,7 @@ fn emits_aarch64_assembly_for_local_array_index() {
     assert!(asm.contains("str w9, [sp"));
     assert!(asm.contains(", lsl #2"));
     assert!(!asm.contains("\tmul "));
-    assert!(asm.contains("ldr w0, [x10]"));
+    assert!(asm.contains("ldr w0, [x1, x0, lsl #2]"));
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -10716,7 +10829,7 @@ fn emits_aarch64_assembly_for_large_indirect_struct_argument() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     // A copy of the 24-byte aggregate is passed indirectly in x0.
-    assert!(asm.contains("ldr x0, [sp"), "{asm}");
+    assert!(asm.contains("add x0, sp, #"), "{asm}");
     assert!(asm.contains("bl f"), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -13469,7 +13582,7 @@ fn x86_variadic_libc_call_uses_only_abi_stack_arguments() {
 }
 
 #[test]
-fn x86_local_variadic_shadow_arguments_are_not_duplicated() {
+fn x86_local_variadic_arguments_use_sysv_registers() {
     let src = temp_file("x86-local-variadic-shadow", "c");
     let out = temp_file("x86-local-variadic-shadow", "s");
     std::fs::write(
@@ -13499,12 +13612,9 @@ fn x86_local_variadic_shadow_arguments_are_not_duplicated() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
     assert!(asm.contains("call take\n"), "{asm}");
     assert!(!asm.contains("call take@PLT"), "{asm}");
-    assert!(
-        asm.contains("movl $3, 0(%rsp)") || asm.contains("movl $3, (%rsp)"),
-        "{asm}"
-    );
-    assert!(asm.contains("movl $15, 96(%rsp)"), "{asm}");
-    assert!(!asm.contains("movl $7, 40(%rsp)"), "{asm}");
+    assert!(asm.contains("movl $3, %edx"), "{asm}");
+    assert!(asm.contains("movl $7, 0(%rsp)"), "{asm}");
+    assert!(asm.contains("movl $15, 64(%rsp)"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -13697,9 +13807,9 @@ fn x86_va_start_accounts_for_aligned_fixed_long_double_stack_parameters() {
 }
 
 #[test]
-fn x86_shadow_varargs_store_unnamed_long_double_with_x87() {
-    let src = temp_file("x86-shadow-varargs-long-double", "c");
-    let out = temp_file("x86-shadow-varargs-long-double", "s");
+fn x86_sysv_varargs_store_unnamed_long_double_with_x87() {
+    let src = temp_file("x86-sysv-varargs-long-double", "c");
+    let out = temp_file("x86-sysv-varargs-long-double", "s");
     std::fs::write(
         &src,
         "#include <stdarg.h>\n\
@@ -13734,9 +13844,9 @@ fn x86_shadow_varargs_store_unnamed_long_double_with_x87() {
 }
 
 #[test]
-fn x86_shadow_varargs_aligns_long_double_literal_slots() {
-    let src = temp_file("x86-shadow-varargs-long-double-literal", "c");
-    let out = temp_file("x86-shadow-varargs-long-double-literal", "s");
+fn x86_sysv_varargs_aligns_long_double_literal_slots() {
+    let src = temp_file("x86-sysv-varargs-long-double-literal", "c");
+    let out = temp_file("x86-sysv-varargs-long-double-literal", "s");
     std::fs::write(
         &src,
         "#include <stdarg.h>\n\
@@ -13766,9 +13876,9 @@ fn x86_shadow_varargs_aligns_long_double_literal_slots() {
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
     assert!(asm.contains("fldt (%r11)"), "{asm}");
-    assert!(asm.contains("fstpt 32(%rsp)"), "{asm}");
-    assert!(asm.contains("movl $12, 48(%rsp)"), "{asm}");
-    assert!(!asm.contains("movsd %xmm"), "{asm}");
+    assert!(asm.contains("fstpt 0(%rsp)"), "{asm}");
+    assert!(asm.contains("movl $12, %r8d"), "{asm}");
+    assert!(asm.contains("andq $-16,"), "{asm}");
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(out);
@@ -13802,9 +13912,19 @@ fn x86_va_arg_struct_temporary_gets_real_stack_storage() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-    assert!(!asm.contains("0(%rbp)"), "{asm}");
+    // Both halves must reside below the frame pointer, in adjacent slots.
     assert!(
-        asm.contains("-32(%rbp)") || asm.contains("-24(%rbp)"),
+        asm.lines().any(|line| {
+            let Some((_, offset)) = line.split_once("movsd -") else {
+                return false;
+            };
+            let Some((offset, _)) = offset.split_once("(%rbp)") else {
+                return false;
+            };
+            offset
+                .parse::<usize>()
+                .is_ok_and(|n| n >= 16 && asm.contains(&format!("movsd -{}(%rbp)", n - 8)))
+        }),
         "{asm}"
     );
 
@@ -14602,6 +14722,26 @@ fn static_flexible_array_preserves_braced_members_and_zero_sentinel() {
             compile_and_run("flexible-struct-array", source, flags),
             Some(0)
         );
+    }
+}
+
+#[test]
+fn flexible_member_accepts_compound_literals_and_empty_sentinel() {
+    let source = r#"
+        struct entry { const char *key; unsigned short id; const char *pin; };
+        struct table { const char *device; struct entry entries[]; };
+        #define PIN(n,k) (struct entry){ .key = "bus", .id = (n), .pin = (k) }
+        static struct table list = {
+            .device = "usb", .entries = { PIN(54,"cs"), PIN(14,"reset"), {} }
+        };
+        int main(void) {
+            return list.entries[0].id != 54 || list.entries[1].pin[0] != 'r'
+                || list.entries[1].key[1] != 'u' || list.entries[1].id != 14
+                || list.entries[2].key != 0 || list.entries[2].pin != 0;
+        }
+    "#;
+    for flags in [&["-O0"][..], &["-O2", "--internal-cpp"][..]] {
+        assert_eq!(compile_and_run("flexible-compound", source, flags), Some(0));
     }
 }
 
@@ -27983,6 +28123,42 @@ fn internal_cpp_line_markers_can_be_enabled() {
 }
 
 #[test]
+fn debug_locations_survive_blank_lines_directives_and_disabled_branches() {
+    let src = TempPath::new("debug-locations", "c");
+    let asm = TempPath::new("debug-locations", "s");
+    std::fs::write(src.path(),
+        "\n#define INIT 23\n#if 0\nint skip;\n#endif\nint compute(void) {\n  int x = INIT;\n\n  return x;\n}\n").unwrap();
+    for cpp in [false, true] {
+        for debug in [true, false] {
+            let mut command = Command::new(rnqcc());
+            command.args(["--target", "x86_64-linux", "-S", "-g", "-O0"]);
+            if cpp {
+                command.arg("--internal-cpp");
+            }
+            if !debug {
+                command.arg("-g0");
+            }
+            let output = command
+                .arg(src.path())
+                .arg("-o")
+                .arg(asm.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            let body = std::fs::read_to_string(asm.path()).unwrap();
+            if debug {
+                for line in [6, 7, 9] {
+                    assert!(body.contains(&format!(".loc 1 {line} ")), "{body}");
+                }
+                assert!(body.contains(".debug_info"));
+            } else {
+                assert!(!body.contains(".loc ") && !body.contains(".debug_info"));
+            }
+        }
+    }
+}
+
+#[test]
 fn internal_cpp_line_marker_output_can_feed_compiler_stages() {
     let src = temp_file("internal-cpp-line-markers-compile", "c");
     let asm = temp_file("internal-cpp-line-markers-compile", "s");
@@ -33445,7 +33621,7 @@ int main(void) {
 }
 
 #[test]
-fn builtin_isinf_lowers_float_and_double_to_finite_limit_checks() {
+fn builtin_isinf_checks_float_and_double_exponent_and_fraction_bits() {
     let src = temp_file("builtin-isinf-finite-limit-checks", "c");
     std::fs::write(
         &src,
@@ -33465,10 +33641,10 @@ int main(float f, double d) {
 
     assert!(output.status.success(), "{}", stderr(output));
     let tacky = stdout(output);
-    assert!(tacky.contains("GreaterEqual"), "{tacky}");
-    assert!(tacky.contains("LessEqual"), "{tacky}");
-    assert!(tacky.contains("3.4028234663852886e38"), "{tacky}");
-    assert!(tacky.contains("1.7976931348623157e308"), "{tacky}");
+    assert!(tacky.contains("BitwiseAnd"), "{tacky}");
+    for mask in [0x7f80_0000, 0x7ff0_0000, 0x007f_ffff, 0x000f_ffff] {
+        assert!(tacky.contains(&mask.to_string()), "{tacky}");
+    }
 
     let _ = std::fs::remove_file(src);
 }
@@ -33496,17 +33672,15 @@ int main(void) {
     assert!(output.status.success(), "{}", stderr(output));
     let tacky = stdout(output);
     assert!(tacky.contains("LongDouble"), "{tacky}");
-    assert!(
-        tacky.contains("DoubleConstant(\n                            inf,"),
-        "{tacky}"
-    );
+    assert!(tacky.contains("32767"), "{tacky}");
+    assert!(tacky.contains("2147483647"), "{tacky}");
     assert!(!tacky.contains("Truncate"), "{tacky}");
 
     let _ = std::fs::remove_file(src);
 }
 
 #[test]
-fn x86_64_linux_ldbl_max_macro_is_long_double_infinity() {
+fn x86_64_linux_classifies_overflow_without_narrowing_ldbl_max() {
     let src = temp_file("x86-ldbl-max-target-macro", "c");
     std::fs::write(
         &src,
@@ -33528,10 +33702,8 @@ int main(void) {
     assert!(output.status.success(), "{}", stderr(output));
     let tacky = stdout(output);
     assert!(tacky.contains("LongDouble"), "{tacky}");
-    assert!(
-        tacky.contains("DoubleConstant(\n                            inf,"),
-        "{tacky}"
-    );
+    assert!(tacky.contains("32767"), "{tacky}");
+    assert!(tacky.contains("2147483647"), "{tacky}");
     assert!(!tacky.contains("Truncate"), "{tacky}");
 
     let _ = std::fs::remove_file(src);
@@ -35370,7 +35542,7 @@ int main(void) {
 "#,
         ),
         (
-            "x86-linux-vprintf-shadow-va-list-bridge",
+            "x86-linux-vprintf-native-va-list",
             r#"
 #include <stdarg.h>
 
@@ -35385,7 +35557,7 @@ void forward(const char *fmt, ...) {
 "#,
         ),
         (
-            "x86-linux-vfprintf-shadow-va-list-bridge",
+            "x86-linux-vfprintf-native-va-list",
             r#"
 #include <stdarg.h>
 
@@ -35401,7 +35573,7 @@ void forward(FILE *stream, const char *fmt, ...) {
 "#,
         ),
         (
-            "x86-linux-vprintf-chk-shadow-va-list-bridge",
+            "x86-linux-vprintf-chk-native-va-list",
             r#"
 #include <stdarg.h>
 
@@ -35460,7 +35632,7 @@ int main(void) {
 "#,
         ),
         (
-            "x86-linux-local-vprintf-chk-keeps-shadow-va-list",
+            "x86-linux-local-vprintf-chk-keeps-native-va-list",
             r#"
 #include <stdarg.h>
 
@@ -35480,7 +35652,7 @@ int inner(int x, ...) {
 "#,
         ),
         (
-            "x86-linux-aligned-struct-shadow-va-arg",
+            "x86-linux-aligned-struct-sysv-va-arg",
             r#"
 #include <stdarg.h>
 
@@ -35607,10 +35779,9 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
     assert!(!asm.contains("Pseudo-register"), "{name}: {asm}");
     assert!(!asm.contains("Octword"), "{name}: {asm}");
     if name == "x86-linux-int128-va-arg" {
-        assert!(asm.contains("subq $32, %rsp"), "{name}: {asm}");
-        assert!(asm.contains("16(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("24(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("addq $32, %rsp"), "{name}: {asm}");
+        assert!(asm.contains("andq $-16,"), "{name}: {asm}");
+        assert!(asm.contains("cmpl $48,"), "{name}: {asm}");
+        assert!(asm.contains("call take"), "{name}: {asm}");
     }
     if name == "x86-linux-vector-uint128-mask" || name == "x86-linux-i128-eq-low-half" {
         assert!(
@@ -35657,27 +35828,17 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
             "{name}: i128 multiply clobbered high-half cross term: {asm}"
         );
     }
-    if name == "x86-linux-vprintf-shadow-va-list-bridge" {
-        assert!(asm.contains("subq $32, %rsp"), "{name}: {asm}");
-        assert!(asm.contains("movl $48, 0(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("movl $304, 4(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("8(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("movq $0, 16(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("leaq 0(%rsp), %rsi"), "{name}: {asm}");
-        assert!(asm.contains("call vprintf"), "{name}: {asm}");
-        assert!(asm.contains("addq $32, %rsp"), "{name}: {asm}");
-    }
-    if name == "x86-linux-vfprintf-shadow-va-list-bridge" {
-        assert!(asm.contains("movl $48, 0(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("movl $304, 4(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("leaq 0(%rsp), %rdx"), "{name}: {asm}");
-        assert!(asm.contains("call vfprintf"), "{name}: {asm}");
-    }
-    if name == "x86-linux-vprintf-chk-shadow-va-list-bridge" {
-        assert!(asm.contains("movl $48, 0(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("movl $304, 4(%rsp)"), "{name}: {asm}");
-        assert!(asm.contains("leaq 0(%rsp), %rdx"), "{name}: {asm}");
-        assert!(asm.contains("call __vprintf_chk"), "{name}: {asm}");
+    for (case, callee, gp) in [
+        ("x86-linux-vprintf-native-va-list", "vprintf", 8),
+        ("x86-linux-vfprintf-native-va-list", "vfprintf", 16),
+        ("x86-linux-vprintf-chk-native-va-list", "__vprintf_chk", 8),
+    ] {
+        if name == case {
+            assert!(asm.contains(&format!("movl ${gp}, ")), "{name}: {asm}");
+            assert!(asm.contains("movl $48, "), "{name}: {asm}");
+            assert!(!asm.contains("(%rsp)"), "{name}: {asm}");
+            assert!(asm.contains(&format!("call {callee}")), "{name}: {asm}");
+        }
     }
     if name == "x86-linux-complex-long-double-raw-copies" {
         assert!(!asm.contains("movt"), "{name}: {asm}");
@@ -35691,7 +35852,17 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
             .nth(1)
             .and_then(|tail| tail.split("\t.text\n\t.globl main").next())
             .unwrap_or(&asm);
-        assert!(testl_body.contains("fucomip %st(1), %st"), "{name}: {asm}");
+        for instruction in [
+            "fmulp %st, %st(1)",
+            "andl $32767,",
+            "cmpl $32767,",
+            "andl $2147483647,",
+        ] {
+            assert!(
+                testl_body.contains(instruction),
+                "{name}: missing {instruction}: {asm}"
+            );
+        }
         assert!(
             !asm.contains("\tmulsd -"),
             "{name}: double multiply read an x87 long-double spill slot: {asm}"
@@ -35701,14 +35872,10 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
             "{name}: x87 long-double value was read as an SSE double: {asm}"
         );
     }
-    if name == "x86-linux-local-vprintf-chk-keeps-shadow-va-list" {
+    if name == "x86-linux-local-vprintf-chk-keeps-native-va-list" {
         assert!(asm.contains("call __vprintf_chk"), "{name}: {asm}");
         assert!(asm.contains("call vprintf"), "{name}: {asm}");
-        assert_eq!(
-            asm.matches("movl $48, 0(%rsp)").count(),
-            1,
-            "{name}: local __vprintf_chk call should not be bridged: {asm}"
-        );
+        assert!(!asm.contains("movl $48, 0(%rsp)"), "{name}: {asm}");
     }
     if name == "x86-linux-folded-float-to-double-constant" {
         assert!(!asm.contains("cvtss2sd $"), "{name}: {asm}");
@@ -35754,10 +35921,10 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
             "{name}: unsigned 64-bit long double conversion did not add the high-bit bias: {asm}"
         );
     }
-    if name == "x86-linux-aligned-struct-shadow-va-arg" {
-        assert!(asm.contains("subq $32, %rsp"), "{name}: {asm}");
-        assert!(asm.contains("leaq 16(%rsp), %rdi"), "{name}: {asm}");
-        assert!(asm.contains("rep movsb"), "{name}: {asm}");
+    if name == "x86-linux-aligned-struct-sysv-va-arg" {
+        assert!(asm.contains("andq $-16,"), "{name}: {asm}");
+        assert!(asm.contains("cmpl $48,"), "{name}: {asm}");
+        assert!(asm.contains("call take"), "{name}: {asm}");
     }
     if name == "x86-linux-complex-char-struct-arg-compare" {
         let narrow_extends = asm.matches("movsbl").count() + asm.matches("movzbl").count();
@@ -35822,13 +35989,13 @@ fn x86_64_linux_assembly_regression_buckets() -> &'static [(&'static str, &'stat
         (
             "varargs-long-double",
             &[
-                "x86-linux-vprintf-shadow-va-list-bridge",
-                "x86-linux-vfprintf-shadow-va-list-bridge",
-                "x86-linux-vprintf-chk-shadow-va-list-bridge",
+                "x86-linux-vprintf-native-va-list",
+                "x86-linux-vfprintf-native-va-list",
+                "x86-linux-vprintf-chk-native-va-list",
                 "x86-linux-complex-long-double-raw-copies",
                 "x86-linux-long-double-x87-does-not-coalesce-with-double",
-                "x86-linux-local-vprintf-chk-keeps-shadow-va-list",
-                "x86-linux-aligned-struct-shadow-va-arg",
+                "x86-linux-local-vprintf-chk-keeps-native-va-list",
+                "x86-linux-aligned-struct-sysv-va-arg",
             ],
         ),
         (
@@ -40599,10 +40766,1646 @@ fn kernel_x86_cross_file_varargs_use_the_same_layout_as_local_calls() {
         "x86_64-linux",
         &["--optimize", "-ffreestanding"],
     );
-    assert!(asm.contains("movl $37, 0(%rsp)"), "{asm}");
+    assert!(asm.contains("movl $37, %esi"), "{asm}");
     let print = asm.split_once("\nprint:\n").unwrap().1;
     assert!(
         print.contains("call vsnprintf") && !print.contains("(%rsp)"),
         "{asm}"
     );
+}
+
+#[test]
+fn kernel_x86_varargs_avoid_xmm_register_saves() {
+    let asm = assembly_with_flags(
+        "kernel-varargs-gp",
+        r#"
+        int first(int n, ...) {
+            __builtin_va_list a;
+            __builtin_va_start(a, n);
+            return __builtin_va_arg(a, int);
+        }
+    "#,
+        "x86_64-linux",
+        &["--optimize", "-ffreestanding", "-mgeneral-regs-only"],
+    );
+    assert!(!asm.contains("%xmm"), "{asm}");
+    assert!(asm.contains("movl $176, "), "{asm}");
+}
+
+#[test]
+fn arm64_linux_musl_syscall_registers_and_quad_truth() {
+    for flags in [&[][..], &["--optimize"][..]] {
+        let asm = assembly_with_flags(
+            "linux-syscall-registers",
+            r#"
+            long invoke(long n, long a, long b) {
+                register long nr __asm__("x8") = n;
+                register long v __asm__("x0") = a, arg __asm__("x1") = b;
+                __asm__ volatile ("svc 0" : "=r"(v) : "r"(nr), "0"(v), "r"(arg) : "memory", "cc");
+                return v;
+            }
+            int truth(long double *x) { if (*x) return 42; return 0; }
+        "#,
+            "aarch64-linux",
+            flags,
+        );
+        let (setup, rest) = asm.split_once("svc 0").unwrap();
+        assert!(setup.contains(" x8,"), "{asm}");
+        assert!(rest.contains("ldr q") && rest.contains("umov "), "{asm}");
+        assert!(!rest.contains("cmp q"), "{asm}");
+    }
+}
+
+#[test]
+fn pointer_to_array_compound_literal_keeps_its_element_stride() {
+    let src = TempPath::new("compound-array-address", "c");
+    let exe = TempPath::new("compound-array-address", "bin");
+    std::fs::write(src.path(), "int main(void) { long (*p)[2] = &(long[2]){17,25}; return (*p)[0]+(*p)[1] == 42 && (char *)(p+1)-(char *)p == 16 ? 0 : 1; }").unwrap();
+    let output = Command::new(rnqcc())
+        .arg("--optimize")
+        .arg(src.path())
+        .arg("-o")
+        .arg(exe.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    assert!(Command::new(exe.path()).status().unwrap().success());
+}
+
+#[test]
+fn linux_cc_preserves_cpp_dependencies_and_uses_rnqcc_codegen() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let src = TempPath::new("direct-linux", "c");
+    let include = TempPath::new("forced-source", "c");
+    let asm = TempPath::new("direct-linux", "s");
+    let dep = TempPath::new("direct-linux", "d");
+    std::fs::write(include.path(), "#define VALUE 42\n").unwrap();
+    std::fs::write(src.path(), "int value(void){return VALUE;}").unwrap();
+    let output = Command::new(rnqcc())
+        .env("RNQCC_LINUX_CC", "aarch64-linux")
+        .arg(format!("-Wp,-MMD,{}", dep.path().display()))
+        .arg("-include")
+        .arg(include.path())
+        .args(["-O2", "-ffreestanding", "-S", "-o"])
+        .arg(asm.path())
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let deps = std::fs::read_to_string(dep.path()).unwrap();
+    assert!(
+        deps.contains(asm.path().to_str().unwrap())
+            && deps.contains(include.path().to_str().unwrap()),
+        "{deps}"
+    );
+    let text = std::fs::read_to_string(asm.path()).unwrap();
+    assert!(
+        text.contains("value:") && text.contains("#42") && !text.contains(".ident"),
+        "{text}"
+    );
+}
+
+#[test]
+fn inlining_preserves_explicit_kernel_reference_sections() {
+    let asm = assembly_with_flags(
+        "section-wrapper",
+        r#"
+        extern void *alloc(unsigned long);
+        static void * __attribute__((section(".ref.text"))) early(unsigned long size) {
+            return alloc(size);
+        }
+        void * __attribute__((section(".meminit.text"))) caller(unsigned long size) {
+            return early(size);
+        }
+    "#,
+        "aarch64-linux",
+        &["--optimize", "-ffreestanding"],
+    );
+    assert!(
+        asm.contains(".ref.text") && asm.contains("bl early"),
+        "{asm}"
+    );
+}
+
+#[test]
+fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
+    let src = TempPath::new("native-leaf", "c");
+    let obj = TempPath::new("native-leaf", "o");
+    std::fs::write(
+        src.path(),
+        "int g = 3; extern int add(int*); int twice(int *p) { return *p*2 + add(&g); }",
+    )
+    .unwrap();
+    for (arch, class, machine) in [
+        ("i386-16", 1, 3),
+        ("i386", 1, 3),
+        ("x86_64", 2, 62),
+        ("riscv64", 2, 243),
+        ("aarch64", 2, 183),
+    ] {
+        let output = Command::new(rnqcc())
+            .arg(format!("--experimental-elf={arch}"))
+            .arg("-g")
+            .arg(src.path())
+            .arg("-o")
+            .arg(obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(output));
+        let bytes = std::fs::read(obj.path()).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(bytes[4], class);
+        assert_eq!(&bytes[16..20], &[1, 0, machine, 0]);
+        assert!(bytes.windows(11).any(|s| s == b".debug_info"));
+        std::fs::remove_file(obj.path()).unwrap();
+    }
+    for code in [
+        "double f(double *p){return *p;}",
+        "#define N 1\nint f(void){return N;}",
+    ] {
+        std::fs::write(src.path(), code).unwrap();
+        let output = Command::new(rnqcc())
+            .arg("--experimental-elf=i386")
+            .arg(src.path())
+            .arg("-o")
+            .arg(obj.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!obj.path().exists());
+    }
+}
+
+#[test]
+fn aarch64_asm_can_preserve_address_operands_across_firmware_clobbers() {
+    let code = r#"void f(long *a) {
+        asm volatile("ldr x0, %0\n\tstr x0, %6"
+            : "+m"(a[0]), "+m"(a[1]), "+m"(a[2]), "+m"(a[3])
+            : "m"(a[4]), "m"(a[5]), "m"(a[6])
+            : "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9",
+              "x10","x11","x12","x13","x14","x15","x16","x17","x20");
+    }"#;
+    let body = assembly_with_flags("firmware-clobbers", code, "aarch64-linux", &["-O2"]);
+    for s in [
+        "str x19, [sp",
+        "str x26, [sp",
+        "ldr x0, [x19]",
+        "str x0, [x26]",
+        "ldr x19, [sp",
+        "ldr x26, [sp",
+    ] {
+        assert!(body.contains(s), "missing {s} in {body}");
+    }
+    assert!(!body.contains("[x18]"));
+}
+
+#[test]
+fn aligned_member_preserves_struct_element_layout_for_offsetof() {
+    let code = "struct element { long a, b; };
+        struct cache { long n; struct element data[] __attribute__((aligned(64))); };
+        struct other { struct element a[16]; int tail; };
+        _Static_assert(__builtin_offsetof(struct cache,data)==64, \"cache line\");
+        _Static_assert(sizeof(struct element)==16, \"element size\");
+        _Static_assert(_Alignof(struct element)==_Alignof(long), \"element alignment\");
+        _Static_assert(__builtin_offsetof(struct other,tail)==256, \"offset\");
+        int main(void) {
+            struct other obj;
+            int *p=&obj.tail;
+            struct other *ctx=(struct other*)((char *)p-__builtin_offsetof(struct other, tail));
+            return ctx==&obj ? 42 : 1;
+        }";
+    assert_eq!(compile_and_run("layout-member", code, &["-O2"]), Some(42));
+}
+
+#[test]
+fn enum_machine_modes_control_tag_layout_and_signedness() {
+    let code = "enum t; int take(enum t);
+        enum t {A=0, B=255} __attribute__((mode(byte)));
+        int take(enum t a) {return a;}
+        enum __attribute__((mode(__HI__))) h {C=-300};
+        struct item { unsigned char a; enum t b; unsigned char c; };
+        _Static_assert(sizeof(enum t) == 1 && sizeof(struct item) == 3, \"byte\");
+        _Static_assert(sizeof(enum h)==2, \"halfword\");
+        int main(void) {enum t x=B; enum h y=C; return (take)(x)==255 && y==-300 ? 42:0;}";
+    assert_eq!(compile_and_run("enum-mode", code, &[]), Some(42));
+}
+
+#[test]
+fn jump_to_label_retains_types_and_skips_initializers() {
+    let code = "struct item {int value;};
+        extern int never(void);
+        int get(struct item *p) {return p->value;}
+        int main(void) {
+            goto target;
+            if (0) {
+                struct item a = {never()};
+                target: a.value = 42;
+                return get(&a);
+            }
+            return 13;
+        }";
+    for flags in [&["-O0"][..], &["-O2", "-g"][..]] {
+        assert_eq!(compile_and_run("jump-retains-types", code, flags), Some(42));
+    }
+}
+
+#[test]
+fn elf_sections_keep_explicit_placements_and_obey_flag_order() {
+    let code = "int data = 43;
+        int buf[4];
+        __attribute__((section(\".early.text\"))) int init(void) { return data; }
+        int call(void) {return buf[0];}";
+    for target in ["aarch64-linux", "x86_64-linux"] {
+        let split = assembly_with_flags(
+            "sections",
+            code,
+            target,
+            &["-ffunction-sections", "-fdata-sections"],
+        );
+        for name in [".text.call", ".early.text", ".data.data", ".bss.buf"] {
+            assert!(split.contains(name), "{split}");
+        }
+        assert!(!split.contains(".text.init"));
+        let plain = assembly_with_flags(
+            "sections-off",
+            code,
+            target,
+            &["-ffunction-sections", "-fno-function-sections"],
+        );
+        assert!(plain.contains(".early.text") && !plain.contains(".text.call"));
+    }
+}
+
+#[test]
+fn aarch64_neon_respects_general_registers_only_and_freestanding() {
+    let code = "typedef unsigned int V __attribute__((vector_size(16)));
+        void combine(V *out,V *a,V *b){ *out=(*a+*b)^(*a-*b); }";
+    let asm = assembly_with_flags("neon", code, "aarch64-linux", &["--optimize"]);
+    for op in ["add v16.4s", "sub v16.4s", "eor v16.16b"] {
+        assert!(asm.contains(op), "{asm}");
+    }
+    for flag in ["-mgeneral-regs-only", "-ffreestanding"] {
+        let asm = assembly_with_flags("scalar", code, "aarch64-linux", &["--optimize", flag]);
+        assert!(!asm.contains("v16.") && !asm.contains("ldr q16"), "{asm}");
+    }
+}
+
+#[test]
+fn short_vectors_use_baseline_simd_only_when_enabled() {
+    let code = "typedef unsigned short V __attribute__((vector_size(16)));
+        typedef float F __attribute__((vector_size(16)));
+        V combine(V a, V b){ return (a+b) * (a^b); }
+        F quotient(F a, F b){ return (a-b)/b; }";
+    for (target, instructions) in [
+        (
+            "x86_64-linux",
+            ["paddw", "pmullw", "pxor", "subps", "divps"],
+        ),
+        (
+            "aarch64-linux",
+            [
+                "add v16.8h",
+                "mul v16.8h",
+                "eor v16.16b",
+                "fsub v16.4s",
+                "fdiv v16.4s",
+            ],
+        ),
+    ] {
+        let asm = assembly_with_flags("short-vectors", code, target, &["--optimize"]);
+        for op in instructions {
+            assert!(asm.contains(op), "{target} missing {op}\n{asm}");
+        }
+        let asm = assembly_with_flags(
+            "short-vectors-scalar",
+            code,
+            target,
+            &["--optimize", "-ffreestanding"],
+        );
+        assert!(!asm.contains(instructions[0]), "{asm}");
+    }
+}
+
+#[test]
+fn vector_updates_match_host_compiler_with_aliased_output() {
+    let src = TempPath::new("vector-kernel", "i");
+    let caller = TempPath::new("vector-driver", "c");
+    let asm = TempPath::new("vector-kernel", "s");
+    let exe = TempPath::new("vector-test", "bin");
+    std::fs::write(
+        src.path(),
+        r#"
+        typedef unsigned int V __attribute__((vector_size(16)));
+        void combine(V *out, V *a, V *b) {
+            *out = ((*a + *b) ^ (*a - *b)) * (*a | *b);
+        }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        caller.path(),
+        r#"
+        typedef unsigned int V __attribute__((vector_size(16)));
+        extern void combine(V *, V *, V *);
+        int main(void) {
+            V a = {0,1,2,0xffffffff}, b = {123,456,789,999};
+            for (int i=0; i<10000; ++i) {
+                V expected = ((a+b) ^ (a-b)) * (a|b);
+                combine(&a, &a, &b);
+                for (int j=0; j<4; ++j) if (a[j]!=expected[j]) return 1;
+                b += (unsigned)i;
+            }
+            return 0;
+        }
+    "#,
+    )
+    .unwrap();
+    for flag in ["-O0", "--optimize"] {
+        let result = Command::new(rnqcc())
+            .args([flag, "-S"])
+            .arg(src.path())
+            .arg("-o")
+            .arg(asm.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(result));
+        let result = Command::new("cc")
+            .arg("-O2")
+            .arg(asm.path())
+            .arg(caller.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(result));
+        assert!(
+            Command::new(exe.path()).status().unwrap().success(),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn aarch64_jump_labels_keep_relocatable_immediates_through_wrappers() {
+    let source = include_str!("fixtures/linux_arm64/jump-labels.c");
+    for opt in ["-O0", "-O2"] {
+        let asm = assembly_with_flags(
+            "jump-label",
+            source,
+            "aarch64-linux",
+            &[opt, "-ffreestanding"],
+        );
+        for entry in ["toggle-4", "toggle", "toggle+1", "table+41"] {
+            assert_eq!(
+                asm.matches(&format!(".quad {entry} - .")).count(),
+                1,
+                "{asm}"
+            );
+        }
+        assert_eq!(
+            asm.matches(".long 1b - ., Lrnqcc_exit_").count(),
+            4,
+            "{asm}"
+        );
+        let exits: std::collections::HashSet<_> = asm
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Lrnqcc_exit_") && l.ends_with(':'))
+            .collect();
+        assert_eq!(exits.len(), 4, "{asm}");
+        if opt == "-O2" {
+            assert!(
+                !asm.contains("bl test_key") && !asm.contains("bl enabled"),
+                "{asm}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aarch64_rejects_nonconstant_asm_addresses_and_n_constraint_symbols() {
+    for (constraint, expression) in [
+        ("i", "p"),
+        ("i", "&keys[n]"),
+        ("i", "&n"),
+        ("i", "&tls"),
+        ("n", "&keys[1]"),
+    ] {
+        let source = format!(
+            r#"extern long keys[7]; extern _Thread_local int tls;
+            static inline void use(void *q) {{ asm(".quad %c0" :: "{constraint}"(q)); }}
+            void f(int n, void *p) {{ use({expression}); }}"#
+        );
+        let src = TempPath::new("asm-nonconstant", "c");
+        let asm = TempPath::new("asm-nonconstant", "s");
+        std::fs::write(src.path(), &source).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--target", "aarch64-linux", "-O2", "-S"])
+            .arg(src.path())
+            .arg("-o")
+            .arg(asm.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        let message = stderr(output);
+        assert!(
+            message.contains("asm immediate operand requires"),
+            "{source}: {message}"
+        );
+        assert_eq!(message.contains("ELF symbol"), constraint == "i");
+    }
+}
+
+#[test]
+fn enum_forward_result_and_signed_enum_fields_preserve_underlying_type() {
+    let src = r#"
+        enum merge probe(void);
+        enum merge { NONE, DONE };
+        enum merge probe(void) { return DONE; }
+        typedef enum { UNKNOWN = -1, MAIN } stage;
+        struct shader { stage cur:8, prev:8, next:8; };
+        int main(void) {
+            struct shader s = { MAIN, UNKNOWN, UNKNOWN };
+            return s.prev != UNKNOWN || s.next >= 0 || probe() != DONE;
+        }
+    "#;
+    assert_eq!(compile_and_run("enum-signed-field", src, &["-O2"]), Some(0));
+}
+
+#[test]
+fn repeated_static_key_has_a_distinct_patch_site_per_inline_call() {
+    let mut source = include_str!("fixtures/linux_arm64/jump-labels.c").to_owned();
+    source.push_str("int check_again(void) {return test_key(&toggle, 1);}\n");
+    let asm = assembly_with_flags("jump-label-twice", &source, "aarch64-linux", &["-O2"]);
+    assert_eq!(asm.matches(".quad toggle+1 - .").count(), 2, "{asm}");
+    assert!(!asm.contains("bl test_key"), "{asm}");
+}
+
+#[test]
+fn elf_default_visibility_and_explicit_exceptions() {
+    let source = r#"
+        __attribute__((visibility("default"))) int api(void);
+        __attribute__((visibility("protected"))) int prot(void) { return 0; }
+        extern int ext(void);
+        int api(void) { return ext(); }
+        __attribute__((weak)) int hook(void) { return 7; }
+        int impl(void) { return 1; }
+        long datum;
+    "#;
+    for target in ["aarch64-linux", "x86_64-linux"] {
+        let asm = assembly_with_flags("visibility", source, target, &["-fvisibility=hidden"]);
+        for name in ["impl", "hook", "datum"] {
+            assert!(asm.contains(&format!(".hidden {name}\n")), "{asm}");
+        }
+        assert!(asm.contains(".protected prot\n"), "{asm}");
+        assert!(
+            !asm.contains(".hidden api") && !asm.contains(".hidden ext"),
+            "{asm}"
+        );
+        let plain = assembly_with_flags(
+            "visibility",
+            source,
+            target,
+            &["-fvisibility=hidden", "-fvisibility=default"],
+        );
+        assert!(!plain.contains(".hidden impl"), "{plain}");
+    }
+}
+
+#[test]
+fn grouped_cleanup_and_unsized_compound_arrays() {
+    let src = r#"
+        static int values;
+        static void record(int *p) { values = values * 10 + *p; }
+        struct pair { int a,b; };
+        int main(void) {
+            { __attribute__((cleanup(record))) int a=1, b=2; }
+            struct pair p={1,2};
+            struct pair v[] = { p, ({ struct pair q={3,4}; q; }) };
+            if (sizeof(v)!=2*sizeof(p) || v[1].b != 4) return 1;
+            if (sizeof((int[]){[3]=5,6}) != 5*sizeof(int)) return 2;
+            return values != 21;
+        }
+    "#;
+    for flag in ["-O0", "-O2"] {
+        assert_eq!(compile_and_run("grouped-cleanup", src, &[flag]), Some(0));
+    }
+}
+
+#[test]
+fn single_register_asm_aggregates_copy_bits_and_evaluate_lvalues_once() {
+    let source = r#"
+        typedef union { unsigned value; struct { unsigned short lo, hi; }; } lock;
+        int main(void) {
+            lock values[3] = {{0x01020003}, {0x11223344}, {0x33445566}};
+            lock out;
+            int index = 1;
+        #if defined(__aarch64__)
+            asm volatile("add %w0, %w0, #1" : "+r"(values[index++]));
+            asm volatile("mov %w0, %w1" : "=&r"(out) : "r"(values[1]));
+        #else
+            asm volatile("addl $1, %0" : "+r"(values[index++]) : : "cc");
+            asm volatile("movl %1, %0" : "=&r"(out) : "r"(values[1]));
+        #endif
+            if (out.lo != 0x3345 || out.hi != 0x1122 || index != 2) return 1;
+            asm volatile("" : "=r"(out) : "0"(values[2]));
+            return out.value != 0x33445566 || values[0].value != 0x01020003;
+        }
+    "#;
+    for flag in ["-O0", "-O2"] {
+        assert_eq!(compile_and_run("asm-aggregate", source, &[flag]), Some(0));
+    }
+}
+
+#[test]
+fn bit_count_constants_match_the_target_argument_width() {
+    let source = r#"
+        _Static_assert(__builtin_clzl(1) == sizeof(long)*8-1, "long");
+        _Static_assert(__builtin_clzll(1) == 63, "long long");
+        _Static_assert(__builtin_ffs(0) == 0 && __builtin_ctz(12)==2, "counts");
+        _Static_assert(__builtin_clrsbl(-1) == sizeof(long)*8-1, "sign bits");
+        _Static_assert(__builtin_popcountl(~0UL) == sizeof(long)*8, "ones");
+        _Static_assert(__builtin_parityll(0x10000000003ULL) == 1, "parity");
+        enum { MASK = 14 };
+        int select_flag(int x) {
+            switch(x) { case 3 << __builtin_ctzl(MASK): return 1; }
+            return 0;
+        }
+        int main(void) { return !select_flag(6) || select_flag(3); }
+    "#;
+    for target in ["x86_64-linux", "i386-linux", "aarch64-linux"] {
+        let asm = assembly_with_flags("count-width", source, target, &["-O2"]);
+        assert!(asm.contains("select_flag"), "{asm}");
+    }
+}
+
+#[test]
+fn static_replacement_of_range_designators_zeroes_omitted_bytes() {
+    let source = r#"
+        static const char names[6][3] = {
+            [0 ... 5]="abc", [1]="", [3]="XY", [4]={'L'}
+        };
+        static struct pair { int x,y; } list[3] = {
+            [0 ... 2] = {3,4}, [1]={.y=6}, [2].x=1
+        };
+        int main(void) {
+            if (names[0][2]!='c' || names[3][2] || names[3][0]!='X' || names[5][1]!='b') return 1;
+            if (names[1][0] || names[1][1] || names[1][2] || names[4][1] || names[4][2]) return 2;
+            return list[0].y!=4 || list[1].x || list[1].y!=6 || list[2].x!=1 || list[2].y!=4;
+        }
+    "#;
+    assert_eq!(
+        compile_and_run("range-designator", source, &["-O2"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn gnu_alias_allowed_before_a_function_return_type() {
+    let source = r#"
+        static void copy(long x, long (*fn)(int)) { fn(x); }
+        extern __attribute__((alias("copy"))) void helper(long, long (*)(int));
+    "#;
+    let text = assembly_with_flags(
+        "alias-prefix",
+        source,
+        "aarch64-linux",
+        &["-O2", "-ffreestanding"],
+    );
+    assert!(
+        text.contains(".set helper, copy") && text.contains("\ncopy:\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn elf_visibility_does_not_import_unused_header_declarations() {
+    let source = r#"
+        #define INTERNAL __attribute__((visibility("hidden")))
+        INTERNAL extern int unused(void);
+        INTERNAL extern int referenced(void);
+        INTERNAL extern int table[];
+        INTERNAL extern int unneeded;
+        int *const first=&table[2];
+        int api(void) { return referenced(); }
+    "#;
+    for arch in ["x86_64-linux", "aarch64-linux"] {
+        let text = assembly_with_flags("hidden-imports", source, arch, &["-O2"]);
+        assert!(
+            !text.contains(".hidden unused") && !text.contains(".hidden unneeded"),
+            "{text}"
+        );
+        assert!(
+            text.contains(".hidden referenced") && text.contains(".hidden table"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn static_sizeof_call_result_does_not_evaluate_callee() {
+    let source = r#"
+        struct names { char system[65]; char machine[21]; };
+        extern struct names *get_names(void);
+        extern struct names *(*callback)(int);
+        struct ops { struct names (*lookup)(void); };
+        extern struct ops ops;
+        static const unsigned sizes[] = {
+            sizeof(get_names()->system) + sizeof(get_names()->machine),
+            sizeof(callback(1)->system),
+            sizeof((*callback)(3)->machine),
+            sizeof(ops.lookup().machine)
+        };
+        int main(void) {
+            return sizes[0] != 86 || sizes[1] != 65 || sizes[2] != 21 || sizes[3] != 21;
+        }
+    "#;
+    for flags in [&["-O0"][..], &["-O2"][..]] {
+        assert_eq!(compile_and_run("sizeof_calls", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn arm64_preserved_registers_cover_calls_and_spills() {
+    let source = r#"
+        extern unsigned adjust(unsigned);
+        unsigned through(unsigned x, unsigned y) {
+            unsigned a = y+1;
+            return adjust(x) + a;
+        }
+    "#;
+    let asm = assembly_with_flags("through", source, "aarch64-linux", &["-O2"]);
+    for insn in [
+        "stp x19, x30, [sp, #-16]!",
+        "bl adjust",
+        "ldp x19, x30, [sp], #16",
+    ] {
+        assert!(asm.contains(insn), "missing {insn} in {asm}");
+    }
+    let pressure = include_str!("fixtures/aarch64_linux_abi/rn.c");
+    let asm = assembly_with_flags("pressure", pressure, "aarch64-linux", &["-O2"]);
+    let body = asm
+        .split("rn_pressure:\n")
+        .nth(1)
+        .unwrap()
+        .split(".size")
+        .next()
+        .unwrap();
+    for pair in ["x19, x20", "x27, x28", "d8, d9", "d14, d15"] {
+        for op in ["stp", "ldp"] {
+            assert!(
+                body.contains(&format!("{op} {pair},")),
+                "missing {op} {pair} in {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vectorized_scalar_loops_have_overlap_guards_and_a_scalar_tail() {
+    let source = include_str!("fixtures/simd-loops.c");
+    for (arch, ops) in [
+        (
+            "aarch64-linux",
+            ["add v16.4s", "eor v16.16b", "fmul v16.4s", "fsub v16.2d"],
+        ),
+        (
+            "x86_64-linux",
+            [
+                "paddd %xmm15",
+                "pxor %xmm15",
+                "mulps %xmm15",
+                "subpd %xmm15",
+            ],
+        ),
+    ] {
+        let asm = assembly_with_flags("auto-vectorize", source, arch, &["-O2"]);
+        for op in ops {
+            assert!(asm.contains(op), "{arch} missing {op} in {asm}");
+        }
+        for flags in [
+            &["-O0"][..],
+            &["-O2", "-fno-tree-vectorize"],
+            &["-O2", "-ffreestanding"],
+        ] {
+            let scalar = assembly_with_flags("no-vectors", source, arch, flags);
+            assert!(
+                ops.iter().all(|op| !scalar.contains(op)),
+                "{arch} {flags:?} in {scalar}"
+            );
+        }
+        let excluded = assembly_with_flags(
+            "unsafe-loops",
+            r#"
+            void f(volatile unsigned *d, unsigned *x, unsigned *y, unsigned n) {
+                for (unsigned i=0; i<n; ++i) d[i] = x[i] + y[i];
+            }
+            void g(unsigned *d, unsigned *x, unsigned *y, unsigned n) {
+                for (unsigned i=0; i<n; ++i) d[i] = x[2*i] + y[i];
+            }
+        "#,
+            arch,
+            &["-O2"],
+        );
+        assert!(!excluded.contains(ops[0]), "{excluded}");
+    }
+}
+
+#[test]
+fn volatile_parameter_qualifiers_survive_typedefs_and_resolution() {
+    let src = TempPath::new("volatile-params", "c");
+    std::fs::write(
+        src.path(),
+        r#"
+        typedef volatile unsigned item;
+        typedef item *device;
+        void stores(device out, const volatile unsigned *in, int n) {
+            out[n] = in[n];
+        }
+        unsigned read_twice(volatile unsigned p[]) { return p[0] ^ p[0]; }
+        unsigned old(p) volatile unsigned *p; { return *p; }
+    "#,
+    )
+    .unwrap();
+    let output = Command::new(rnqcc())
+        .args(["--stage", "tacky", "--internal-cpp"])
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(output));
+    let ir = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(ir.matches("volatile: true").count(), 5, "{ir}");
+    let code = r#"
+        typedef volatile unsigned item;
+        void stores(item *out, unsigned *a, unsigned *b, unsigned n) {
+            for (unsigned i = 0; i < n; ++i) out[i] = a[i] + b[i];
+        }
+        void cast(unsigned *out, unsigned *a, unsigned *b, unsigned n) {
+            for (unsigned i = 0; i < n; ++i) ((volatile unsigned *)out)[i] = a[i] + b[i];
+        }
+    "#;
+    let asm = assembly_with_flags("volatile-params", code, "aarch64-linux", &["-O2"]);
+    assert!(!asm.contains("add v16.4s"), "{asm}");
+}
+
+#[test]
+fn arm_elf_undefined_weak_references_use_got_without_pic() {
+    let source = r#"
+        extern const unsigned table[] __attribute__((weak));
+        extern void hook(void) __attribute__((weak));
+        extern const unsigned ordinary[];
+        const unsigned *address(void) { return table; }
+        unsigned get(void) { return table[1] + ordinary[0]; }
+        int present(void) { return hook != (void *)0; }
+    "#;
+    let asm = assembly_with_flags(
+        "weak-got",
+        source,
+        "aarch64-linux",
+        &["-ffreestanding", "-O2", "-fno-PIE"],
+    );
+    for symbol in ["table", "hook"] {
+        assert!(asm.contains(&format!(":got:{symbol}")), "{asm}");
+        assert!(asm.contains(&format!(":got_lo12:{symbol}")), "{asm}");
+    }
+    assert!(!asm.contains(":got:ordinary"), "{asm}");
+    assert!(asm.contains(":lo12:ordinary"), "{asm}");
+}
+
+#[test]
+fn optimized_integer_counts_use_machine_instructions_and_preserve_zero_ffs() {
+    let source = r#"
+        int count(unsigned long v) {
+            return __builtin_ffsll(v) + __builtin_clzll(v) + __builtin_ctzll(v);
+        }
+        int main(void) {
+            volatile unsigned long x = 1;
+            for (int i = 0; i < 64; ++i) {
+                if (count(x) != 64 + i) return 1;
+                if (i < 32 && (__builtin_ctz((unsigned)x) != i ||
+                    __builtin_clz((unsigned)x) != 31 - i ||
+                    __builtin_ffs((int)x) != i + 1)) return 2;
+                x <<= 1;
+            }
+            if (__builtin_ffsll(x) != 0 || __builtin_ffs((int)x) != 0) return 3;
+            return 0;
+        }
+    "#;
+    assert_eq!(compile_and_run("runtime-counts", source, &["-O2"]), Some(0));
+    for (target, insns) in [
+        ("aarch64-linux", ["rbit", "clz"]),
+        ("x86_64-linux", ["bsfq", "bsrq"]),
+    ] {
+        let asm = assembly_with_flags("counts", source, target, &["-O2"]);
+        for op in insns {
+            assert!(asm.contains(op), "{asm}");
+        }
+    }
+}
+
+#[test]
+fn kernel_constant_checks_fold_after_specialization_and_table_evaluation() {
+    let source = r#"
+        extern void invalid(void);
+        static inline unsigned last(unsigned long x) { return 63 - __builtin_clzl(x); }
+        static inline unsigned field(unsigned short mask, unsigned value) {
+            if (!__builtin_constant_p(mask) || mask != 4) invalid();
+            if (last(32) >= 8) invalid();
+            return mask & value;
+        }
+        static const unsigned char sizes[] = {2,4,5,12};
+        static unsigned total(void) {
+            unsigned size = 1;
+            for (int i = 0; i < sizeof sizes; ++i) size += sizes[i];
+            return size;
+        }
+        struct entry { void *first, *last; };
+        static struct entry record;
+        struct header { unsigned char a:1, b:3, c:4; };
+        union storage { unsigned x; int y; };
+        int check(unsigned v) {
+            if ((char *)&record.last <= (char *)&record ||
+                (char *)&record.last >= (char *)(&record + 1)) invalid();
+            union storage u = { .x = 0 };
+            if (u.y) invalid();
+            if (*(unsigned char *)&(struct header){ .c=5, .b=3, .a=1 } != 87) invalid();
+            if (total() != 24) invalid();
+            unsigned long flags = 256 | (3 | (v ? 4 : 0) | 16 | 32 | 64) | (1UL<<33);
+            if (flags & (32768 | 65536)) invalid();
+            return field(65540U, v);
+        }
+        int main(void) { return check(7) != 4 || check(0) != 0; }
+    "#;
+    for target in ["aarch64-linux", "x86_64-linux"] {
+        for debug in ["-g0", "-g"] {
+            let asm = assembly_with_flags(
+                "layout-check",
+                source,
+                target,
+                &["-O2", debug, "-ffreestanding"],
+            );
+            assert!(
+                !asm.lines()
+                    .any(|l| l.split_whitespace().last() == Some("invalid")),
+                "{asm}"
+            );
+        }
+    }
+    assert_eq!(
+        compile_and_run("layout-run", source, &["-O2", "-ffreestanding"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn aggregate_forwarding_respects_pointer_writes_calls_and_volatile_reads() {
+    let source = r#"
+        union store { unsigned word; unsigned char bytes[4]; };
+        static volatile unsigned hits;
+        static const unsigned char data[3] = { 1, 2, 3 };
+        static unsigned total(void) {
+            unsigned n = 0;
+            for (int i = 0; i != 3; ++i) n += data[i];
+            ++hits;
+            return n;
+        }
+        void modify(unsigned char *p) { *p = 51; }
+        int check(unsigned index, unsigned char byte) {
+            union store u = { .word = 0x12345678 };
+            unsigned char *p = &u.bytes[index];
+            *p = byte;
+            if (u.bytes[1] != byte) return 1;
+            modify(p);
+            if (u.word != 0x12343378) return 2;
+            volatile unsigned char *q = &u.bytes[2];
+            *q = byte;
+            if (*q != byte || u.word != 0x12aa3378) return 3;
+            if (total() != 6 || hits != 1) return 4;
+            return 0;
+        }
+        int main(void) { return check(1, 0xaa); }
+    "#;
+    assert_eq!(compile_and_run("byte-alias", source, &["-O2"]), Some(0));
+}
+
+#[test]
+fn aarch64_packed_global_fields_use_byte_address_relocations() {
+    let asm = assembly_with_flags(
+        "packed-global",
+        r#"
+        struct __attribute__((packed)) reg {
+            char mark; short code; unsigned value; long full;
+        };
+        extern struct reg flags;
+        long field(void) { return flags.code + flags.value + flags.full; }
+        void change(int v) { flags.code = v; flags.value = v; flags.full = v; }
+    "#,
+        "aarch64-linux",
+        &["-O2"],
+    );
+    for offset in [1, 3, 7] {
+        assert!(
+            asm.matches(&format!("add x16, x16, :lo12:flags+{offset}"))
+                .count()
+                >= 2,
+            "{asm}"
+        );
+    }
+    assert!(!asm.contains("[x16, :lo12:flags+"), "{asm}");
+}
+
+#[test]
+fn ssa_propagates_constants_across_merges_and_loop_back_edges() {
+    let source = r#"
+        extern void mismatch(void);
+        int folded(int a, int b) {
+            unsigned x;
+            if (a) x = 5; else x = (unsigned char)261;
+            if (x != 5) x = 17;
+            if (b) x += 2; else x = 7;
+            if (x != 7) mismatch();
+            return x;
+        }
+        int loop(unsigned n) {
+            int x = 3, z = 1;
+            for (unsigned i = 0; i < n; i++) {
+                x *= 1;
+                if (x != 3) mismatch();
+                z = z * 2 + 1;
+            }
+            return z;
+        }
+        int main(void) {
+            return folded(1,2) != 7 || folded(0,0) != 7 || loop(5) != 63 || loop(0) != 1;
+        }
+    "#;
+    for target in ["x86_64-linux", "aarch64-linux"] {
+        let asm = assembly_with_flags("ssa-joins", source, target, &["-O2"]);
+        assert!(!asm.contains("mismatch"), "{asm}");
+    }
+    assert_eq!(compile_and_run("ssa-run", source, &["-O2"]), Some(0));
+}
+
+#[test]
+fn ssa_revisits_constants_when_a_second_edge_becomes_executable() {
+    let source = r#"
+        void update(int *p) { *p = 9; }
+        int sum(int n, int choose) {
+            int a = 0, b = 1, changes = 0, aliased = 3;
+            if (choose) update(&aliased);
+            for (int i = 0; i < n; ++i) {
+                int old = a;
+                a = b; b += old;
+                if (i == 2) ++changes;
+            }
+            return aliased + 10 * changes + 100 * a + 1000 * b;
+        }
+        int main(void) {
+            if (sum(0,1) != 1009 || sum(1,0) != 1103) return 1;
+            if (sum(4,0) != 5313 || sum(4,1) != 5319) return 2;
+            return 0;
+        }
+    "#;
+    assert_eq!(compile_and_run("ssa-varying", source, &["-O2"]), Some(0));
+}
+
+#[test]
+fn aarch64_jump_label_matrix_keeps_constant_sites_and_dynamic_fallback() {
+    let src = format!(
+        r#"{}
+        extern struct static_key hooks[13][5];
+        static inline _Bool get(struct static_key *key) {{ return test_key(key, 0); }}
+        static inline int hook(unsigned char pf, unsigned h, int arg) {{
+            if (__builtin_constant_p(pf) && __builtin_constant_p(h) && !get(&hooks[pf][h]))
+                return 1;
+            return arg;
+        }}
+        static inline int post(unsigned char pf, unsigned h, int arg) {{
+            return hook(pf, h, arg);
+        }}
+        extern int later(void);
+        int check_const(int arg) {{ return hook(2,3,later()) + post(2,2,arg); }}
+        int check_dyn(int arg, unsigned h) {{ return post(2,h,arg); }}
+    "#,
+        include_str!("fixtures/linux_arm64/jump-labels.c")
+    );
+    for debug in ["-g", "-g0"] {
+        let asm = assembly_with_flags(
+            "jump-matrix",
+            &src,
+            "aarch64-linux",
+            &["-O2", "-ffreestanding", debug],
+        );
+        assert_eq!(asm.matches(".quad hooks+104 - .").count(), 1, "{asm}");
+        assert_eq!(asm.matches(".quad hooks+96 - .").count(), 1, "{asm}");
+        assert_eq!(asm.matches(".quad hooks+").count(), 2, "{asm}");
+        assert!(asm.contains("bl later"), "{asm}");
+    }
+}
+
+#[test]
+fn elf_storage_respects_base_qualifiers_and_unwind_preferences() {
+    let source = r#"
+        typedef const unsigned word;
+        extern int f(void);
+        const struct driver { int (*probe)(void); int x; } entry[] = {{ f, 17 }};
+        const int answer = 42, other = 51;
+        word by_type = 12;
+        const int *ptr = &answer;
+        const int *ptrs[] = { &answer };
+        volatile const int device = 3;
+        const int placed __attribute__((section(".custom"))) = 42;
+        int foo(void) { ptr = &other; ptrs[0] = &other; return entry[0].probe(); }
+    "#;
+    for target in ["aarch64-linux", "x86_64-linux"] {
+        for opt in ["-O0", "-O2"] {
+            let asm = assembly_with_flags(
+                "readonly",
+                source,
+                target,
+                &[
+                    "-ffreestanding",
+                    "-fdata-sections",
+                    "-fno-unwind-tables",
+                    "-fno-asynchronous-unwind-tables",
+                    "-g",
+                    opt,
+                ],
+            );
+            for name in ["answer", "other", "entry", "by_type"] {
+                assert!(asm.contains(&format!(".rodata.{name},\"a\"")), "{asm}");
+            }
+            for name in ["ptr", "ptrs", "device"] {
+                assert!(asm.contains(&format!(".data.{name},\"aw\"")), "{asm}");
+            }
+            assert!(asm.contains(".section .custom,"), "{asm}");
+            assert!(asm.contains(".cfi_sections .debug_frame"), "{asm}");
+        }
+    }
+}
+
+#[test]
+fn uninitialized_diagnostics_follow_branches_back_edges_and_source_locations() {
+    let src = TempPath::new("uninitialized", "c");
+    let asm = TempPath::new("uninitialized", "s");
+    std::fs::write(
+        src.path(),
+        r#"#line 45 "branches.c"
+int bad(void) {
+    int missing;
+    return missing;
+}
+int branch(int yes) {
+    int x;
+    if (yes) x = 31;
+    return x;
+}
+int loop(int n) {
+    int y;
+    for (int i=0; i<n; ++i) y=i;
+    return y;
+}
+void fill(int *);
+int good(int choose, int n) {
+    int x, y, z;
+    if (choose) x = 4; else x = 11;
+    do y = 7; while(n-- > 0);
+    fill(&z);
+    if (0) { int unreachable; return unreachable; }
+    return x + y + z;
+}
+"#,
+    )
+    .unwrap();
+    for flags in [
+        &["-Wuninitialized"][..],
+        &["--internal-cpp", "-O2", "-Wall"][..],
+    ] {
+        let out = Command::new(rnqcc())
+            .args(flags)
+            .arg("-S")
+            .arg(src.path())
+            .arg("-o")
+            .arg(asm.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(out));
+        let message = stderr(out);
+        assert!(message.contains("branches.c:47:"), "{message}");
+        assert!(
+            message.contains("'missing' is used uninitialized in 'bad'"),
+            "{message}"
+        );
+        assert!(
+            message.contains("'x' may be used uninitialized in 'branch'"),
+            "{message}"
+        );
+        assert!(
+            message.contains("'y' may be used uninitialized in 'loop'"),
+            "{message}"
+        );
+        assert_eq!(message.matches("[-Wuninitialized]").count(), 3, "{message}");
+        let text = std::fs::read_to_string(asm.path()).unwrap();
+        assert!(
+            !text.contains(".loc ") && !text.contains(".debug_info"),
+            "{text}"
+        );
+    }
+    for (flags, success) in [
+        (&["-Werror", "-Wuninitialized"][..], false),
+        (&["-Werror", "-Wall", "-Wno-uninitialized"][..], true),
+        (&["-Werror"][..], true),
+    ] {
+        let out = Command::new(rnqcc())
+            .args(flags)
+            .arg("-fsyntax-only")
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{}", stderr(out));
+    }
+}
+
+#[test]
+fn stack_spills_from_nonoverlapping_groups_reuse_slots_across_calls() {
+    let mut source = String::from(
+        r#"
+        volatile unsigned hits;
+        unsigned barrier(unsigned x) { ++hits; return 3*x + 1; }
+        unsigned waves(const unsigned *p) { unsigned x = 11;
+    "#,
+    );
+    for group in 0..4 {
+        for j in 0..31 {
+            source += &format!("unsigned a{group}_{j} = p[{j}];\n");
+        }
+        source += "x = barrier(x);\n";
+        for j in 0..31 {
+            source += &format!("x += a{group}_{j};\n");
+        }
+    }
+    source += r#"
+        return x; }
+        int main(void) {
+            unsigned p[31], expected = 11;
+            for (int i = 0; i < 31; ++i) p[i] = i+1;
+            for (int i = 0; i < 4; ++i) expected = expected*3 + 1 + 496;
+            return waves(p) != expected || hits != 4;
+        }
+    "#;
+    assert_eq!(compile_and_run("spill-waves", &source, &["-O2"]), Some(0));
+    for (target, prefix, budget) in [
+        ("x86_64-linux", "subq $", 160),
+        ("aarch64-linux", "sub sp, sp, #", 208),
+    ] {
+        let asm = assembly_with_flags("spill-size", &source, target, &["-O2"]);
+        let frame: usize = asm
+            .split_once("waves:")
+            .unwrap()
+            .1
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(frame <= budget, "{target} wave frame is {frame} bytes");
+    }
+}
+
+#[test]
+fn optimized_call_graph_prunes_dead_cycles_and_keeps_indirect_roots() {
+    let source = r#"
+        extern int missing(int);
+        static int unused_a(int);
+        static int unused_b(int x){return x ? unused_a(x-1) : missing(1);}
+        static int unused_a(int x){return unused_b(x+1);}
+        static __attribute__((used)) int keep(int x) { return x * 2; }
+        static __attribute__((__noinline__)) int barrier(int x) { return x&511; }
+        static int leaf(int x) { return x + 1; }
+        static int mid(int x) { return leaf(x) *2; }
+        static int wrap(int x) { return mid(x)-2; }
+        int call(int x) {return barrier(wrap(x));}
+        static int address(int x) {return x+2;}
+        int (*table[])(int) = {address};
+        static int asm_only(int x) { return x - 3; }
+        asm(".pushsection .rodata\\n.quad asm_only\\n.popsection");
+    "#;
+    for (target, call) in [
+        ("aarch64-linux", "bl barrier"),
+        ("x86_64-linux", "call barrier"),
+    ] {
+        let asm = assembly_with_flags("private-chain", source, target, &["--internal-cpp", "-O2"]);
+        for name in ["unused_a", "unused_b", "missing", "leaf", "mid", "wrap"] {
+            assert!(!asm.contains(name), "{name} in {asm}");
+        }
+        for name in ["asm_only:", "address:", "keep:", "barrier:", call] {
+            assert!(asm.contains(name), "{name} missing in {asm}");
+        }
+    }
+}
+
+#[test]
+fn pointer_ranges_guard_cse_and_loop_hoisting() {
+    let src = r#"
+        int disjoint(int *p, int x) { int a = p[0]; p[1] = x; return a + p[0]; }
+        int overwrite(int *p, int x) { int a = p[0]; p[0] = x; return a + p[0]; }
+        int unknown(int *p, int *q, int x) { int a = *p; q[1] = x; return a + *p; }
+        int partial(int *p, unsigned x) {
+            int a = *p;
+            ((unsigned char *)p)[1] = x;
+            return a + *p;
+        }
+        int conditional(int *p, int *q, int other) {
+            if (other) p = q + 1;
+            int a = *p;
+            *q = 32;
+            return a + *p;
+        }
+        int repeat(volatile int *p) { return *p + *p; }
+        int stable_loop(int *p, int x) { while(x < *p) { p[1] = x; ++x; } return x; }
+        int mutable_loop(int *p, int *q, int x) { while(x < *p) { *q = x; ++x; } return x; }
+        int guarded(int *p, int x) { while (x && *p > x) ++x; return x; }
+        int main(void) {
+            int a[2] = {3, 8};
+            if (disjoint(a, 5) != 6 || a[1] != 5) return 1;
+            if (overwrite(a, 7) != 10) return 2;
+            if (unknown(a+1, a, 9) != 14) return 3;
+            if (partial(a, 1) != 270 || *a != 263) return 4;
+            if (conditional(a, a, 0) != 295 || *a != 32) return 5;
+            if (conditional(a, a, 1) != 18 || repeat(a) != 64) return 6;
+            if (stable_loop(a, 1) != 32 || a[1] != 31) return 7;
+            if (mutable_loop(a, a, 5) != 6 || a[0] != 5) return 8;
+            if (guarded(0, 0) != 0) return 9;
+            return 0;
+        }
+    "#;
+    let asm = assembly_with_flags(
+        "pointer-ranges",
+        src,
+        "aarch64-linux",
+        &["--internal-cpp", "-O2"],
+    );
+    let body = |name: &str| {
+        asm.split_once(&format!("\n{name}:\n"))
+            .unwrap()
+            .1
+            .split_once(".size")
+            .unwrap()
+            .0
+    };
+    assert_eq!(body("disjoint").matches("ldr w").count(), 1, "{asm}");
+    for name in ["overwrite", "unknown", "repeat"] {
+        assert_eq!(body(name).matches("ldr w").count(), 2, "{asm}");
+    }
+    for (name, stable) in [("stable_loop", true), ("mutable_loop", false)] {
+        let block = body(name);
+        assert_eq!(
+            block.find("ldr w").unwrap() < block.find("continue_loop").unwrap(),
+            stable,
+            "{block}"
+        );
+    }
+    assert_eq!(
+        compile_and_run("pointer-ranges-run", src, &["-O2"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn inline_pointer_cast_retains_unsigned_comparison_in_linux_error_test() {
+    // A null optional value is success. Losing the unsigned type in a copy
+    // used to fold the comparison to true and discard the registration call.
+    let src = r#"
+        static inline _Bool is_error(const void *p) {
+            return __builtin_expect(!!((unsigned long)p >= (unsigned long)-4095), 0);
+        }
+        volatile int count;
+        void register_slot(int *p) { count += *p; }
+        static void *option(int *p) {
+            if (1 || *p == 0) return (void *)0;
+            return p;
+        }
+        void *insert(int *p) {
+            void *slot = option(p);
+            if (is_error(slot)) goto out;
+            register_slot(p);
+        out:
+            return slot;
+        }
+        int main(void) {
+            int n = 42;
+            if (insert(&n) || count != 42) return 1;
+            if (is_error((void *)0) || is_error((void *)-4096L)) return 2;
+            if (!is_error((void *)-4095L) || !is_error((void *)-1L)) return 3;
+            if (is_error((void *)(1UL<<63))) return 4;
+            return 0;
+        }
+    "#;
+    for (target, call) in [
+        ("aarch64-linux", "bl register_slot"),
+        ("x86_64-linux", "call register_slot"),
+    ] {
+        let asm = assembly_with_flags(
+            "unsigned-pointer",
+            src,
+            target,
+            &["--internal-cpp", "-O2", "-g", "-ffreestanding"],
+        );
+        assert!(asm.contains(call), "{asm}");
+    }
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run("unsigned-pointer-run", src, &[opt]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn internal_cpp_caches_prescanned_arguments_and_rescans_at_call_site() {
+    let out = internal_cpp_output(
+        "prescan",
+        r#"#define USE(A) ((A)+(A))
+#define APPLY(A) USE(A)
+#define EMPTY
+#define MIX(x, ...) x __VA_OPT__(+ __VA_ARGS__)
+#define DOUBLE(...) (__VA_ARGS__) + (__VA_ARGS__)
+#define STR(A) #A
+#define LINE __LINE__
+#define HERE() \
+     LINE
+int once = APPLY(__COUNTER__);
+char *raw = STR(__COUNTER__);
+int twice = DOUBLE(__COUNTER__);
+int none = MIX(7, EMPTY);
+int line = HERE();
+int second = LINE;
+int continued = USE(
+#if 1
+  __LINE__
+#else
+  invalid
+#endif
+);
+char *operand = STR(\\sreg);
+"#,
+        &["-P"],
+    );
+    let compact: String = out.split_whitespace().collect();
+    assert_contains_in_order(
+        &compact,
+        &[
+            "intonce=((0)+(0));",
+            "char*raw=\"__COUNTER__\";",
+            "inttwice=(1)+(1);",
+            "intnone=7;",
+            "intline=14;",
+            "intsecond=15;",
+            "intcontinued=((18)+(18));",
+            r#"char*operand="\\sreg";"#,
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e}\n{out}"));
+}
+
+#[test]
+fn internal_cpp_reenters_active_header_after_macro_changes() {
+    let h = TempPath::new("recursive-pass", "h");
+    std::fs::write(
+        h.path(),
+        format!(
+            r#"
+#ifndef FIRST
+#define FIRST 1
+#include "{}"
+#else
+int nested = __INCLUDE_LEVEL__;
+#endif
+"#,
+            h.path().display()
+        ),
+    )
+    .unwrap();
+    let src = format!(
+        "#include \"{}\"\n#undef FIRST\n#include \"{}\"\n",
+        h.path().display(),
+        h.path().display()
+    );
+    let out = internal_cpp_output("recursive-inclusion", &src, &["-P"]);
+    assert_eq!(out.matches("int nested = 2;").count(), 2, "{out}");
+}
+
+#[test]
+fn internal_cpp_assembly_honors_headers_and_dependencies_without_external_cc() {
+    let dir = TempPath::new("asm-internal", "d");
+    std::fs::create_dir(dir.path()).unwrap();
+    std::fs::write(dir.path().join("value.h"), "#define OPERAND N\n").unwrap();
+    let source = "#ifndef __ASSEMBLER__\n#error missing __ASSEMBLER__\n#endif\n\
+        #include <value.h>\n.text\n.global start\nstart:\nmov x0, OPERAND\n\
+        msr vttbr_el2, xzr\nbti c\ndup v0.16B, w1\nret\n";
+    std::fs::write(dir.path().join("unit.S"), source).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(rnqcc())
+            .current_dir(dir.path())
+            .args([
+                "--cc",
+                "./no-such-compiler",
+                "--target",
+                "aarch64-linux",
+                "--internal-cpp",
+                "-nostdinc",
+                "-I.",
+                "-DN=42",
+                "-fintegrated-as",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let pre = run(&["-E", "-P", "unit.S"]);
+    assert!(pre.status.success(), "{}", stderr(pre));
+    assert!(stdout(pre).contains("mov x0, 42"));
+    let deps = run(&["-M", "-MT", "target", "unit.S"]);
+    assert!(deps.status.success(), "{}", stderr(deps));
+    let rule = stdout(deps);
+    assert!(
+        rule.starts_with("target: unit.S ") && rule.contains("value.h"),
+        "{rule}"
+    );
+    let obj = run(&[
+        "-Wp,-MMD,unit.d",
+        "-Wa,-march=armv8.5-a",
+        "-c",
+        "unit.S",
+        "-o",
+        "unit.o",
+    ]);
+    let deps = std::fs::read_to_string(dir.path().join("unit.d")).unwrap();
+    assert!(
+        deps.starts_with("unit.o: unit.S ") && deps.contains("value.h"),
+        "{deps}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("unit.S")).unwrap(),
+        source
+    );
+    // The base test suite can run on hosts without the optional LLVM library.
+    if !obj.status.success()
+        && String::from_utf8_lossy(&obj.stderr).contains("install shared LLVM 19+")
+    {
+        return;
+    }
+    assert!(obj.status.success(), "{}", stderr(obj));
+    let data = std::fs::read(dir.path().join("unit.o")).unwrap();
+    assert_eq!(&data[..4], b"\x7fELF");
+    assert!(data
+        .windows(12)
+        .any(|b| b == [0x40, 0x05, 0x80, 0xd2, 0x1f, 0x21, 0x1c, 0xd5, 0x5f, 0x24, 0x03, 0xd5]));
+}
+
+#[test]
+fn internal_cpp_handles_multiline_comments_inside_macros_and_header_probes() {
+    let src = r#"#define SUM(a,b) \
+ /* A multi-line
+    block comment. */ \
+ ((a)+(b))
+#if !__has_attribute(__error__) || __building_module(_Builtin_stddef)
+#error wrong attribute or modules
+#endif
+int x = SUM(3,4);
+int after = __LINE__;
+#define JOIN(a,b) a ## b
+#define APPLY1(x) JOIN(ADD, 2) (x)
+#define ADD2(x) x + 2
+int selected = JOIN(APPLY, 1) (7);
+"#;
+    let out = internal_cpp_output("multiline-comment", src, &["-P"]);
+    let text: String = out.split_whitespace().collect();
+    assert!(text.contains("intx=((3)+(4));"), "{out}");
+    assert!(text.contains("intafter=9;"), "{out}");
+    assert!(text.contains("intselected=7+2;"), "{out}");
+}
+
+#[test]
+fn internal_cpp_reports_selected_codegen_flags_and_remaps_paths() {
+    let src = r#"
+#if __PIC__ != 2 || __pic__ != 2 || __PIE__ != 2 || __pie__ != 2 || !__OPTIMIZE_SIZE__
+#error lost codegen flags
+#endif
+#if !__riscv_cmodel_medany || !__riscv_float_abi_soft || defined(__riscv_flen) || defined(__riscv_float_abi_double)
+#error incorrect ABI
+#endif
+#line 1 "/original/lib/file.h"
+const char *name = __FILE__;
+const char *base = __FILE_NAME__;
+"#;
+    let out = internal_cpp_output(
+        "codegen-flags",
+        src,
+        &[
+            "-P",
+            "--target",
+            "riscv64-linux",
+            "-Os",
+            "-fPIE",
+            "-mabi=lp64",
+            "-fmacro-prefix-map=/original=/new",
+        ],
+    );
+    assert!(
+        out.contains(r#""/new/lib/file.h""#) && out.contains(r#""file.h""#),
+        "{out}"
+    );
+    let src = "#if defined(__PIC__) || defined(__pie__)\n#error stale PIC\n#endif\nint flag;\n";
+    assert!(internal_cpp_output("no-pic", src, &["-fpic", "-fno-pic", "-P"]).contains("int flag;"));
+}
+
+#[test]
+fn char_signedness_matches_predefined_macro_and_c_evaluation() {
+    let src = r#"
+int main(void) {
+    char c = -1;
+    signed char s = -1;
+    unsigned char u = -1;
+#ifdef __CHAR_UNSIGNED__
+    return c != 255 || s >= 0 || u != 255 || (char)-1 != 255;
+#else
+    return c != -1 || s >= 0 || u != 255 || (char)-1 != -1;
+#endif
+}"#;
+    for flag in ["-funsigned-char", "-fsigned-char"] {
+        assert_eq!(
+            compile_and_run("char-flags", src, &["--internal-cpp", "-O2", flag]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn internal_cpp_x86_assembly_expands_immediates_and_skips_hash_comments() {
+    let out = internal_cpp_output(
+        "x86-immediates",
+        r##"
+#define SELECTOR 8
+#define LOAD(x) movl $x, %eax
+# this isn't a directive
+.text
+LOAD(SELECTOR) # don't expand the operand in a comment
+movl $SELECTOR, %edx
+.ascii "#literal"
+"##,
+        &["-P", "-x", "assembler-with-cpp", "--target", "x86_64-linux"],
+    );
+    assert!(
+        out.contains("movl $8, %eax") && out.contains("movl $8, %edx") && out.contains("#literal"),
+        "{out}"
+    );
+    let out = internal_cpp_output("c-dollar", "#define val 17\nint a$val;\n", &["-P"]);
+    assert!(out.contains("int a$val;"), "{out}");
+}
+
+#[test]
+fn internal_cpp_ilp32_headers_match_the_selected_data_model() {
+    let src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <limits.h>
+#include <inttypes.h>
+_Static_assert(sizeof(int64_t) == 8 && sizeof(int_fast64_t) == 8, "wide");
+_Static_assert(sizeof(intptr_t) == 4 && sizeof(size_t) == 4 && sizeof(ptrdiff_t) == 4, "word");
+_Static_assert(sizeof(INT64_C(1)) == 8 && sizeof(UINTMAX_C(1)) == 8, "literal");
+_Static_assert(sizeof(int_fast16_t) == sizeof(__INT_FAST16_TYPE__), "fast");
+_Static_assert(LONG_MAX == 2147483647 && ULONG_MAX == 4294967295U, "long");
+_Static_assert(INT64_MAX == 9223372036854775807LL && INT64_MIN == -INT64_MAX - 1, "limits");
+_Static_assert(INTPTR_MAX == 2147483647 && SIZE_MAX == 4294967295U, "pointer");
+_Static_assert(sizeof(PRId64) == 4 && sizeof(SCNxPTR) == 2, "format");
+int widths(void) { return CHAR_BIT; }
+"#;
+    for target in ["i386-linux", "i386-16-linux"] {
+        let asm = assembly_with_flags(
+            "ilp32-limits",
+            src,
+            target,
+            &["-nostdinc", "--internal-cpp"],
+        );
+        assert!(asm.contains("widths"), "{asm}");
+    }
+}
+
+#[test]
+fn internal_cpp_cross_sysroot_can_supply_limits_via_include_next() {
+    let root = TempPath::new("triplet-sysroot", "d");
+    std::fs::create_dir_all(root.path().join("include")).unwrap();
+    std::fs::write(
+        root.path().join("include/limits.h"),
+        "#define FROM_ROOT 1\n#include_next <limits.h>\n",
+    )
+    .unwrap();
+    let out = internal_cpp_output("cross-limits", "#include <limits.h>\n#if !FROM_ROOT || LONG_WIDTH != 32 || LONG_MAX != 2147483647\n#error wrong header\n#endif\nint ok;\n",
+        &["--target","i386-linux","--sysroot",root.path().to_str().unwrap()]);
+    assert!(out.contains("int ok;"), "{out}");
 }

@@ -1,0 +1,79 @@
+name: ARM64 Linux and compiler checks
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * *'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  distribution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 llvm-19 lld-19 \
+            python3-venv qemu-system-arm e2fsprogs flex bison libelf-dev libssl-dev bc cpio
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Build compiler
+        run: cargo build --release --locked
+      - name: Check native ELF and DWARF against Clang
+        run: |
+          python3 -m venv target/emulator
+          target/emulator/bin/pip install unicorn==2.1.4 pyelftools==0.33
+          target/emulator/bin/python scripts/native_elf_smoke.py --cc clang --rnqcc target/release/rnqcc
+      - name: Download and verify sources
+        run: |
+          mkdir -p target/distro
+          cd target/distro
+          curl -fLSs --retry 3 -O https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.1.tar.xz
+          curl -fLSs --retry 3 -O https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          curl -fLSs --retry 3 -O https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          curl -fLSs --retry 3 -O https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/compiler-rt-19.1.7.src.tar.xz
+          sha256sum --check <<'SUMS'
+          da1ed7d47c97ed72c9354091628740aa3c40a3c9cd7382871f3cedbd60588234  linux-6.6.1.tar.xz
+          a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz
+          b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  busybox-1.36.1.tar.bz2
+          c12b6e764202c615c1a3af9a13d477846878757ae0e29e5f8979215a6958fffc  compiler-rt-19.1.7.src.tar.xz
+          SUMS
+          for source in *.tar.*; do tar xf "$source"; done
+      - name: Compile kernel, musl and BusyBox and boot under QEMU
+        run: |
+          scripts/linux_arm64_distribution.sh target/distro 2>&1 | tee target/linux-build.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm64-build-log
+          path: target/linux-build.log
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Compare code size, execution time and checksums
+        run: python3 scripts/codegen_bench.py | tee target/codegen.txt
+      - name: Randomized runtime comparisons
+        run: |
+          for cc in gcc clang; do
+            seed=$((GITHUB_RUN_ID % 2147483647))
+            echo "seed=$seed reference=$cc"
+            python3 scripts/fuzz_smoke.py --rnqcc target/release/rnqcc --seed "$seed" \
+              --cc "$cc" --cases 250 --target x86_64-linux --target aarch64-linux \
+              --rnqcc-arg=--optimize --compare-runtime
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: codegen-comparison
+          path: target/codegen.txt

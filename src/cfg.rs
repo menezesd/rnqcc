@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 mod copy_prop;
 mod dead_store;
+pub(crate) mod uninitialized;
 
 pub use copy_prop::copy_propagation;
 pub use dead_store::dead_store_elimination;
@@ -35,7 +36,22 @@ pub struct Cfg {
 impl Cfg {
     #[must_use]
     pub fn build(instructions: Vec<TackyInstr>) -> Self {
-        let partitioned = partition_into_basic_blocks(instructions);
+        Self::build_with_preheader(instructions, false)
+    }
+
+    /// Give a loop at the start of the function a place for invariants.
+    /// Only the entry edge passes through the new block. All back edges
+    /// still target the original label and cannot re-execute its preheader.
+    pub(crate) fn build_with_preheader(instructions: Vec<TackyInstr>, split_entry: bool) -> Self {
+        let mut partitioned = partition_into_basic_blocks(instructions);
+        if split_entry
+            && matches!(
+                partitioned.first().and_then(|b| b.first()),
+                Some(TackyInstr::Label(_))
+            )
+        {
+            partitioned.insert(0, Vec::new());
+        }
         let mut blocks: Vec<BasicBlock> = partitioned
             .into_iter()
             .enumerate()

@@ -48,7 +48,7 @@ def main() -> None:
         # With the MMU off, unaligned vector accesses fault. AAPCS64 only
         # guarantees 8-byte alignment for the three-long struct fixture.
         run([*target, "-O2", "-ffreestanding", "-mstrict-align", "-c", str(FIXTURES / "host.c"), "-o", str(host)], args.timeout)
-        for flags in ([], ["--optimize"]):
+        for flags in ([], ["-O2"], ["-O2", "-g"]):
             run([str(compiler), "--target", "aarch64-linux", *flags, "-S",
                  str(FIXTURES / "rn.c"), "-o", str(asm)], args.timeout)
             run([*target, "-c", str(asm), "-o", str(rn)], args.timeout)
@@ -57,7 +57,7 @@ def main() -> None:
             run([args.qemu, "-machine", "virt", "-cpu", "cortex-a57", "-m", "128M", "-nographic",
                  "-semihosting-config", "enable=on,target=native", "-device",
                  f"loader,file={elf},cpu-num=0"], args.timeout)
-            print(f"AArch64 Linux ABI oracle passed ({'optimized' if flags else 'unoptimized'})")
+            print(f"AArch64 Linux ABI oracle passed ({' '.join(flags) or 'unoptimized'})")
 
 
 if __name__ == "__main__":

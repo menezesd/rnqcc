@@ -31,6 +31,8 @@ fn cse_copy_from_offset(instructions: Vec<TackyInstr>) -> Vec<TackyInstr> {
 
 fn flags_with_licm() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: false,
@@ -44,6 +46,8 @@ fn flags_with_licm() -> OptimizationFlags {
 
 fn flags_with_copy_propagation_and_licm() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: true,
@@ -57,6 +61,8 @@ fn flags_with_copy_propagation_and_licm() -> OptimizationFlags {
 
 fn flags_with_cse() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: false,
@@ -70,6 +76,8 @@ fn flags_with_cse() -> OptimizationFlags {
 
 fn flags_with_copy_propagation_and_cse() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: true,
@@ -83,6 +91,8 @@ fn flags_with_copy_propagation_and_cse() -> OptimizationFlags {
 
 fn flags_with_inlining() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: false,
@@ -96,6 +106,8 @@ fn flags_with_inlining() -> OptimizationFlags {
 
 fn flags_with_ipcp() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: false,
@@ -109,6 +121,8 @@ fn flags_with_ipcp() -> OptimizationFlags {
 
 fn flags_with_constant_folding() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: true,
         eliminate_unreachable_code: false,
         propagate_copies: false,
@@ -122,6 +136,8 @@ fn flags_with_constant_folding() -> OptimizationFlags {
 
 fn flags_with_unreachable_cleanup() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: true,
         propagate_copies: false,
@@ -135,6 +151,8 @@ fn flags_with_unreachable_cleanup() -> OptimizationFlags {
 
 fn flags_with_copy_folding_and_unreachable_cleanup() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: true,
         eliminate_unreachable_code: true,
         propagate_copies: true,
@@ -148,6 +166,8 @@ fn flags_with_copy_folding_and_unreachable_cleanup() -> OptimizationFlags {
 
 fn flags_with_copy_propagation_and_dead_store_elimination() -> OptimizationFlags {
     OptimizationFlags {
+        vectorize: false,
+        schedule: false,
         fold_constants: false,
         eliminate_unreachable_code: false,
         propagate_copies: true,
@@ -171,6 +191,7 @@ fn empty_function(body: Vec<TackyInstr>) -> TackyFunction {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     }
 }
@@ -198,7 +219,9 @@ fn program_with_functions(
         extern_vars: HashSet::new(),
         thread_local_vars: HashSet::new(),
         symbol_types: symbols,
+        object_types: Default::default(),
         symbol_alignments: IndexMap::new(),
+        short_vectors: IndexMap::new(),
         array_sizes: IndexMap::new(),
         struct_defs: IndexMap::new(),
         var_struct_tags: HashMap::new(),
@@ -1695,6 +1718,7 @@ fn optimizer_treats_function_parameters_as_potentially_aliased() {
             dst: v("tmp"),
         },
         TackyInstr::Store {
+            volatile: false,
             src: TackyVal::Constant(1),
             dst_ptr: v("p"),
         },
@@ -1829,6 +1853,7 @@ fn licm_does_not_hoist_copy_from_offset_across_unknown_store() {
         TackyInstr::Jump("loop".to_string()),
         TackyInstr::Label("loop".to_string()),
         TackyInstr::Store {
+            volatile: false,
             src: TackyVal::Constant(7),
             dst_ptr: v("p"),
         },
@@ -2338,10 +2363,12 @@ fn cse_does_not_reuse_expression_after_operand_redefinition() {
 fn cse_replaces_repeated_scalar_load_in_basic_block() {
     let mut func = empty_function(vec![
         TackyInstr::Load {
+            volatile: false,
             src_ptr: v("p"),
             dst: v("__rnqcc_tmp.0"),
         },
         TackyInstr::Load {
+            volatile: false,
             src_ptr: v("p"),
             dst: v("__rnqcc_tmp.1"),
         },
@@ -2456,6 +2483,7 @@ fn cse_does_not_reuse_copy_from_offset_after_aggregate_write() {
 #[test]
 fn cse_does_not_reuse_scalar_load_after_aliased_write() {
     let repeated = TackyInstr::Load {
+        volatile: false,
         src_ptr: v("p"),
         dst: v("__rnqcc_tmp.1"),
     };
@@ -2465,6 +2493,7 @@ fn cse_does_not_reuse_scalar_load_after_aliased_write() {
             dst: v("p"),
         },
         TackyInstr::Load {
+            volatile: false,
             src_ptr: v("p"),
             dst: v("__rnqcc_tmp.0"),
         },
@@ -2508,6 +2537,7 @@ fn inline_functions_expands_small_straight_line_callee() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let caller = TackyFunction {
@@ -2536,6 +2566,7 @@ fn inline_functions_expands_small_straight_line_callee() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let mut program = program_with_functions(
@@ -2583,6 +2614,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let caller = TackyFunction {
@@ -2611,6 +2643,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let mut program = program_with_functions(
@@ -2655,6 +2688,7 @@ fn inline_functions_leaves_self_call_unchanged() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let mut program = program_with_functions(vec![recursive], int_types(&["__rnqcc_tmp.0"]));
@@ -2689,6 +2723,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let caller = TackyFunction {
@@ -2717,6 +2752,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let mut program = program_with_functions(
@@ -2748,6 +2784,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let caller = TackyFunction {
@@ -2789,6 +2826,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
         struct_param_groups: Vec::new(),
         hfa_param_groups: Vec::new(),
         return_hfa: None,
+        variadic: false,
         hidden_return: false,
     };
     let mut program = program_with_functions(

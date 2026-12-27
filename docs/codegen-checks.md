@@ -4,6 +4,10 @@ These results come from an Apple Silicon macOS development machine. The project
 builds used successive rnqcc builds while reducing compatibility failures.
 All third-party sources and generated binaries stayed outside the repository.
 
+The [direct ARM64 distribution build](roadmap.md#arm64-linux-in-qemu) uses
+fresh Linux, musl and BusyBox trees. The reference-build experiments below
+are still useful for isolating individual kernel objects.
+
 ## Integer loop
 
 Save the earlier release executable before rebuilding rnqcc, then run
@@ -169,9 +173,21 @@ QEMU harness ran the kernel's sort, list_sort and bsearch against 257
 entries, including stable ordering for duplicate list keys. The other
 eleven files are compile-only checks.
 
-With the full defconfig headers, fs/read_write.c also assembled
-in a separate probe. Static keys in this configuration still
-require symbol-plus-offset immediates in the arm64 jump table.
+The ARM64 Linux backend accepts ELF symbols and constant byte offsets in
+GNU `i` operands, including static keys passed through inline wrappers.
+`%c0` and `%c[name]` emit the symbol and signed addend. Register-dependent
+offsets, stack addresses, TLS addresses and symbol operands for `n` are
+diagnosed. To verify `R_AARCH64_PREL32` and `R_AARCH64_PREL64` relocations
+at both optimization levels, run
+
+```sh
+python3 scripts/aarch64_jump_labels.py
+```
+
+Add `--kernel /path/to/linux-6.6.1` to inspect the self-test object from
+the distribution fixture. That fixture enables static keys, kernel warnings
+and symbol names. Both packaged QEMU boots require a successful
+`jump_label_test` initcall with `panic_on_warn=1`.
 
 #### Minimal kernel boot
 
@@ -379,9 +395,11 @@ boot code. Clang preprocesses each file and assembles rnqcc output.
 Kbuild still supplies host tools, linker scripts, assembly objects and
 the 20 separate `-m16` real-mode setup C objects. The kernel uses
 `-mcmodel=kernel` and the vDSO and decompressor use the small code model.
-On x86-64 Linux, `-ffreestanding` assumes that variadic functions in
-other translation units use rnqcc's stack-based argument layout. Build
-both ends of those calls with the same compiler.
+On x86-64 Linux, hosted and freestanding calls use the same SysV variadic
+layout. Rebuild all objects that exchange variadic arguments or `va_list`
+when upgrading from the private stack layout. The Linux kernel code model
+and `-mgeneral-regs-only` suppress variadic XMM saves. See the
+[variadic interoperability checks](roadmap.md#reproducing-the-x86-64-variadic-checks).
 
 The last command builds an rnqcc PID 1, packs a fresh initramfs and
 boots the supplied image under QEMU. In the tested build, all 597

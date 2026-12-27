@@ -3,6 +3,7 @@ use crate::cfg::{Cfg, NodeId};
 use crate::types::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::alias::{Access, PointsTo};
 use super::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 
 // ============================================================
@@ -32,8 +33,10 @@ pub(super) fn loop_invariant_code_motion(
         return false;
     }
 
-    let loops = find_loops(cfg);
+    let origins = PointsTo::new(cfg, types, aliased_vars, static_vars);
+    let loops = find_loops(cfg, &origins, aliased_vars, static_vars);
     let mut licm = Licm {
+        origins,
         def_sites: collect_def_sites(cfg),
         types,
         aliased_vars,
@@ -235,7 +238,8 @@ struct Loop {
     /// The only way into the loop; ends by falling or jumping into the header.
     preheader: usize,
     blocks: BitSet,
-    writes_memory: bool,
+    /// None means an unknown write, synchronization or control barrier.
+    writes: Option<Vec<Access>>,
 }
 
 impl Loop {
@@ -245,7 +249,12 @@ impl Loop {
 }
 
 /// Hoistable loops from smallest to largest.
-fn find_loops(cfg: &Cfg) -> Vec<Loop> {
+fn find_loops(
+    cfg: &Cfg,
+    origins: &PointsTo<'_>,
+    aliased: &HashSet<String>,
+    statics: &HashSet<String>,
+) -> Vec<Loop> {
     let dominators = Dominators::new(cfg);
     let mut loops = Vec::new();
     for block in &cfg.blocks {
@@ -270,17 +279,40 @@ fn find_loops(cfg: &Cfg) -> Vec<Loop> {
         // iterations that never reached that block.  Only the header can
         // dominate the whole loop, so it is the only block hoisted from.
         let mut header_dominates = true;
-        let mut writes_memory = false;
+        let mut writes = Some(Vec::new());
         blocks.for_each(|id| {
             let id = id as usize;
             header_dominates &= dominators.dominates(header, id);
-            writes_memory |= cfg.blocks[id].instructions.iter().any(is_memory_write);
+            if let Some(regions) = &mut writes {
+                for instr in &cfg.blocks[id].instructions {
+                    if is_memory_write(instr) {
+                        if regions.len() < 64 {
+                            if let Some(range) = origins.write(instr) {
+                                regions.push(range);
+                                continue;
+                            }
+                        }
+                        writes = None;
+                        break;
+                    }
+                    // Explicit assignments to escaped variables (including
+                    // globals) can be visible through any unknown pointer.
+                    let mut escapes = false;
+                    for_each_instr_defined_var(instr, |name| {
+                        escapes |= aliased.contains(name) || statics.contains(name);
+                    });
+                    if escapes {
+                        writes = None;
+                        break;
+                    }
+                }
+            }
         });
         header_dominates.then_some(Loop {
             header,
             preheader,
             blocks,
-            writes_memory,
+            writes,
         })
     });
     hoistable.collect()
@@ -303,6 +335,7 @@ fn collect_def_sites(cfg: &Cfg) -> HashMap<String, Vec<usize>> {
 }
 
 struct Licm<'a> {
+    origins: PointsTo<'a>,
     def_sites: HashMap<String, Vec<usize>>,
     types: &'a indexmap::IndexMap<String, CType>,
     aliased_vars: &'a HashSet<String>,
@@ -354,6 +387,39 @@ impl Licm<'_> {
         self.aliased_vars.contains(name) || self.static_vars.contains(name)
     }
 
+    fn stable_read(&self, instr: &TackyInstr, dst: &str, target: &Loop) -> bool {
+        if !matches!(
+            instr,
+            TackyInstr::Load { .. } | TackyInstr::CopyFromOffset { .. }
+        ) {
+            return true;
+        }
+        let Some(writes) = &target.writes else {
+            return false;
+        };
+        if writes.is_empty() {
+            return true;
+        }
+        let Some(&ty) = self.types.get(dst) else {
+            return false;
+        };
+        let range = match instr {
+            TackyInstr::Load {
+                src_ptr: TackyVal::Var(p),
+                ..
+            } => self.origins.indirect(p, ty),
+            TackyInstr::CopyFromOffset {
+                src_name, offset, ..
+            } => Access::object(src_name, *offset, ty),
+            _ => None,
+        };
+        range.is_some_and(|read| {
+            writes
+                .iter()
+                .all(|w| !read.may_overlap(w, self.static_vars))
+        })
+    }
+
     /// The temporary `instr` defines, if it computes the same value on every
     /// iteration of `target`.
     fn invariant_dst<'i>(&self, instr: &'i TackyInstr, target: &Loop) -> Option<&'i str> {
@@ -366,7 +432,7 @@ impl Licm<'_> {
                 self.types.get(dst),
                 Some(CType::Struct | CType::Void | CType::LongDouble)
             )
-            || (target.writes_memory && matches!(instr, TackyInstr::CopyFromOffset { .. }))
+            || !self.stable_read(instr, dst, target)
             || self.defs_in_loop(dst, target) != 1
         {
             return None;
@@ -631,6 +697,11 @@ fn licm_candidate_dst(instr: &TackyInstr) -> Option<&str> {
         | TackyInstr::FrameAddress {
             dst: TackyVal::Var(name),
         }
+        | TackyInstr::Load {
+            dst: TackyVal::Var(name),
+            volatile: false,
+            ..
+        }
         | TackyInstr::LoadLabelAddress(_, TackyVal::Var(name))
         | TackyInstr::CopyFromOffset {
             dst: TackyVal::Var(name),
@@ -660,6 +731,9 @@ fn is_pure_licm_instr(instr: &TackyInstr) -> bool {
         | TackyInstr::GetAddress { .. }
         | TackyInstr::LoadLabelAddress(..)
         | TackyInstr::FrameAddress { .. }
+        | TackyInstr::Load {
+            volatile: false, ..
+        }
         | TackyInstr::CopyFromOffset { .. }
         | TackyInstr::AddPtr { .. } => true,
         TackyInstr::Binary { op, .. } => !matches!(op, TackyBinaryOp::Div | TackyBinaryOp::Mod),
@@ -673,6 +747,7 @@ fn is_memory_write(instr: &TackyInstr) -> bool {
         TackyInstr::FunCall { .. }
             | TackyInstr::InlineAsm(_)
             | TackyInstr::Store { .. }
+            | TackyInstr::Load { volatile: true, .. }
             | TackyInstr::CopyToOffset { .. }
             | TackyInstr::CopyStruct { .. }
             | TackyInstr::AtomicFence

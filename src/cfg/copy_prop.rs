@@ -150,8 +150,10 @@ impl<'a> CopyTable<'a> {
                     TackyVal::Var(src_name) => {
                         let st = self.type_of(src_name);
                         let dt = self.type_of(dst_name);
+                        // A typed use can depend on the conversion even
+                        // when the two operands have the same width.
                         let same_type = st == dt
-                            || (st.is_signed() == dt.is_signed() && st.size() == dt.size());
+                            || (st.is_char() && dt.is_char() && st.is_signed() == dt.is_signed());
                         same_type.then(|| CopySrc::Var(self.intern_var(src_name)))
                     }
                     TackyVal::Constant(c) => Some(CopySrc::Constant(*c)),
@@ -612,15 +614,25 @@ fn rewrite_instruction(
             src: replace_operand_typed(src, reaching, types),
             dst: dst.clone(),
         }),
-        TackyInstr::Store { src, dst_ptr } => {
+        TackyInstr::Store {
+            volatile,
+            src,
+            dst_ptr,
+        } => {
             // Replace Store src, but only with constants if the type is preserved
             let new_src = replace_operand_typed(src, reaching, types);
             Some(TackyInstr::Store {
+                volatile: *volatile,
                 src: new_src,
                 dst_ptr: replace_operand(dst_ptr, reaching),
             })
         }
-        TackyInstr::Load { src_ptr, dst } => Some(TackyInstr::Load {
+        TackyInstr::Load {
+            volatile,
+            src_ptr,
+            dst,
+        } => Some(TackyInstr::Load {
+            volatile: *volatile,
             src_ptr: replace_operand(src_ptr, reaching),
             dst: dst.clone(),
         }),

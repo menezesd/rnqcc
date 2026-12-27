@@ -234,6 +234,10 @@ pub fn copy_output(src: &str, dst: &str) -> Result<(), String> {
 }
 
 pub fn write_text_output(path: &str, contents: &str) -> Result<(), String> {
+    write_output_bytes(path, contents.as_bytes())
+}
+
+fn write_output_bytes(path: &str, contents: &[u8]) -> Result<(), String> {
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if !metadata.file_type().is_file() {
             return std::fs::write(path, contents)
@@ -602,6 +606,7 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
     let mut normalized = Vec::new();
     match text {
         "-Wall" => normalized.push(OsString::from("--Wall")),
+        "-Wuninitialized" | "-Wno-uninitialized" => normalized.push(OsString::from(format!("-{text}"))),
         "-Werror" => normalized.push(OsString::from("--Werror")),
         "-Wno-error" => normalized.push(OsString::from("--Wno-error")),
         "-Wcompare-distinct-pointer-types" => {
@@ -631,9 +636,10 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
             normalized.push(OsString::from("--optimize"));
         }
         "-O0" => {}
-        // All debug-info spellings (-ggdb, -gdwarf-4, -gline-tables-only, ...):
-        // rnqcc emits no debug info, so they are accepted and ignored.
-        _ if text == "-g" || (text.starts_with("-g") && !text.starts_with("-gcc")) => {}
+        _ if text.starts_with("-g") && !text.starts_with("-gcc") => {
+            let enabled = !matches!(text, "-g0" | "-ggdb0");
+            normalized.push(OsString::from(format!("--debug-info={enabled}")));
+        }
         // `-usym` forces `sym` to be undefined for the linker (`-u sym` below).
         _ if text.starts_with("-u") && text.len() > 2 && !text.starts_with("-undef") => {
             normalized.push(OsString::from("--linker-arg"));
@@ -730,6 +736,15 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
                         normalized.push(OsString::from("--MF"));
                         normalized.push(OsString::from(parts[index + 1]));
                         index += 1;
+                    }
+                    "-MF" | "-MT" | "-MQ" | "-D" | "-U" | "-I" | "-isystem" | "-iquote"
+                    | "-imacros" | "-include" if index + 1 < parts.len() => {
+                        normalized.extend(normalize_driver_arg_text(part));
+                        normalized.push(OsString::from(parts[index+1]));
+                        index += 1;
+                    }
+                    "-MP" | "-MG" | "-M" | "-MM" | "-nostdinc" | "-H" => {
+                        normalized.extend(normalize_driver_arg_text(part));
                     }
                     _ if part.starts_with("-D")
                         || part.starts_with("-U")
@@ -1104,17 +1119,11 @@ where
             continue;
         }
 
-        if let Some(rest) = text.strip_prefix("-Wp,") {
-            for part in rest.split(',').filter(|part| !part.is_empty()) {
-                normalized.extend(normalize_driver_arg_text(part));
-            }
+        let normalized_arg = normalize_driver_arg_text(text);
+        if normalized_arg.len() == 1 && normalized_arg[0] == arg {
+            normalized.push(arg);
         } else {
-            let normalized_arg = normalize_driver_arg_text(text);
-            if normalized_arg.len() == 1 && normalized_arg[0] == arg {
-                normalized.push(arg);
-            } else {
-                normalized.extend(normalized_arg);
-            }
+            normalized.extend(normalized_arg);
         }
         index += 1;
     }
@@ -1182,6 +1191,7 @@ pub use preprocess_driver::*;
 pub struct CompileInvocation<'a> {
     stage: &'a Stage,
     preprocessed_src: &'a str,
+    origin: &'a str,
     target: &'a Target,
     opt_flags: &'a optimize::OptimizationFlags,
     no_coalescing: bool,
@@ -1192,7 +1202,18 @@ pub struct CompileInvocation<'a> {
     freestanding: bool,
     general_regs_only: bool,
     kernel_code_model: bool,
+    regparm: u8,
+    integrated_as: bool,
+    assembler_arch: Option<&'a str>,
+    visibility: ElfVisibility,
+    function_sections: bool,
+    data_sections: bool,
+    native_elf: bool,
+    pic: bool,
+    no_jump_tables: bool,
+    no_unwind_tables: bool,
     short_wchar: bool,
+    unsigned_char: Option<bool>,
     keep_temps: bool,
     cleanup_preprocessed: bool,
     dumps: compile::DumpOptions,
@@ -1221,9 +1242,13 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
         cleanup_preprocessed: invocation.cleanup_preprocessed || packed_copy,
         ..invocation
     };
-    let compile_outcome = compile::compile(
+    let object = (*invocation.stage == Stage::Object && invocation.integrated_as)
+        .then(|| temp_path_for(&source, 0, "o"))
+        .transpose()?;
+    let compile_outcome = compile::compile_source(
         invocation.stage,
         invocation.preprocessed_src,
+        invocation.origin,
         compile::CompileOptions {
             target: invocation.target,
             opt_flags: invocation.opt_flags,
@@ -1237,13 +1262,31 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
                 general_regs_only: invocation.general_regs_only,
                 kernel_code_model: invocation.kernel_code_model,
                 short_wchar: invocation.short_wchar,
+                unsigned_char: invocation.unsigned_char,
+                regparm: invocation.regparm,
+                pic: invocation.pic,
+                native_elf: invocation.native_elf,
+                visibility: invocation.visibility,
+                function_sections: invocation.function_sections,
+                data_sections: invocation.data_sections,
+                no_jump_tables: invocation.no_jump_tables,
+                no_unwind_tables: invocation.no_unwind_tables,
             },
             dumps: invocation.dumps,
             warnings: invocation.warnings,
         },
+        object.as_deref(),
+        invocation.assembler_arch,
     );
     if invocation.cleanup_preprocessed && !invocation.keep_temps {
         let _ = std::fs::remove_file(invocation.preprocessed_src);
+    }
+    if let Some(object) = object {
+        if let Err(err) = compile_outcome {
+            cleanup_generated_artifact(&object, true, false);
+            return Err(err);
+        }
+        return Ok(object);
     }
     compile_outcome?;
     Ok(replace_extension(invocation.preprocessed_src, "s"))
@@ -1289,6 +1332,46 @@ pub fn external_cpp_target_macro_args(target: &Target) -> Vec<OsString> {
     )));
 
     match target.arch {
+        Arch::I386 | Arch::Code16 => {
+            args.extend(
+                [
+                    "-U__LP64__",
+                    "-U_LP64",
+                    "-U__SIZEOF_INT128__",
+                    "-D__i386__=1",
+                    "-D__ILP32__=1",
+                    "-D_ILP32=1",
+                ]
+                .map(OsString::from),
+            );
+            for (name, value) in preprocess_driver::ilp32_macros() {
+                args.push(OsString::from(format!("-U{name}")));
+                args.push(OsString::from(format!("-D{name}={value}")));
+            }
+            for name in ["INT64", "INTMAX"] {
+                for (prefix, suffix) in [("", "LL"), ("U", "ULL")] {
+                    let macro_name = format!("__{prefix}{name}_C");
+                    args.push(OsString::from(format!("-U{macro_name}")));
+                    args.push(OsString::from(format!("-D{macro_name}(c)=c ## {suffix}")));
+                }
+            }
+        }
+        Arch::Riscv64 => {
+            args.extend(
+                [
+                    "-D__riscv=1",
+                    "-D__CHAR_UNSIGNED__=1",
+                    "-D__riscv_xlen=64",
+                    "-D__riscv_float_abi_double=1",
+                    "-D__riscv_flen=64",
+                    "-D__riscv_mul=1",
+                    "-D__riscv_div=1",
+                    "-D__riscv_atomic=1",
+                    "-D__riscv_compressed=1",
+                ]
+                .map(OsString::from),
+            );
+        }
         Arch::X86_64 => {
             args.push(OsString::from("-D__x86_64__=1"));
             args.push(OsString::from("-D__amd64__=1"));
@@ -1397,6 +1480,7 @@ pub struct DriverOptions<'a> {
     permissive: bool,
     keep_temps: bool,
     internal_cpp: bool,
+    native_elf: bool,
     include_paths: IncludePaths,
     macro_includes: Vec<PathBuf>,
     forced_includes: Vec<PathBuf>,
@@ -1449,6 +1533,14 @@ fn ordered_cli_macros(matches: &clap::ArgMatches) -> Vec<preprocess_driver::CliM
 
 /// Whether `extern inline`/`inline` follow GNU89 rules: C90 modes, or an
 /// explicit `-fgnu89-inline` (the last of it and `-fno-gnu89-inline` wins).
+fn vectorization_flag(args: &[OsString]) -> Option<bool> {
+    args.iter().rev().find_map(|arg| match arg.to_str()? {
+        "-ftree-vectorize" | "-ftree-loop-vectorize" | "-fvectorize" => Some(true),
+        "-fno-tree-vectorize" | "-fno-tree-loop-vectorize" | "-fno-vectorize" => Some(false),
+        _ => None,
+    })
+}
+
 fn gnu89_inline_semantics(preprocessor_args: &[OsString]) -> bool {
     let mut gnu89 = false;
     for arg in preprocessor_args.iter().filter_map(|arg| arg.to_str()) {
@@ -1682,8 +1774,50 @@ pub fn write_dependency_side_effect(
     }
 }
 
+fn pic_flag(s: &str) -> Option<bool> {
+    match s {
+        "-fPIC" | "-fpic" | "-fPIE" | "-fpie" => Some(true),
+        "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" => Some(false),
+        _ => None,
+    }
+}
+
+fn integrated_assembly(
+    target: Target,
+    path: &str,
+    output: &str,
+    flags: &[OsString],
+    march: Option<&str>,
+) -> Result<(), String> {
+    let source = if path == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("reading assembly: {err}"))?;
+        bytes
+    } else {
+        std::fs::read(path).map_err(|err| format!("could not read {path}: {err}"))?
+    };
+    let opts = compile::CompatibilityOptions {
+        general_regs_only: flags
+            .iter()
+            .any(|s| s == "-mgeneral-regs-only" || s == "-mabi=lp64"),
+        ..Default::default()
+    };
+    let object = rnqcc::backend::llvm::Machine::new(target, opts)?.assemble_for(&source, march)?;
+    if output == "-" {
+        std::io::stdout()
+            .write_all(&object)
+            .map_err(|e| e.to_string())
+    } else {
+        write_output_bytes(output, &object)
+    }
+}
+
 pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     let DriverOptions {
+        native_elf,
         target,
         debug,
         stage,
@@ -1720,14 +1854,19 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         .iter()
         .map(|src| input_kind(src, language))
         .collect::<Result<_, _>>()?;
-    let single_c_input = input_kinds
+    let asm_cpp = |src: &str| {
+        language == Some("assembler-with-cpp")
+            || (matches!(language, None | Some("none")) && extension(src) == "S")
+    };
+    let single_source = sources
         .iter()
-        .filter(|kind| is_compilable_c_input(**kind))
+        .zip(&input_kinds)
+        .filter(|(src, kind)| is_compilable_c_input(**kind) || asm_cpp(src))
         .count()
         == 1;
 
     for (src, kind) in sources.iter().zip(input_kinds.iter().copied()) {
-        if dependency_options.emit && !is_compilable_c_input(kind) {
+        if dependency_options.emit && !is_compilable_c_input(kind) && !asm_cpp(src) {
             return Err(format!(
                 "dependency generation is only supported for C inputs: {}",
                 src
@@ -1764,7 +1903,60 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         return Err(format!("-o with {} requires exactly one input file", mode));
     }
 
-    if matches!(stage, Stage::Object | Stage::Executable) && !can_assemble_on_host(&target) {
+    if native_elf
+        && (stage != Stage::Object
+            || target.os != TargetOs::Linux
+            || input_kinds.contains(&InputKind::Assembly))
+    {
+        return Err("--native-elf requires -c and Linux C inputs".into());
+    }
+    let enabled_flag = |on: &str, off: &str| {
+        extra_preprocessor_args
+            .iter()
+            .rev()
+            .filter_map(|s| s.to_str())
+            .find(|s| *s == on || *s == off)
+            == Some(on)
+    };
+    let visibility = extra_preprocessor_args
+        .iter()
+        .rev()
+        .filter_map(|s| s.to_str())
+        .find_map(|s| s.strip_prefix("-fvisibility="))
+        .map(|s| ElfVisibility::parse(s).ok_or_else(|| format!("unsupported visibility '{s}'")))
+        .transpose()?
+        .unwrap_or_default();
+    let integrated_as = native_elf
+        || target.arch.uses_llvm()
+        || (target.os == TargetOs::Linux
+            && extra_preprocessor_args
+                .iter()
+                .rev()
+                .filter_map(|a| a.to_str())
+                .find(|a| matches!(*a, "-fintegrated-as" | "-fno-integrated-as"))
+                == Some("-fintegrated-as"));
+    let assembler_arch = if target.arch == Arch::AArch64 {
+        assembler_args
+            .iter()
+            .rev()
+            .chain(extra_preprocessor_args.iter().rev())
+            .find_map(|a| a.to_str()?.strip_prefix("-march="))
+    } else {
+        None
+    };
+    if integrated_as
+        && stage == Stage::Object
+        && assembler_args.iter().any(|a| {
+            a.to_str().and_then(pic_flag).is_none()
+                && !(assembler_arch.is_some() && a.to_string_lossy().starts_with("-march="))
+        })
+    {
+        return Err("the integrated assembler does not take external -Wa options".into());
+    }
+    if matches!(stage, Stage::Object | Stage::Executable)
+        && !can_assemble_on_host(&target)
+        && !(stage == Stage::Object && integrated_as)
+    {
         return Err(format!(
             "cannot assemble or link target {} with the host compiler driver; use -S to emit assembly",
             target.triple_name()
@@ -1805,7 +1997,13 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
     };
     for (index, src) in sources.iter().enumerate() {
         let kind = input_kinds[index];
-        if is_linker_input(kind) {
+        let preprocess_asm = kind == InputKind::Assembly
+            && asm_cpp(src)
+            && (internal_cpp
+                || integrated_as
+                || dependency_options.emit
+                || matches!(stage, Stage::Preprocess | Stage::Assembly));
+        if is_linker_input(kind) && !preprocess_asm {
             match stage {
                 Stage::Executable => {
                     compiled.push(DriverArtifact {
@@ -1842,7 +2040,11 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         let preprocessed_name = match preprocess(PreprocessInvocation {
             src,
             index,
-            language,
+            language: if preprocess_asm {
+                Some("assembler-with-cpp")
+            } else {
+                language
+            },
             keep_temps,
             cc,
             internal_cpp,
@@ -1855,7 +2057,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             dump_macros,
             suppress_preprocessed_output,
             trace_includes,
-            line_markers,
+            line_markers: line_markers && (!preprocess_asm || stage == Stage::Preprocess),
             sysroot,
             extra_preprocessor_args: &extra_preprocessor_args,
         }) {
@@ -1891,7 +2093,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 src,
                 &preprocessed_name.dependencies,
                 &dependency_options,
-                if single_c_input { output } else { None },
+                if single_source { output } else { None },
             );
             match result {
                 Ok(Some(rule))
@@ -1921,17 +2123,34 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 }
             }
         }
-        if stage == Stage::Preprocess {
-            compiled.push(DriverArtifact {
+        if stage == Stage::Preprocess || preprocess_asm {
+            let mut artifact = DriverArtifact {
                 src: src.to_string(),
                 path: preprocessed_name.path,
                 generated: preprocessed_name.generated,
-            });
+            };
+            if preprocess_asm && stage == Stage::Assembly && output.is_none() {
+                let dest = default_output_name(src, "s");
+                if same_existing_path(src, &dest) {
+                    cleanup_generated_artifact(&artifact.path, true, keep_temps);
+                    cleanup_generated_artifacts(&compiled, keep_temps);
+                    return Err(format!("assembly output would overwrite input {src}"));
+                }
+                if let Err(err) = move_or_copy_output(&artifact.path, &dest) {
+                    cleanup_generated_artifact(&artifact.path, true, keep_temps);
+                    cleanup_generated_artifacts(&compiled, keep_temps);
+                    return Err(err);
+                }
+                artifact.path = dest;
+                artifact.generated = false;
+            }
+            compiled.push(artifact);
             continue;
         }
         let mut assembly_name = match do_compile(CompileInvocation {
             stage: &stage,
             preprocessed_src: &preprocessed_name.path,
+            origin: src,
             target: &target,
             opt_flags,
             no_coalescing,
@@ -1939,6 +2158,54 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             permissive,
             gnu_inline_mode: gnu89_inline_semantics(&extra_preprocessor_args),
             short_wchar: short_wchar_enabled(&extra_preprocessor_args),
+            unsigned_char: char_signedness(&extra_preprocessor_args),
+            integrated_as,
+            assembler_arch,
+            visibility,
+            function_sections: enabled_flag("-ffunction-sections", "-fno-function-sections"),
+            data_sections: enabled_flag("-fdata-sections", "-fno-data-sections"),
+            native_elf,
+            pic: extra_preprocessor_args
+                .iter()
+                .rev()
+                .filter_map(|a| a.to_str())
+                .find_map(pic_flag)
+                .unwrap_or(false),
+            no_jump_tables: extra_preprocessor_args
+                .iter()
+                .rev()
+                .filter_map(|a| a.to_str())
+                .find(|s| matches!(*s, "-fno-jump-tables" | "-fjump-tables"))
+                == Some("-fno-jump-tables"),
+            regparm: extra_preprocessor_args
+                .iter()
+                .rev()
+                .find_map(|a| a.to_str()?.strip_prefix("-mregparm="))
+                .map(|x| {
+                    x.parse::<u8>()
+                        .ok()
+                        .filter(|n| *n <= 3)
+                        .ok_or("expected -mregparm=0..3")
+                })
+                .transpose()?
+                .unwrap_or(0),
+            no_unwind_tables: {
+                let preference = |on: &str, off: &str| {
+                    extra_preprocessor_args
+                        .iter()
+                        .rev()
+                        .find(|arg| *arg == on || *arg == off)
+                        .map(|arg| arg == on)
+                };
+                let sync = preference("-funwind-tables", "-fno-unwind-tables");
+                let asynchronous = preference(
+                    "-fasynchronous-unwind-tables",
+                    "-fno-asynchronous-unwind-tables",
+                );
+                (sync.is_some() || asynchronous.is_some())
+                    && !sync.unwrap_or(false)
+                    && !asynchronous.unwrap_or(false)
+            },
             kernel_code_model: extra_preprocessor_args
                 .iter()
                 .rev()
@@ -2054,6 +2321,36 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             let obj_file = output
                 .map(str::to_string)
                 .unwrap_or_else(|| default_output_name(&artifact.src, "o"));
+            if artifact.generated && extension(&artifact.path) == "o" {
+                let result = if obj_file == "-" {
+                    write_file_to_stdout(&artifact.path, false)
+                } else {
+                    move_or_copy_output(&artifact.path, &obj_file)
+                };
+                if result.is_err() || obj_file == "-" {
+                    cleanup_generated_artifact(&artifact.path, true, keep_temps);
+                }
+                if let Err(err) = result {
+                    cleanup_generated_artifacts(&compiled, keep_temps);
+                    return Err(err);
+                }
+                continue;
+            }
+            if integrated_as {
+                let result = integrated_assembly(
+                    target,
+                    &artifact.path,
+                    &obj_file,
+                    &extra_preprocessor_args,
+                    assembler_arch,
+                );
+                cleanup_generated_artifact(&artifact.path, artifact.generated, keep_temps);
+                if let Err(err) = result {
+                    cleanup_generated_artifacts(&compiled, keep_temps);
+                    return Err(err);
+                }
+                continue;
+            }
             let stdout_object = if obj_file == "-" {
                 let path = match temp_path_for("object-stdout", 0, "o") {
                     Ok(path) => path,
@@ -2136,8 +2433,23 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
 }
 
 /// GNU-style triple reported by `-dumpmachine` for a target.
+fn x86_width<'a>(target: Target, args: impl Iterator<Item = &'a str>) -> Target {
+    match args
+        .filter(|arg| matches!(*arg, "-m16" | "-m32" | "-m64"))
+        .last()
+    {
+        Some("-m16") => Target::code16_linux(),
+        Some("-m32") => Target::i386_linux(),
+        Some("-m64") if target.arch.is_ilp32() => Target::x86_64_linux(),
+        _ => target,
+    }
+}
+
 fn gnu_triple(target: Target) -> &'static str {
     match target.triple_name() {
+        "i386-linux" => "i386-unknown-linux-gnu",
+        "i386-16-linux" => "i386-unknown-linux-code16",
+        "riscv64-linux" => "riscv64-unknown-linux-gnu",
         "x86_64-linux" => "x86_64-pc-linux-gnu",
         "aarch64-linux" => "aarch64-unknown-linux-gnu",
         "x86_64-macos" => "x86_64-apple-darwin",
@@ -2184,6 +2496,7 @@ fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
         }
         index += 1;
     }
+    let target = x86_width(target, texts.iter().copied());
     let query = texts.iter().find(|text| {
         matches!(
             **text,
@@ -2245,8 +2558,34 @@ fn driver_information_query(args: &[OsString]) -> Option<Result<(), String>> {
     })
 }
 
+mod linux_cc;
+
 pub fn real_main() -> Result<(), String> {
     let raw_args = expand_response_args(std::env::args_os())?;
+    if let Some(arch) = raw_args
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .and_then(|s| s.strip_prefix("--experimental-elf="))
+    {
+        let debug = raw_args.get(2).is_some_and(|s| s == "-g");
+        let [src, flag, out] = &raw_args[2 + usize::from(debug)..] else {
+            return Err("usage: rnqcc --experimental-elf=ARCH [-g] INPUT -o OUTPUT".into());
+        };
+        if flag != "-o" || src == out {
+            return Err("expected -o followed by a distinct object path".into());
+        }
+        let path = src.to_str().ok_or("expected UTF-8 source path")?;
+        let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = rnqcc::backend::native::compile(&source, path, arch, debug)?;
+        return write_output_bytes(out.to_str().ok_or("expected UTF-8 object path")?, &bytes);
+    }
+    if let Ok(target) = std::env::var("RNQCC_LINUX_CC") {
+        return linux_cc::run(raw_args, &target);
+    }
+    compile_args(raw_args)
+}
+
+fn compile_args(raw_args: Vec<OsString>) -> Result<(), String> {
     if let Some(result) = driver_information_query(&raw_args) {
         return result;
     }
@@ -2542,6 +2881,19 @@ pub fn real_main() -> Result<(), String> {
                 .help("Print supported backend targets"),
         )
         .arg(
+            Arg::new("native_elf")
+                .long("native-elf")
+                .action(ArgAction::SetTrue)
+                .help("Write scalar Linux ELF objects directly without an assembler or LLVM (-c)"),
+        )
+        .arg(
+            Arg::new("debug_info")
+                .long("debug-info")
+                .value_parser(clap::value_parser!(bool))
+                .default_value("false")
+                .help("Emit source-level debugging information (-g)"),
+        )
+        .arg(
             Arg::new("debug")
                 .short('d')
                 .long("debug")
@@ -2597,6 +2949,20 @@ pub fn real_main() -> Result<(), String> {
                 .action(ArgAction::SetTrue)
                 .overrides_with_all(["wno_error", "werror"])
                 .help("Do not treat warnings as errors"),
+        )
+        .arg(
+            Arg::new("wuninitialized")
+                .long("Wuninitialized")
+                .action(ArgAction::SetTrue)
+                .overrides_with_all(["wuninitialized", "wno_uninitialized"])
+                .help("Warn when a local scalar can be read before it is assigned"),
+        )
+        .arg(
+            Arg::new("wno_uninitialized")
+                .long("Wno-uninitialized")
+                .action(ArgAction::SetTrue)
+                .overrides_with_all(["wuninitialized", "wno_uninitialized"])
+                .help("Disable warnings about uninitialized locals"),
         )
         .arg(
             Arg::new("wunreachable_code")
@@ -2791,8 +3157,11 @@ pub fn real_main() -> Result<(), String> {
     };
     // Like GCC and Clang, `-E` output carries `# line "file"` markers unless
     // -P is given (MicroPython's qstr scan splits on them).
+    let warn_uninitialized = (matches.get_flag("wuninitialized") || matches.get_flag("wall"))
+        && !matches.get_flag("wno_uninitialized");
     let default_line_markers = matches.get_flag("line_markers")
-        || (stage == Stage::Preprocess && !matches.get_flag("suppress_line_markers"));
+        || ((stage == Stage::Preprocess || matches.get_flag("debug_info") || warn_uninitialized)
+            && !matches.get_flag("suppress_line_markers"));
 
     let target = match matches.get_one::<String>("target").map(String::as_str) {
         Some(target_name) => Target::parse(target_name)
@@ -2840,7 +3209,7 @@ pub fn real_main() -> Result<(), String> {
         .unwrap_or_else(|| DEFAULT_DRIVER.to_string());
 
     let all_opts = matches.get_flag("optimize");
-    let opt_flags = optimize::OptimizationFlags::from_cli(
+    let mut opt_flags = optimize::OptimizationFlags::from_cli(
         all_opts,
         optimize::OptimizationFlagSelections {
             fold_constants: matches.get_flag("fold_constants"),
@@ -2897,12 +3266,27 @@ pub fn real_main() -> Result<(), String> {
         .get_many::<String>("xpreprocessor")
         .map(|values| values.map(OsString::from).collect())
         .unwrap_or_default();
+    if let Some(flag) = extra_preprocessor_args
+        .iter()
+        .rev()
+        .find(|a| *a == "-fschedule-insns2" || *a == "-fno-schedule-insns2")
+    {
+        opt_flags.schedule = all_opts && flag == "-fschedule-insns2";
+    }
+    if let Some(enabled) = vectorization_flag(&extra_preprocessor_args) {
+        opt_flags.vectorize = all_opts && enabled;
+    }
+    let target = x86_width(
+        target,
+        extra_preprocessor_args.iter().filter_map(|a| a.to_str()),
+    );
     let dumps = compile::DumpOptions {
         ast: matches.get_flag("dump_ast"),
         tacky_pre_opt: matches.get_flag("dump_tacky_pre_opt"),
         tacky: matches.get_flag("dump_tacky"),
         asm_ir: matches.get_flag("dump_asm_ir"),
         source_comments: matches.get_flag("source_comments"),
+        debug_info: *matches.get_one::<bool>("debug_info").unwrap_or(&false),
     };
     let warnings = compile::WarningOptions {
         enabled: true,
@@ -2910,6 +3294,7 @@ pub fn real_main() -> Result<(), String> {
         // builds (MicroPython) otherwise fail on code after noreturn calls.
         unreachable: matches.get_flag("wunreachable_code") && !matches.get_flag("wno_unreachable"),
         missing_return: !matches.get_flag("wno_missing_return"),
+        uninitialized: warn_uninitialized,
         compare_distinct_pointer_types: !matches.get_flag("wno_compare_distinct_pointer_types"),
         deprecated_declarations: !matches.get_flag("wno_deprecated_declarations"),
         error: matches.get_flag("werror"),
@@ -2917,6 +3302,7 @@ pub fn real_main() -> Result<(), String> {
     let permissive = matches.get_flag("permissive");
 
     driver(DriverOptions {
+        native_elf: matches.get_flag("native_elf"),
         target,
         debug,
         stage,

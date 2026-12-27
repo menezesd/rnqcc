@@ -49,3 +49,51 @@ check_fp_preservation:
     ldp d14, d15, [sp, #64]
     ldp x29, x30, [sp], #80
     ret
+
+// Preserve caller state, seed every nonvolatile GP/FP register with a
+// distinct value, then check that the rnqcc function restored all of them.
+.global check_pressure
+check_pressure:
+    stp x29, x30, [sp, #-160]!
+    mov x29, sp
+    .irp n,19,20,21,22,23,24,25,26,27,28
+    str x\n, [sp, #((\n-19)*8+16)]
+    mov x\n, #\n
+    movk x\n, #0xabcd, lsl #48
+    .endr
+    .irp n,8,9,10,11,12,13,14,15
+    str d\n, [sp, #((\n-8)*8+96)]
+    movi v\n\().8b, #\n
+    .endr
+    bl rn_pressure
+    cmp x0, #147   // 78 + 50 + 9 + 10
+    cset w0, eq
+    .irp n,19,20,21,22,23,24,25,26,27,28
+    mov x1, #\n
+    movk x1, #0xabcd, lsl #48
+    cmp x\n, x1
+    csel w0, w0, wzr, eq
+    ldr x\n, [sp, #((\n-19)*8+16)]
+    .endr
+    .irp n,8,9,10,11,12,13,14,15
+    movi v0.8b, #\n
+    fmov x1, d0
+    fmov x2, d\n
+    cmp x1, x2
+    csel w0, w0, wzr, eq
+    ldr d\n, [sp, #((\n-8)*8+96)]
+    .endr
+    ldp x29, x30, [sp], #160
+    ret
+
+.global trash_callers
+trash_callers:
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
+    mov x\n, #-1
+    .endr
+    .irp n,0,1,2,3,4,5,6,7,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movi v\n\().16b, #255
+    .endr
+    ldp x0, x1, [sp]
+    add x0, x0, x1
+    ret

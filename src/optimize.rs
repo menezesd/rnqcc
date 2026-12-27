@@ -1,4 +1,5 @@
 mod addresses;
+mod alias;
 use crate::types::*;
 use std::collections::HashSet;
 
@@ -13,7 +14,9 @@ mod ipcp;
 mod licm;
 mod ranges;
 pub(crate) mod source;
+mod ssa;
 mod unreachable;
+pub(crate) mod vectorize;
 use self::constant_folding::constant_folding;
 use self::cse::{common_subexpression_elimination, cse_copy_from_offset};
 use self::inline::inline_functions;
@@ -27,6 +30,8 @@ const MAX_CLEANUP_ITERATIONS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct OptimizationFlags {
+    pub vectorize: bool,
+    pub schedule: bool,
     pub fold_constants: bool,
     pub eliminate_unreachable_code: bool,
     pub propagate_copies: bool,
@@ -63,6 +68,8 @@ impl OptimizationFlags {
 
     pub fn all_enabled() -> Self {
         Self {
+            vectorize: true,
+            schedule: true,
             fold_constants: true,
             eliminate_unreachable_code: true,
             propagate_copies: true,
@@ -76,6 +83,8 @@ impl OptimizationFlags {
 
     pub fn from_cli(all_opts: bool, selections: OptimizationFlagSelections) -> Self {
         Self {
+            vectorize: all_opts,
+            schedule: all_opts,
             fold_constants: all_opts || selections.fold_constants,
             eliminate_unreachable_code: all_opts || selections.eliminate_unreachable_code,
             propagate_copies: all_opts || selections.propagate_copies,
@@ -105,6 +114,7 @@ pub(crate) fn optimize_with_linkage(
     }
     // Collect static/global variable names
     let mut static_var_names = program.global_vars.clone();
+    static_var_names.extend(program.extern_vars.iter().cloned());
     for top in &program.top_level {
         if let TackyTopLevel::StaticVar(sv) = top {
             static_var_names.insert(sv.name.clone());
@@ -160,12 +170,27 @@ pub(crate) fn optimize_with_linkage(
     for top in &mut program.top_level {
         if let TackyTopLevel::Function(func) = top {
             optimize_function(func, flags, types, &static_var_names, &external_labels);
+            if flags.fold_constants
+                && flags.propagate_copies
+                && addresses::forward(func, types, &program.array_sizes, &static_var_names)
+            {
+                run_post_transform_cleanup(func, flags, types, &external_labels);
+            }
         }
     }
 
     // Local folding can turn a feature query into a single return. Revisit
     // just its callers, including chains of queries made constant in turn.
     if flags.interprocedural_constant_propagation && flags.fold_constants {
+        if let Some(arrays) = constant_arrays {
+            addresses::fold_tables(
+                &mut program.top_level,
+                types,
+                arrays,
+                &static_var_names,
+                &external_labels,
+            );
+        }
         let mut propagated = HashSet::new();
         for _ in 0..MAX_CLEANUP_ITERATIONS {
             let constants = ipcp::constant_returns(&program.top_level, freestanding, &propagated);
@@ -215,6 +240,37 @@ pub(crate) fn optimize_with_linkage(
             }
         }
     }
+
+    // A query that is still unknown after all specialization is false.
+    // Revisit its branch before code generation so a fallback inline body
+    // never emits an evaluation of the queried expression.
+    for item in &mut program.top_level {
+        let TackyTopLevel::Function(f) = item else {
+            continue;
+        };
+        if resolve_constant_queries(f) {
+            run_post_transform_cleanup(f, flags, &program.symbol_types, &external_labels);
+        }
+    }
+}
+
+fn resolve_constant_queries(f: &mut TackyFunction) -> bool {
+    let mut changed = false;
+    for instr in &mut f.body {
+        if let TackyInstr::Unary {
+            op: TackyUnaryOp::IsConstant,
+            src,
+            dst,
+        } = instr
+        {
+            *instr = TackyInstr::Copy {
+                src: TackyVal::Constant(i64::from(!matches!(src, TackyVal::Var(_)))),
+                dst: dst.clone(),
+            };
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn optimize_function(
@@ -256,6 +312,7 @@ fn optimize_function(
     {
         let escaped = crate::cfg::find_aliased_vars(&func.body, &static_vars);
         let mut cfg = crate::cfg::Cfg::build(std::mem::take(&mut func.body));
+        ssa::propagate(&mut cfg, types, &escaped);
         ranges::propagate(&mut cfg, types, &escaped);
         func.body = cfg.into_instructions();
         run_post_transform_cleanup(func, flags, types, external_labels);
@@ -276,7 +333,10 @@ fn optimize_function(
 
     if flags.licm && !func.body.is_empty() {
         let aliased_vars = function_aliased_vars(func, &static_vars);
-        let mut cfg = crate::cfg::Cfg::build(std::mem::take(&mut func.body));
+        let mut cfg = crate::cfg::Cfg::build_with_preheader(
+            std::mem::take(&mut func.body),
+            flags.eliminate_unreachable_code,
+        );
         loop_invariant_code_motion(&mut cfg, types, &aliased_vars, &static_vars);
         func.body = cfg.into_instructions();
 

@@ -1,5 +1,7 @@
 """Compare native code generation. Measurements include driver and process startup."""
 import argparse
+import json
+import platform
 import re
 import resource
 import shutil
@@ -20,27 +22,84 @@ def child_cpu_seconds():
 def measure(cmd, repeat):
     times = []
     cpu_times = []
+    result = None
     for _ in range(repeat):
         cpu_start = child_cpu_seconds()
         start = time.perf_counter()
-        result = subprocess.check_output(cmd, timeout=180)
+        current = subprocess.check_output(cmd, timeout=180)
+        if result is not None and result != current:
+            raise SystemExit(f"non-reproducible output from {cmd}")
+        result = current
         times.append(time.perf_counter() - start)
         cpu_times.append(child_cpu_seconds() - cpu_start)
     medians = tuple(round(statistics.median(t) * 1000, 2) for t in (times, cpu_times))
     return medians, result
 
 
-def metrics(source):
-    # Static instruction count and explicit stack references in the kernel.
-    lines = re.split(r"^_?kernel:.*$", source, flags=re.M)[1]
-    lines = re.split(r"^_?main:|^\s*\.cfi_endproc|^\s*\.size\s+_?kernel", lines, flags=re.M)[0]
+def metrics(source, name="kernel"):
+    """Static assembly counts. SP adjustments include paired pre-index stores."""
+    match = re.search(rf"^_?{name}:.*$", source, flags=re.M)
+    if not match:
+        raise ValueError(f"function {name} missing from assembly")
+    lines = re.split(r"^\s*\.(?:cfi_endproc|size|globl|global|section|text)\b|^_?main:",
+                     source[match.end():], flags=re.M)[0]
     insns = [s for s in lines.splitlines() if re.match(r"^\s+[a-zA-Z]", s)]
-    stack = [s for s in insns if re.search(r"\[(?:sp|x29)\b|\(%[er](?:sp|bp)\)", s)]
-    # Count fixed prologue allocation. A leaf on x86 can use the red zone,
-    # so report explicit SP adjustments separately from stack references.
+    stack = [s for s in insns if re.search(
+        r"\[(?:sp|x29)\b|\(%[er](?:sp|bp)\)|\b(?:pushq|popq)\b", s)]
     frame = sum(map(int, re.findall(
         r"(?:sub\s+sp,\s*sp,\s*#|subq\s+\$)([0-9]+)", lines)))
+    frame += sum(map(int, re.findall(r"\[sp,\s*#-([0-9]+)\]!", lines)))
+    frame += 8 * len(re.findall(r"\bpushq\b", lines))
     return len(insns), len(stack), frame
+
+
+def candidates(args):
+    for cc in [args.clang, args.gcc]:
+        for flags in (["-O2"] if args.optimized_only else ["-O0", "-O1", "-O2"]):
+            yield Path(cc).name, [cc, flags]
+    if args.baseline:
+        compiler = args.baseline.resolve()
+        if not args.optimized_only:
+            yield "baseline", [compiler, "-O0"]
+        yield "baseline", [compiler, "-O2"]
+    compiler = args.rnqcc.resolve()
+    if not args.optimized_only:
+        yield "rnqcc", [compiler, "-O0"]
+    if args.scalar:
+        yield "rnqcc", [compiler, "-O2", "-fno-tree-vectorize"]
+    yield "rnqcc", [compiler, "-O2"]
+
+
+def compare(args, tmp):
+    exe, asm, obj = (tmp / n for n in ("bench", "bench.s", "bench.o"))
+    reference = {}
+    suite = args.suite
+    workloads = ["arrays", "floating", "pressure", "branch"] if suite else ["kernel"]
+    source = ROOT / "benches" / ("workloads.c" if suite else "codegen.c")
+    if suite:
+        # Separate objects prevent inlining or folding the measurement loop.
+        harness = tmp / "driver.o"
+        subprocess.run([args.clang, "-O2", "-c", ROOT / "benches/driver.c",
+                        "-o", harness], check=True, timeout=60)
+    for name, cmd in candidates(args):
+        build = [*cmd, source, "-c", "-o", obj] if suite else [*cmd, source, "-o", exe]
+        elapsed, _ = measure(build, args.repeat)
+        if suite:
+            subprocess.run([args.clang, harness, obj, "-o", exe], check=True, timeout=60)
+        subprocess.run([*cmd, "-S", source, "-o", asm], check=True, timeout=60)
+        assembly = asm.read_text()
+        for work in workloads:
+            run = [exe, work, str(args.rounds)] if suite else [exe, str(args.rounds)]
+            runtime, result = measure(run, args.repeat)
+            if result != reference.setdefault(work, result):
+                raise SystemExit(f"checksum mismatch for {name} {cmd[1:]} {work}: "
+                                 f"{result!r} vs {reference[work]!r}")
+            insns, refs, stack = metrics(assembly, work)
+            yield dict(workload=work, compiler=name, flags=",".join(cmd[1:]),
+                       compile_ms=elapsed[0], compile_cpu_ms=elapsed[1],
+                       run_ms=runtime[0], run_cpu_ms=runtime[1], bytes=exe.stat().st_size,
+                       instructions=insns, stack_refs=refs, stack_allocated=stack,
+                       checksum=result.decode().strip())
 
 
 def main():
@@ -48,6 +107,12 @@ def main():
     parser.add_argument("--rnqcc", type=Path, default=ROOT / "target/release/rnqcc")
     parser.add_argument("--baseline", type=Path, help="also measure an earlier rnqcc executable")
     parser.add_argument("--gcc", default=shutil.which("gcc-mp-15") or "gcc")
+    parser.add_argument("--clang", default="clang")
+    parser.add_argument("--suite", action="store_true",
+                        help="compare four workloads with a common separately compiled driver")
+    parser.add_argument("--scalar", action="store_true", help="also run rnqcc without SIMD")
+    parser.add_argument("--optimized-only", action="store_true")
+    parser.add_argument("--json", type=Path, help="write machine-readable measurements")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=10000)
     args = parser.parse_args()
@@ -56,28 +121,17 @@ def main():
     version = subprocess.check_output([args.gcc, "--version"], text=True)
     if "clang" in version.lower():
         parser.error("the gcc command is Clang on this system. Select GNU GCC with --gcc PATH")
-    source = ROOT / "benches/codegen.c"
+    rows = []
     with tempfile.TemporaryDirectory() as tmp:
-        exe, asm = Path(tmp) / "bench", Path(tmp) / "bench.s"
-        reference = None
-        print("compiler flags compile_ms compile_cpu_ms run_ms run_cpu_ms bytes kernel_insns stack_refs fixed_frame_bytes checksum")
-        compilers = ["clang", args.gcc]
-        if args.baseline:
-            compilers.append(args.baseline.resolve())
-        compilers.append(args.rnqcc.resolve())
-        for cc in compilers:
-            levels = ["", "--optimize"] if isinstance(cc, Path) else ["-O0", "-O1", "-O2"]
-            for flag in levels:
-                cmd = [cc, *([flag] if flag else []), source]
-                build, _ = measure([*cmd, "-o", exe], args.repeat)
-                runtime, result = measure([exe, str(args.rounds)], args.repeat)
-                if reference is None:
-                    reference = result
-                if result != reference:
-                    raise SystemExit(f"checksum mismatch for {cc} {flag}: {result!r}")
-                subprocess.run([*cmd, "-S", "-o", asm], check=True)
-                print(Path(cc).name, flag or "default", *build, *runtime, exe.stat().st_size,
-                      *metrics(asm.read_text()), result.decode().strip(), flush=True)
+        for row in compare(args, Path(tmp)):
+            if not rows:
+                print(*row)
+            print(*row.values(), flush=True)
+            rows.append(row)
+    if args.json:
+        report = dict(system=platform.platform(), architecture=platform.machine(),
+                      rounds=args.rounds, repeat=args.repeat, suite=args.suite, rows=rows)
+        args.json.write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

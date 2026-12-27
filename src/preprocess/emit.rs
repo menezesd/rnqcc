@@ -10,8 +10,14 @@ pub fn emit_tokens(tokens: &[PpToken]) -> String {
     let mut out = String::with_capacity(estimated_len);
     let mut previous: Option<&PpToken> = None;
     let mut previous_emitted_whitespace = false;
-    for token in tokens {
-        if should_insert_space(previous, token, previous_emitted_whitespace) {
+    for (i, token) in tokens.iter().enumerate() {
+        // A pair of dots is two tokens, e.g. in a stringified relative
+        // include path. Only the third dot would form an ellipsis.
+        let ellipsis = i >= 2
+            && token.text() == "."
+            && tokens[i - 1].text() == "."
+            && tokens[i - 2].text() == ".";
+        if ellipsis || should_insert_space(previous, token, previous_emitted_whitespace) {
             out.push(' ');
         }
         let text = token.text();
@@ -47,6 +53,9 @@ fn should_insert_space(
 
 fn tokens_would_merge(previous: &PpToken, current: &PpToken) -> bool {
     match (&previous.kind, &current.kind) {
+        // The leading dot of a pp-number cannot continue an identifier.
+        // In particular AArch64 register arrangements spell v0.16B as a unit.
+        (PpTokenKind::Ident(_), PpTokenKind::Number(n)) if n.starts_with('.') => false,
         (PpTokenKind::Ident(left), PpTokenKind::Ident(_) | PpTokenKind::Number(_)) => {
             can_continue_identifier(left)
         }
@@ -116,7 +125,6 @@ fn punctuators_or_comments_would_merge(left: &str, right: &str) -> bool {
             | ("%>", "=")
             | ("^", "=")
             | (":", ">")
-            | (".", ".")
             | ("..", ".")
             | ("#", "#")
     )
@@ -174,6 +182,13 @@ mod tests {
     #[test]
     fn does_not_space_punctuation() -> Result<(), String> {
         assert_eq!(emit_tokens(&lex("f(1+2)")?), "f(1+2)");
+        assert_eq!(emit_tokens(&lex("dup v0.16B, w1")?), "dup v0.16B, w1");
+        assert_eq!(emit_tokens(&lex("../../drivers")?), "../../drivers");
+        let dots = [lex(".")?, lex(".")?, lex(".")?].concat();
+        assert_eq!(emit_tokens(&dots), ".. .");
+        let mut name = lex("v")?;
+        name.extend(lex("0")?);
+        assert_eq!(emit_tokens(&name), "v 0");
         Ok(())
     }
 }

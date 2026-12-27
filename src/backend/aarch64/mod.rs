@@ -1,5 +1,7 @@
 pub mod codegen;
 pub mod emit;
+mod frame;
+pub(crate) mod neon;
 
 fn uses_dynamic_stack(instructions: &[crate::types::AsmInstr]) -> bool {
     instructions.iter().any(|instr| {

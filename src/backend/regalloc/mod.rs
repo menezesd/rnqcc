@@ -16,15 +16,17 @@ mod effects;
 mod graph;
 mod liveness;
 
-use effects::{for_each_operand_mut, reg_effects_of, RegRef};
+pub(crate) use effects::for_each_operand_mut;
+use effects::{reg_effects_of, RegRef};
 use graph::{Graph, Move};
 
 // ============================================================
 // Register Sets
 // ============================================================
 
-// GP allocatable registers (k=12): caller-saved first (colors 0-6), callee-saved last (7-11)
-const GP_COLOR_ORDER: [Reg; 12] = [
+// Caller-saved colors come first. Callee-saved colors follow these, so a
+// function with low register pressure does not need extra prologue saves.
+const GP_COLOR_ORDER: [Reg; 7] = [
     Reg::AX,
     Reg::CX,
     Reg::DX,
@@ -32,11 +34,6 @@ const GP_COLOR_ORDER: [Reg; 12] = [
     Reg::SI,
     Reg::R8,
     Reg::R9,
-    Reg::BX,
-    Reg::R12,
-    Reg::R13,
-    Reg::R14,
-    Reg::R15,
 ];
 
 // XMM allocatable registers (k=14): all caller-saved
@@ -142,9 +139,13 @@ const AARCH64_ARG_INT_REGS: [Reg; 8] = [
 ];
 
 pub struct RegAllocProfile {
+    /// The frame builder can reuse an offset for disjoint original ranges.
+    /// A merged spill has a longer lifetime and cannot inherit that offset.
+    fixed_spill_slots: bool,
     gp_color_order: &'static [Reg],
     xmm_color_order: &'static [XmmReg],
     gp_callee_saved: &'static [Reg],
+    xmm_callee_saved: &'static [XmmReg],
     arg_int_regs: &'static [Reg],
     arg_sse_regs: &'static [XmmReg],
     caller_saved_gp: &'static [Reg],
@@ -152,19 +153,52 @@ pub struct RegAllocProfile {
 }
 
 pub const X86_64_REG_ALLOC_PROFILE: RegAllocProfile = RegAllocProfile {
+    fixed_spill_slots: false,
     gp_color_order: &GP_COLOR_ORDER,
     xmm_color_order: &XMM_COLOR_ORDER,
     gp_callee_saved: &GP_CALLEE_SAVED,
+    xmm_callee_saved: &[],
     arg_int_regs: &ARG_INT_REGS,
     arg_sse_regs: &ARG_SSE_REGS,
     caller_saved_gp: &CALLER_SAVED_GP,
     caller_saved_xmm: &ALL_XMM,
 };
 
+const AARCH64_CALLEE_SAVED: [Reg; 10] = [
+    Reg::ArmSaved(19),
+    Reg::ArmSaved(20),
+    Reg::ArmSaved(21),
+    Reg::ArmSaved(22),
+    Reg::ArmSaved(23),
+    Reg::ArmSaved(24),
+    Reg::ArmSaved(25),
+    Reg::ArmSaved(26),
+    Reg::ArmSaved(27),
+    Reg::ArmSaved(28),
+];
+
+pub(crate) fn arm_profile(leaf: bool, use_saved: bool, fixed_spill_slots: bool) -> RegAllocProfile {
+    let mut profile = if leaf {
+        AARCH64_LEAF_PROFILE
+    } else {
+        AARCH64_REG_ALLOC_PROFILE
+    };
+    profile.fixed_spill_slots = fixed_spill_slots;
+    if use_saved {
+        profile.gp_callee_saved = &AARCH64_CALLEE_SAVED;
+        // AAPCS64 preserves the low 64 bits of v8-v15. Only f32 and
+        // f64 pseudos are eligible for this class (never whole vectors).
+        profile.xmm_callee_saved = &ALL_XMM[8..];
+    }
+    profile
+}
+
 pub const AARCH64_REG_ALLOC_PROFILE: RegAllocProfile = RegAllocProfile {
+    fixed_spill_slots: true,
     gp_color_order: &AARCH64_GP_COLOR_ORDER,
     xmm_color_order: &ARG_SSE_REGS,
     gp_callee_saved: &[],
+    xmm_callee_saved: &[],
     arg_int_regs: &AARCH64_ARG_INT_REGS,
     arg_sse_regs: &ARG_SSE_REGS,
     caller_saved_gp: &AARCH64_CALLER_SAVED_GP,
@@ -209,8 +243,10 @@ impl RegId {
     }
 }
 
+#[derive(Default)]
 pub struct RegAllocResult {
     pub callee_saved: Vec<Reg>,
+    pub fp_callee_saved: Vec<XmmReg>,
 }
 
 /// Whether control may come back out of a call in `instructions` a second time.
@@ -243,9 +279,7 @@ pub fn allocate_registers(
     no_coalescing: bool,
 ) -> RegAllocResult {
     if returns_twice(&func.instructions) {
-        return RegAllocResult {
-            callee_saved: Vec::new(),
-        };
+        return RegAllocResult::default();
     }
     let x87_stores: HashSet<&str> = func
         .instructions
@@ -289,30 +323,45 @@ pub fn allocate_registers(
     let gp_regs: Vec<RegId> = profile
         .gp_color_order
         .iter()
+        .chain(profile.gp_callee_saved)
         .map(|&r| RegId::Gp(r))
         .collect();
     let xmm_regs: Vec<RegId> = profile
         .xmm_color_order
         .iter()
+        .chain(profile.xmm_callee_saved)
         .map(|&r| RegId::Xmm(r))
         .collect();
     for (hard, candidates) in [(gp_regs, gp_candidates), (xmm_regs, xmm_candidates)] {
         let class = RegClass { hard, candidates };
-        class.allocate(&mut func.instructions, ret_regs, profile, no_coalescing);
+        class.allocate(
+            &mut func.instructions,
+            ret_regs,
+            profile,
+            no_coalescing,
+            types,
+        );
     }
 
-    // Determine which callee-saved GP registers were used
-    let mut callee_saved = Vec::new();
+    // Check the actual assignments, including precolored operands.
+    let mut result = RegAllocResult::default();
     for instr in &mut func.instructions {
-        for_each_operand_mut(instr, |op| {
-            if let AsmOperand::Reg(reg) = op {
-                if profile.gp_callee_saved.contains(reg) && !callee_saved.contains(reg) {
-                    callee_saved.push(*reg);
-                }
+        for_each_operand_mut(instr, |op| match op {
+            AsmOperand::Reg(reg)
+                if profile.gp_callee_saved.contains(reg) && !result.callee_saved.contains(reg) =>
+            {
+                result.callee_saved.push(*reg)
             }
+            AsmOperand::Xmm(reg)
+                if profile.xmm_callee_saved.contains(reg)
+                    && !result.fp_callee_saved.contains(reg) =>
+            {
+                result.fp_callee_saved.push(*reg)
+            }
+            _ => (),
         });
     }
-    RegAllocResult { callee_saved }
+    result
 }
 
 /// One register class and the pseudos competing for it.
@@ -347,6 +396,7 @@ impl RegClass {
         ret_regs: &[RegId],
         profile: &RegAllocProfile,
         no_coalescing: bool,
+        types: &IndexMap<String, CType>,
     ) {
         if self.candidates.is_empty() {
             return;
@@ -417,6 +467,19 @@ impl RegClass {
 
         let live_pseudos = (hard..node_count as u32).filter(|&n| roots[n as usize] == n);
         let colors = graph.color(live_pseudos);
+        if profile.fixed_spill_slots {
+            // Register coalescing is still profitable. A pair which ends up
+            // in memory, however, must keep the original slots and the move.
+            for (id, root) in roots.iter_mut().enumerate() {
+                if colors[*root as usize].is_none() {
+                    *root = id as u32;
+                }
+            }
+        } else if coalesce {
+            graph.share_spills(&mut roots, &colors, |node| {
+                types.get(&self.candidates[(node - hard) as usize]).copied()
+            });
+        }
         self.rewrite(instrs, &removed, &roots, &colors);
     }
 
@@ -474,9 +537,6 @@ impl RegClass {
         let mut index = 0;
         instrs.retain_mut(|instr| {
             index += 1;
-            if removed[index - 1] {
-                return false;
-            }
             for_each_operand_mut(instr, |op| {
                 let AsmOperand::Pseudo(name) = op else { return };
                 let Some(node) = self.node(RegRef::Pseudo(name)) else {
@@ -490,6 +550,14 @@ impl RegClass {
                     name.clone_from(&self.candidates[root as usize - self.hard.len()]);
                 }
             });
+            if removed[index - 1]
+                && !matches!(
+                    instr,
+                    AsmInstr::Mov(_, AsmOperand::Pseudo(_), AsmOperand::Pseudo(_))
+                )
+            {
+                return false;
+            }
             should_keep_mov(instr)
         });
     }

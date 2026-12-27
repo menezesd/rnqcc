@@ -484,6 +484,7 @@ fn copy_propagation_clears_reaching_copies_after_unknown_store() {
             dst: v("tmp"),
         },
         TackyInstr::Store {
+            volatile: false,
             src: TackyVal::Constant(1),
             dst_ptr: v("p"),
         },
@@ -842,6 +843,7 @@ fn dead_store_elimination_keeps_aggregate_write_before_unknown_store() {
     let mut cfg = Cfg::build(vec![
         write.clone(),
         TackyInstr::Store {
+            volatile: false,
             src: TackyVal::Constant(2),
             dst_ptr: v("p"),
         },

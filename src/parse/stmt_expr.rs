@@ -227,7 +227,6 @@ impl Parser {
             let base_type = self.parse_type()?;
             let type_attrs = self.consume_member_attributes()?;
             let member_attrs = Self::merge_member_attributes(member_attrs, type_attrs);
-            let base_was_enum = self.last_type_was_enum;
             let base_struct_tag = if base_type == CType::Struct {
                 self.last_struct_tag.clone()
             } else {
@@ -253,7 +252,7 @@ impl Parser {
                         self.format_error("struct or union member cannot have function type")
                     );
                 }
-                let mask = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
+                let mask = self.qualifier_mask(&self.tokens[spec_start..self.pos]);
                 if mask != 0 {
                     self.member_qualifiers
                         .entry(owner.to_owned())
@@ -288,37 +287,13 @@ impl Parser {
                 } else {
                     None
                 };
-                // Plain enums are `unsigned int` bit-fields; `enum : T` keeps T.
-                if base_was_enum && bit_width.is_some() && base_type == CType::Int {
-                    member_full_type = FullType::Scalar(CType::UInt);
-                }
                 let post_attrs = self.consume_member_attributes()?;
                 let member_attrs = Self::merge_member_attributes(member_attrs.clone(), post_attrs);
                 member_full_type =
                     Self::apply_declarator_mode(member_full_type, member_attrs.mode.as_deref());
                 let member_type = member_full_type.to_ctype();
-                if let Some(alignment) = member_attrs.alignment {
-                    if let FullType::Array { elem, .. } = &member_full_type {
-                        if let FullType::Struct(tag) = elem.as_ref() {
-                            if let Some(def) = self.struct_defs.get_mut(tag) {
-                                let align = alignment.get();
-                                if align > def.alignment {
-                                    def.alignment = align;
-                                    let remainder = def.size % align;
-                                    if remainder != 0 {
-                                        def.size = def
-                                            .size
-                                            .checked_add(align - remainder)
-                                            .ok_or_else(|| {
-                                                "structure size overflows during alignment"
-                                                    .to_string()
-                                            })?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // An aligned array member affects the enclosing layout only.
+                // The element type retains its original alignment and stride.
                 members.push(MemberDeclaration {
                     name,
                     member_type,
@@ -567,6 +542,7 @@ impl Parser {
                 )?;
                 let param_value_types =
                     Self::param_value_types(&func_info.params, &func_info.param_full_types);
+                let volatile_params = self.volatile_params(&func_info.params);
                 let body = if self.at(&Token::OpenBrace) {
                     Some(self.parse_function_body_preserving_type_decls(
                         &name,
@@ -583,6 +559,7 @@ impl Parser {
                     return_ptr_info: None,
                     return_full_type: Some(return_ft),
                     params: func_info.params,
+                    volatile_params,
                     body,
                     storage_class: None,
                     param_full_types: func_info.param_full_types,
@@ -599,7 +576,7 @@ impl Parser {
         }
         let spec_start = self.pos;
         let (mut sc, base_type) = self.parse_specifiers()?;
-        let qualifiers = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
+        let qualifiers = self.qualifier_mask(&self.tokens[spec_start..self.pos]);
         let is_auto_type = std::mem::take(&mut self.pending_auto_type);
         let spec_noreturn = std::mem::take(&mut self.pending_noreturn);
         let spec_no_instrument = std::mem::take(&mut self.pending_no_instrument_function);
@@ -631,12 +608,24 @@ impl Parser {
             && self.typedef_scopes.len() == 1
             && self.tokens[spec_start..self.pos].contains(&Token::KWRegister)
         {
-            if !matches!(base_type, CType::Long | CType::ULong) || !self.at(&Token::Semicolon) {
+            if base_type.size() != CType::Pointer.size() || !self.at(&Token::Semicolon) {
                 return Err(self.format_error(
                     "expected an uninitialized register long bound to the stack pointer",
                 ));
             }
-            sc = Some(StorageClass::StackPointer);
+            sc = Some(StorageClass::FixedPointer(FixedPointer::Stack));
+        }
+        if let Some(reg) = post_attrs.riscv_pointer {
+            if self.typedef_scopes.len() == 1
+                && self.tokens[spec_start..self.pos].contains(&Token::KWRegister)
+            {
+                if !self.at(&Token::Semicolon) {
+                    return Err(
+                        self.format_error("a global register variable cannot have an initializer")
+                    );
+                }
+                sc = Some(StorageClass::FixedPointer(reg));
+            }
         }
         let first_alignment = [decl_alignment, pre_attrs.alignment, post_attrs.alignment]
             .into_iter()
@@ -678,7 +667,8 @@ impl Parser {
             {
                 return Err(self.format_error("__auto_type requires a single object declarator"));
             }
-            let decl = self.make_auto_var_decl(name, sc, first_alignment)?;
+            let mut decl = self.make_auto_var_decl(name, sc, first_alignment)?;
+            decl.volatile = qualifiers & 2 != 0;
             self.expect_token(Token::Semicolon)?;
             self.add_value_type(decl.name.clone(), self.var_decl_full_type(&decl)?)?;
             return Ok(Declaration::VarDecl(decl));
@@ -693,6 +683,7 @@ impl Parser {
             self.add_typedef(
                 name,
                 TypedefInfo {
+                    qualifiers,
                     base_type: full_type.to_ctype(),
                     full_type: full_type.clone(),
                     struct_tag: saved_struct_tag.clone(),
@@ -724,6 +715,7 @@ impl Parser {
                 self.add_typedef(
                     name2,
                     TypedefInfo {
+                        qualifiers,
                         base_type: full_type2.to_ctype(),
                         full_type: full_type2,
                         struct_tag: saved_struct_tag.clone(),
@@ -762,6 +754,7 @@ impl Parser {
             self.remember_base_qualifiers(&name, qualifiers);
             let param_value_types =
                 Self::param_value_types(&func_info.params, &func_info.param_full_types);
+            let volatile_params = self.volatile_params(&func_info.params);
             let body = if self.at(&Token::OpenBrace) {
                 Some(self.parse_function_body_preserving_type_decls(
                     &name,
@@ -808,6 +801,7 @@ impl Parser {
                                 return_ptr_info: pi2,
                                 return_full_type: Some(full_type2),
                                 params: func_info2.params,
+                                volatile_params: Vec::new(),
                                 body: None,
                                 storage_class: sc.clone(),
                                 param_full_types: func_info2.param_full_types,
@@ -821,7 +815,7 @@ impl Parser {
                                 gnu_inline: false,
                             }));
                         } else {
-                            let decl = self.make_var_decl(
+                            let mut decl = self.make_var_decl(
                                 name2,
                                 &full_type2,
                                 ctype2,
@@ -829,6 +823,7 @@ impl Parser {
                                 sc.clone(),
                                 decl_alignment.max(attrs.alignment),
                             )?;
+                            decl.volatile = qualifiers & 2 != 0;
                             self.add_value_type(
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
@@ -911,6 +906,7 @@ impl Parser {
                 return_ptr_info: pi,
                 return_full_type: Some(full_type.clone()),
                 params: func_info.params,
+                volatile_params,
                 body,
                 storage_class: sc,
                 param_full_types: func_info.param_full_types,
@@ -962,6 +958,7 @@ impl Parser {
             self.remember_base_qualifiers(&name, qualifiers);
             let param_value_types =
                 Self::param_value_types(&func_info.params, &func_info.param_full_types);
+            let volatile_params = self.volatile_params(&func_info.params);
             let body = if self.at(&Token::OpenBrace) {
                 Some(self.parse_function_body_preserving_type_decls(
                     &name,
@@ -1004,6 +1001,7 @@ impl Parser {
                                 return_ptr_info: pi2,
                                 return_full_type: Some(full_type2),
                                 params: func_info2.params,
+                                volatile_params: Vec::new(),
                                 body: None,
                                 storage_class: sc.clone(),
                                 param_full_types: func_info2.param_full_types,
@@ -1017,7 +1015,7 @@ impl Parser {
                                 gnu_inline: false,
                             }));
                         } else {
-                            let decl = self.make_var_decl(
+                            let mut decl = self.make_var_decl(
                                 name2,
                                 &full_type2,
                                 ctype2,
@@ -1025,6 +1023,7 @@ impl Parser {
                                 sc.clone(),
                                 decl_alignment.max(attrs.alignment),
                             )?;
+                            decl.volatile = qualifiers & 2 != 0;
                             self.add_value_type(
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
@@ -1053,6 +1052,7 @@ impl Parser {
                 return_ptr_info: pi,
                 return_full_type: Some(full_type.clone()),
                 params: func_info.params,
+                volatile_params,
                 body,
                 storage_class: sc,
                 param_full_types: func_info.param_full_types,
@@ -1067,7 +1067,9 @@ impl Parser {
             }));
         }
 
-        let first = self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), first_alignment)?;
+        let mut first =
+            self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), first_alignment)?;
+        first.volatile = qualifiers & 2 != 0;
         self.add_value_type(first.name.clone(), self.var_decl_full_type(&first)?)?;
         self.remember_base_qualifiers(&first.name, qualifiers);
         // Check for multiple declarators
@@ -1112,6 +1114,7 @@ impl Parser {
                         return_ptr_info: pi2,
                         return_full_type: Some(full_type2),
                         params: func_info2.params,
+                        volatile_params: Vec::new(),
                         body: None,
                         storage_class: sc.clone(),
                         param_full_types: func_info2.param_full_types,
@@ -1125,7 +1128,7 @@ impl Parser {
                         gnu_inline: false,
                     }));
                 } else {
-                    let decl = self.make_var_decl(
+                    let mut decl = self.make_var_decl(
                         name2,
                         &full_type2,
                         ctype2,
@@ -1133,6 +1136,7 @@ impl Parser {
                         sc.clone(),
                         declarator_alignment,
                     )?;
+                    decl.volatile = qualifiers & 2 != 0;
                     self.add_value_type(decl.name.clone(), self.var_decl_full_type(&decl)?)?;
                     self.remember_base_qualifiers(&decl.name, qualifiers);
                     extra.push(Declaration::VarDecl(decl));
@@ -1151,7 +1155,9 @@ impl Parser {
 
     #[cfg(test)]
     pub(super) fn parse_var_declaration(&mut self) -> ParseResult<VarDeclaration> {
+        let spec_start = self.pos;
         let (sc, base_type) = self.parse_specifiers()?;
+        let qualifiers = self.qualifier_mask(&self.tokens[spec_start..self.pos]);
         let is_auto_type = std::mem::take(&mut self.pending_auto_type);
         let _spec_noreturn = std::mem::take(&mut self.pending_noreturn);
         let _spec_inline = std::mem::take(&mut self.pending_inline);
@@ -1177,7 +1183,8 @@ impl Parser {
             if full_type != FullType::Scalar(CType::Void) {
                 return Err(self.format_error("__auto_type requires a single object declarator"));
             }
-            let decl = self.make_auto_var_decl(name, sc, decl_alignment)?;
+            let mut decl = self.make_auto_var_decl(name, sc, decl_alignment)?;
+            decl.volatile = qualifiers & 2 != 0;
             self.expect_token(Token::Semicolon)?;
             self.add_value_type(decl.name.clone(), self.var_decl_full_type(&decl)?)?;
             return Ok(decl);
@@ -1224,7 +1231,24 @@ impl Parser {
             alignment: decl_alignment,
             alias: self.pending_alias.take(),
             cleanup,
+            volatile: qualifiers & 2 != 0,
         })
+    }
+
+    fn volatile_params(&self, params: &[ParamDecl]) -> Vec<usize> {
+        if !self.at(&Token::OpenBrace) || self.pending_param_qualifiers.is_empty() {
+            return Vec::new();
+        }
+        params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, _, _))| {
+                self.pending_param_qualifiers
+                    .get(name)
+                    .is_some_and(|mask| mask & 2 != 0)
+                    .then_some(i)
+            })
+            .collect()
     }
 
     #[allow(clippy::type_complexity)]
@@ -1326,7 +1350,7 @@ impl Parser {
             let base_struct_tag = s.last_struct_tag.clone();
             // Use abstract declarator parsing (name optional) for params
             let tree = s.parse_declarator_tree_inner(true)?;
-            let qualifiers = Self::qualifier_mask(&s.tokens[start..s.pos]);
+            let qualifiers = s.qualifier_mask(&s.tokens[start..s.pos]);
             s.consume_declarator_qualifiers()?;
             s.param_parse_depth -= 1;
             s.pending_flexible_array_bound = enclosing_flexible_bound;
@@ -1414,7 +1438,9 @@ impl Parser {
         self.param_parse_depth += 1;
         let enclosing_bounds = std::mem::take(&mut self.pending_param_vla_bounds);
         while !self.at(&Token::OpenBrace) {
+            let start = self.pos;
             let (_sc, base_type) = self.parse_specifiers()?;
+            let qualifiers = self.qualifier_mask(&self.tokens[start..self.pos]);
             let td_ft = self.last_typedef_full_type.take();
             let base_struct_tag = self.last_struct_tag.clone();
             loop {
@@ -1435,6 +1461,10 @@ impl Parser {
                 } else {
                     full_type
                 };
+                if qualifiers != 0 {
+                    self.pending_param_qualifiers
+                        .insert(name.clone(), qualifiers);
+                }
                 let Some(index) = info.params.iter().position(|(param, _, _)| param == &name)
                 else {
                     return Err(self.format_error(&format!(
@@ -1556,6 +1586,7 @@ impl Parser {
             if self.peek().is_none() {
                 return Err(self.format_error("expected CloseBrace but found end of input"));
             }
+            let location = self.locations.get(self.pos).copied();
             let item = if self.is_block_label_start() {
                 BlockItem::Statement(self.parse_block_label_statement()?)
             } else {
@@ -1567,6 +1598,9 @@ impl Parser {
                 items.push(BlockItem::Declaration(Declaration::StructDecl(sd)));
             }
             if !Self::extend_case_range(items.last_mut(), &item) {
+                if let Some(location) = location {
+                    items.push(BlockItem::SourceLine(location));
+                }
                 items.push(item);
             }
             // Emit extra items from multi-declarator parsing
@@ -1637,6 +1671,17 @@ impl Parser {
         initial_values: &[(String, FullType)],
         param_vla_bounds: &[VarDeclaration],
     ) -> ParseResult<Block> {
+        // Preserve the declarator independently of the first statement, even
+        // for empty definitions, multi-line signatures and included files.
+        let definition = if self.locations.is_empty() {
+            None
+        } else {
+            let name_index = self.tokens[..self.pos]
+                .iter()
+                .rposition(|tok| matches!(tok, Token::Identifier(name) if name == function_name))
+                .unwrap_or(self.pos);
+            self.locations.get(name_index).copied()
+        };
         let previous = self
             .current_function_name
             .replace(function_name.to_string());
@@ -1681,8 +1726,12 @@ impl Parser {
                             alignment: None,
                             alias: None,
                             cleanup: None,
+                            volatile: false,
                         })),
                     );
+                }
+                if let Some(pos) = definition {
+                    block.insert(0, BlockItem::SourceLine(pos));
                 }
                 match self.expect_token(Token::CloseBrace) {
                     Ok(()) => Ok(block),
@@ -1799,7 +1848,7 @@ impl Parser {
             | Some(Token::AttributeSymbol(_))
             | Some(Token::AttributeGnuInline)
             | Some(Token::AttributeMode(_))
-            | Some(Token::AttributeVectorSize(_))
+            | Some(Token::AttributeVectorSize(_) | Token::AttributeVectorLanes(_))
             | Some(Token::AttributeScalarStorageOrderReverse)
             | Some(Token::KWNoreturn) => true,
             Some(Token::Identifier(name)) => {
@@ -1900,7 +1949,7 @@ impl Parser {
             }
             let spec_start = self.pos;
             let (mut sc, base_type) = self.parse_specifiers()?;
-            let qualifiers = Self::qualifier_mask(&self.tokens[spec_start..self.pos]);
+            let qualifiers = self.qualifier_mask(&self.tokens[spec_start..self.pos]);
             sc = self.consume_post_type_storage_class(sc)?;
             let is_auto_type = std::mem::take(&mut self.pending_auto_type);
             let spec_noreturn = std::mem::take(&mut self.pending_noreturn);
@@ -1914,12 +1963,21 @@ impl Parser {
             };
             let base_typedef_full_type = self.last_typedef_full_type.clone();
             let pre_attrs = self.consume_declaration_attributes()?;
+            // A prefix attribute applies to every declarator in the group.
+            // A suffix attribute belongs only to the preceding name.
+            let group_cleanup = self.pending_cleanup.clone();
             let decl_tree = self.parse_declarator_tree()?;
             let td_ft = base_typedef_full_type;
             self.last_typedef_full_type = None;
             let (name, full_type, decl_params) =
                 Self::process_declarator(&decl_tree, base_type, td_ft.as_ref());
             let post_attrs = self.consume_declaration_attributes()?;
+            let register_decl = self.tokens[spec_start..self.pos].contains(&Token::KWRegister);
+            let binding = |reg: Option<char>| {
+                reg.filter(|_| register_decl)
+                    .map(StorageClass::ArgumentRegister)
+                    .or_else(|| sc.clone())
+            };
             let full_type = Self::apply_declarator_mode(
                 full_type,
                 post_attrs.mode.as_deref().or(pre_attrs.mode.as_deref()),
@@ -1959,7 +2017,8 @@ impl Parser {
                         self.format_error("__auto_type requires a single object declarator")
                     );
                 }
-                let decl = self.make_auto_var_decl(name, sc, decl_alignment)?;
+                let mut decl = self.make_auto_var_decl(name, sc, decl_alignment)?;
+                decl.volatile = qualifiers & 2 != 0;
                 self.expect_token(Token::Semicolon)?;
                 self.add_value_type(decl.name.clone(), self.var_decl_full_type(&decl)?)?;
                 return Ok(BlockItem::Declaration(Declaration::VarDecl(decl)));
@@ -1974,6 +2033,7 @@ impl Parser {
                 self.add_typedef(
                     name,
                     TypedefInfo {
+                        qualifiers,
                         base_type: full_type.to_ctype(),
                         full_type: full_type.clone(),
                         struct_tag: saved_struct_tag.clone(),
@@ -2002,6 +2062,7 @@ impl Parser {
                     self.add_typedef(
                         name,
                         TypedefInfo {
+                            qualifiers,
                             base_type: full_type.to_ctype(),
                             full_type,
                             struct_tag: saved_struct_tag.clone(),
@@ -2070,6 +2131,7 @@ impl Parser {
                 }
                 let param_value_types =
                     Self::param_value_types(&func_info.params, &func_info.param_full_types);
+                let volatile_params = self.volatile_params(&func_info.params);
                 let body = if self.at(&Token::OpenBrace) {
                     Some(self.parse_function_body_preserving_type_decls(
                         &name,
@@ -2114,6 +2176,7 @@ impl Parser {
                                         return_ptr_info: pi2,
                                         return_full_type: Some(full_type2),
                                         params: func_info2.params,
+                                        volatile_params: Vec::new(),
                                         body: None,
                                         storage_class: sc.clone(),
                                         param_full_types: func_info2.param_full_types,
@@ -2128,7 +2191,7 @@ impl Parser {
                                     },
                                 )));
                             } else {
-                                let decl = self.make_var_decl(
+                                let mut decl = self.make_var_decl(
                                     name2,
                                     &full_type2,
                                     ctype2,
@@ -2136,6 +2199,7 @@ impl Parser {
                                     sc.clone(),
                                     decl_alignment.max(attrs.alignment),
                                 )?;
+                                decl.volatile = qualifiers & 2 != 0;
                                 self.add_value_type(
                                     decl.name.clone(),
                                     self.var_decl_full_type(&decl)?,
@@ -2161,6 +2225,7 @@ impl Parser {
                         return_ptr_info: pi,
                         return_full_type: Some(full_type.clone()),
                         params: func_info.params,
+                        volatile_params,
                         body,
                         storage_class: sc,
                         param_full_types: func_info.param_full_types,
@@ -2175,14 +2240,22 @@ impl Parser {
                     },
                 )))
             } else {
-                let first =
-                    self.make_var_decl(name, &full_type, ctype, pi, sc.clone(), decl_alignment)?;
+                let mut first = self.make_var_decl(
+                    name,
+                    &full_type,
+                    ctype,
+                    pi,
+                    binding(post_attrs.argument_register),
+                    decl_alignment,
+                )?;
+                first.volatile = qualifiers & 2 != 0;
                 self.add_value_type(first.name.clone(), self.var_decl_full_type(&first)?)?;
                 self.remember_base_qualifiers(&first.name, qualifiers);
                 // Check for multiple declarators: int x = 1, y, *z;
                 if self.eat(&Token::Comma) {
                     let mut extra = Vec::new();
                     loop {
+                        self.pending_cleanup.clone_from(&group_cleanup);
                         let decl_tree = self.parse_declarator_tree()?;
                         let attrs = self.consume_declaration_attributes()?;
                         let (name2, full_type2, decl_params2) =
@@ -2216,6 +2289,7 @@ impl Parser {
                                     return_ptr_info: pi2,
                                     return_full_type: Some(full_type2),
                                     params: func_info2.params,
+                                    volatile_params: Vec::new(),
                                     body: None,
                                     storage_class: sc.clone(),
                                     param_full_types: func_info2.param_full_types,
@@ -2230,14 +2304,15 @@ impl Parser {
                                 },
                             )));
                         } else {
-                            let decl = self.make_var_decl(
+                            let mut decl = self.make_var_decl(
                                 name2,
                                 &full_type2,
                                 ctype2,
                                 pi2,
-                                sc.clone(),
+                                binding(attrs.argument_register),
                                 decl_alignment.max(attrs.alignment),
                             )?;
+                            decl.volatile = qualifiers & 2 != 0;
                             self.add_value_type(
                                 decl.name.clone(),
                                 self.var_decl_full_type(&decl)?,
@@ -2917,7 +2992,8 @@ impl Parser {
                     // Bounds that cannot affect the size (e.g. pointer to
                     // VLA) may be left unevaluated.
                     if self.at(&Token::OpenBrace) {
-                        let _init = self.parse_array_init()?;
+                        let init = self.parse_array_init()?;
+                        let full_type = self.infer_unsized_array_type(full_type, Some(&init))?;
                         let ctype = full_type.to_ctype();
                         return Ok(Exp::SizeOfType(ctype, full_type));
                     }
@@ -2970,6 +3046,7 @@ impl Parser {
                 if self.at(&Token::OpenBrace) {
                     // Compound literal: (Type){init}
                     let init = self.parse_array_init()?;
+                    let full_type = self.infer_unsized_array_type(full_type, Some(&init))?;
                     // Treat as a cast of the initializer to the target type
                     let target_type = full_type.to_ctype();
                     self.parse_postfix_suffix(Exp::Cast(
@@ -3105,7 +3182,15 @@ impl Parser {
     }
 
     pub(super) fn parse_primary(&mut self) -> ParseResult<Exp> {
-        match self.peek().cloned() {
+        // (name)(args) is an ordinary call that avoids macro expansion.
+        // Keep tokens and source locations aligned, even on a replay.
+        let (token, identifier_len) = match self.tokens.get(self.pos..) {
+            Some(
+                [Token::OpenParen, Token::Identifier(name), Token::CloseParen, Token::OpenParen, ..],
+            ) if !self.is_typedef_name(name) => (Some(Token::Identifier(name.clone())), 3),
+            _ => (self.peek().cloned(), 1),
+        };
+        match token {
             Some(Token::LogicalAnd) => {
                 self.advance()?;
                 let label = self.parse_label_name()?;
@@ -3171,7 +3256,10 @@ impl Parser {
             }
             Some(Token::LongDoubleLiteral(val)) => {
                 self.advance()?;
-                Ok(Exp::LongDoubleConstant(val))
+                Ok(Exp::LongDoubleConstant(LongDouble::parse(
+                    &val,
+                    self.target,
+                )?))
             }
             Some(Token::ImaginaryIntLiteral(val)) => {
                 self.advance()?;
@@ -3279,7 +3367,7 @@ impl Parser {
                 }
             }
             Some(Token::Identifier(name)) => {
-                self.advance()?;
+                self.pos += identifier_len;
                 if matches!(
                     name.as_str(),
                     "__FUNCTION__" | "__PRETTY_FUNCTION__" | "__func__"
@@ -3339,37 +3427,7 @@ impl Parser {
                             );
                         }
                         self.expect_token(Token::CloseParen)?;
-                        let helper = match &full_type {
-                            FullType::Struct(tag) => format!("__rnqcc_va_arg_struct_{}", tag),
-                            _ => {
-                                let suffix = match full_type.to_ctype() {
-                                    CType::Long => "long",
-                                    CType::ULong => "ulong",
-                                    CType::Pointer => "ptr",
-                                    CType::UInt => "uint",
-                                    CType::Short => "short",
-                                    CType::UShort => "ushort",
-                                    CType::Char | CType::SChar => "char",
-                                    CType::UnsignedPlainChar | CType::UChar => "uchar",
-                                    CType::Float => "float",
-                                    CType::Double => "double",
-                                    CType::LongDouble => "long_double",
-                                    CType::Int128 => "int128",
-                                    CType::UInt128 => "uint128",
-                                    _ => "int",
-                                };
-                                format!("__rnqcc_va_arg_{}", suffix)
-                            }
-                        };
-                        let call = Exp::FunctionCall(helper, vec![ap]);
-                        if full_type.is_pointer() {
-                            return Ok(Exp::Cast(
-                                full_type.to_ctype(),
-                                Some(full_type),
-                                Box::new(call),
-                            ));
-                        }
-                        return Ok(call);
+                        return Ok(Exp::VaArg(Box::new(ap), full_type));
                     }
                     let args = self.parse_arg_list()?;
                     self.expect_token(Token::CloseParen)?;
@@ -3420,41 +3478,18 @@ impl Parser {
                             }
                         }
                     }
-                    // Fold integer bit counts before array bounds, static
-                    // assertions and designated initializers are evaluated.
+                    // Array bounds, case labels and bit-field widths must
+                    // see the same target-width count as runtime calls.
                     if let [arg] = args.as_slice() {
-                        if matches!(
-                            name.as_str(),
-                            "__builtin_clz"
-                                | "__builtin_clzl"
-                                | "__builtin_clzll"
-                                | "__builtin_ffs"
-                                | "__builtin_ffsl"
-                                | "__builtin_ffsll"
+                        if let Some((kind, width)) = crate::bit_builtin::BitBuiltinKind::parse(
+                            &name,
+                            self.target.arch.is_ilp32(),
                         ) {
-                            if let Some(value) = self.eval_integer_constant_exp_with_layout(arg) {
-                                let result = match name.as_str() {
-                                    "__builtin_ffs" => Some(if value as u32 == 0 {
-                                        0
-                                    } else {
-                                        (value as u32).trailing_zeros() + 1
-                                    }),
-                                    "__builtin_ffsl" | "__builtin_ffsll" => Some(if value == 0 {
-                                        0
-                                    } else {
-                                        (value as u64).trailing_zeros() + 1
-                                    }),
-                                    "__builtin_clz" if value as u32 != 0 => {
-                                        Some((value as u32).leading_zeros())
-                                    }
-                                    "__builtin_clzl" | "__builtin_clzll" if value != 0 => {
-                                        Some((value as u64).leading_zeros())
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(n) = result {
-                                    return Ok(Exp::Constant(n.into()));
-                                }
+                            if let Some(result) = self
+                                .eval_integer_constant_exp_with_layout(arg)
+                                .and_then(|n| kind.evaluate(width, n))
+                            {
+                                return Ok(Exp::Constant(result));
                             }
                         }
                     }
@@ -3523,28 +3558,10 @@ impl Parser {
                             return Err(self
                                 .format_error("__builtin_signbit requires exactly one argument"));
                         }
-                        let Some(arg) = args.first() else {
+                        if args.is_empty() {
                             return Err(self.format_error("__builtin_signbit requires an argument"));
-                        };
-                        let reciprocal_is_negative = Exp::Binary(
-                            BinaryOp::LessThan,
-                            Box::new(Exp::Binary(
-                                BinaryOp::Div,
-                                Box::new(Exp::DoubleConstant(1.0)),
-                                Box::new(arg.clone()),
-                            )),
-                            Box::new(Exp::DoubleConstant(0.0)),
-                        );
-                        let value_is_negative = Exp::Binary(
-                            BinaryOp::LessThan,
-                            Box::new(arg.clone()),
-                            Box::new(Exp::DoubleConstant(0.0)),
-                        );
-                        return Ok(Exp::Binary(
-                            BinaryOp::LogicalOr,
-                            Box::new(reciprocal_is_negative),
-                            Box::new(value_is_negative),
-                        ));
+                        }
+                        return Ok(Exp::FunctionCall(name, args));
                     }
                     if name == "__builtin_strlen" {
                         if args.len() > 1 {
@@ -3926,8 +3943,7 @@ impl Parser {
                         Ok(Exp::ImplicitFunctionCall(name, args))
                     }
                 } else if let Some(val) = self.lookup_enum_constant(&name) {
-                    // Enum constant — resolve to integer literal
-                    Ok(Exp::Constant(val))
+                    Ok(val)
                 } else if self.lookup_value_type(&name).is_none() {
                     match name.as_str() {
                         "true" => Ok(Exp::Constant(1)),
@@ -3946,23 +3962,6 @@ impl Parser {
                 }
                 if let Some(exp) = self.parse_parenthesized_literal()? {
                     return Ok(exp);
-                }
-                // `(name)(args)` is an ordinary call that merely avoids function-like
-                // macro expansion; drop the redundant parentheses.
-                if let (
-                    Some(Token::Identifier(name)),
-                    Some(Token::CloseParen),
-                    Some(Token::OpenParen),
-                ) = (
-                    self.tokens.get(self.pos + 1),
-                    self.tokens.get(self.pos + 2),
-                    self.tokens.get(self.pos + 3),
-                ) {
-                    if !self.is_typedef_name(name) {
-                        self.tokens.remove(self.pos + 2);
-                        self.advance()?;
-                        return self.parse_primary();
-                    }
                 }
                 self.advance()?;
                 let exp = self.parse_expression()?;
@@ -4011,7 +4010,9 @@ impl Parser {
             Token::FloatLiteral(val) => {
                 Exp::Cast(CType::Float, None, Box::new(Exp::DoubleConstant(val)))
             }
-            Token::LongDoubleLiteral(val) => Exp::LongDoubleConstant(val),
+            Token::LongDoubleLiteral(val) => {
+                Exp::LongDoubleConstant(LongDouble::parse(&val, self.target)?)
+            }
             Token::ImaginaryIntLiteral(val) => Exp::ImaginaryIntConstant(val),
             Token::ImaginaryDoubleLiteral(val) => Exp::ImaginaryDoubleConstant(val),
             token @ (Token::CharLiteral(_)

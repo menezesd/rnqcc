@@ -10,8 +10,8 @@ binary. Each milestone should have a reproducible end-to-end test.
 | Direct kernel Kbuild | Linux 6.6.1 ARM64 and [x86-64](codegen-checks.md#linux-661-x86-64) booted under QEMU with `CC=rnqcc`, including x86 real-mode setup. | Validate additional configurations with objtool enabled. |
 | musl libc | Static and shared musl 1.2.5 booted with BusyBox 1.36.1. The 370 libc-test runs matched the Clang control, including dynamic loading and TLS. | Expand math coverage and check newer musl releases against the same inputs. |
 | x86 32-bit and 16-bit | Direct ELF passed mixed Clang calls, pointer and data probes in both x86 modes. | Check the inline assembly used by the Linux setup objects. |
-| Native ELF writer | The standalone path and the regular driver at `-O0` and `-O2` passed mixed calls and data relocations on five targets. | Add TLS and short vector coverage. |
-| RISC-V 64 | RV64IM passed mixed calls, recursion, stack arguments and static storage tests in Unicorn. | Exercise these cases under Linux. |
+| Native ELF writer | Scalar floating point and mixed variadic calls passed on five targets. Both optimization levels matched Clang on all 183 static ARM64 libc-test programs. | Add short vector arguments and position-independent addressing. |
+| RISC-V 64 | RV64IM with LP64 and RV64IMFD with LP64D passed mixed calls, floating point, recursion and stack argument tests in Unicorn. | Exercise these cases under Linux. |
 | SIMD and register allocation | The AArch64 array loops use NEON. Balancing the unsigned sum reduced pressure benchmark CPU time by 28%. | Reduce the frame and stack traffic for values live across calls. |
 | DWARF | Direct ELF supports DWARF 4 function lines, parameters and local stack locations. | Add statement positions, prologue-aware locations and debugger tests. |
 
@@ -77,7 +77,7 @@ The fetcher accepts `--offline` with a populated `--cache` directory.
 
 ```sh
 python3 scripts/linux_arm64_libc_test.py target/distro target/distro/libc-test-*/ \
-    --compare-clang
+    --compare-clang --compare-native-elf
 ```
 
 The runner builds programs from the pinned libc-test revision
@@ -96,8 +96,17 @@ and exit status is accepted for those programs, and only when both runs agree.
 Without the comparison any failing program fails the command. Missing or
 duplicate results and incomplete shutdowns also fail the check.
 
-The nightly job uploads the summary and the guest logs
-`target/distro/libc-test.log` and `target/distro/libc-test-clang.log`.
+With `--compare-native-elf`, the runner adds two more boots. It compiles
+the 183 static programs and their test harness with `--native-elf -c` at
+`-O0` and `-O2`, linking against the distribution's existing musl and
+compiler-rt objects. The option implies `--compare-clang` and requires
+`--linkage both` or `--linkage static`. The writer now compiles all 183
+static cases, up from 103. Each mode passed 182 with the same `strptime` diagnostics
+as the Clang control. The four dynamic-only cases still run in the shared
+comparison.
+
+The nightly job uploads the summary and the guest logs in `target/distro` as
+`libc-test.log`, `libc-test-clang.log` and `libc-test-native-O{0,2}.log`.
 Run `python3 scripts/test_libc_results.py` to test the result checks locally
 without booting a guest.
 
@@ -106,12 +115,26 @@ without booting a guest.
 The native writer produces little-endian Linux objects directly. Use
 `--native-elf -c` for normal preprocessing, target selection, debug info and
 optimization. The standalone `--experimental-elf` entry point takes plain C
-without preprocessing directives. Both paths currently support a subset of
-C and the static small code model. TLS and short vectors are unsupported.
+without preprocessing directives. Both paths support a subset of C and the
+static small code model. The writer supports local-exec TLS on AArch64
+and x86-64, plus ELF constructor and destructor arrays. Short vectors, PIC
+and some aggregate layouts remain unsupported.
+
+| Target | Native floating-point implementation |
+| --- | --- |
+| AArch64 | Scalar FP instructions, binary128 runtime calls and register-passed homogeneous floating-point aggregates |
+| x86-64 | SSE2 for `float` and `double`, x87 for `long double` |
+| i386 and 16-bit x86 | x87 with stack arguments and a 12-byte `long double` |
+| RISC-V 64 | F and D instructions with LP64D, runtime helpers with LP64 and for binary128 |
+
+Link runtime calls against matching compiler-rt or libgcc builtins. The
+nightly mixed-call probes compile their own helpers from the pinned sources
+fetched by `scripts/linux_sources.py` above. Omit `--builtins` for a quick
+run that skips RV64IM floating point and binary128 arithmetic.
 
 ```sh
 cargo build --release --locked
-echo 'int twice(int a) { return a * 2; }' > target/twice.c
+echo 'double twice(float a) { return a * 2.0; }' > target/twice.c
 target/release/rnqcc --native-elf -c --target aarch64-linux --internal-cpp \
     -ffreestanding -O2 -g target/twice.c -o target/twice.o
 llvm-dwarfdump --verify target/twice.o
@@ -119,6 +142,7 @@ python3 -m venv target/emulator
 target/emulator/bin/pip install unicorn==2.1.4 pyelftools==0.33
 for driver in standalone O0 O2; do
     target/emulator/bin/python scripts/native_elf_smoke.py --cc clang \
+        --builtins target/distro/compiler-rt-*/lib/builtins \
         --rnqcc target/release/rnqcc --driver "$driver" || exit 1
 done
 ```
@@ -126,23 +150,27 @@ done
 Nightly runs all three modes for `aarch64`, `i386-16`, `i386`, `x86_64` and
 `riscv64`. The `arm64-build-log` artifact includes a `native-elf-*.log` file
 for each mode. Use `--target` to narrow the test to one or more targets.
-The 16-bit case uses three register arguments and the RISC-V case uses
-RV64IM with the LP64 ABI. Use LLVM with all three architectures, LLD and
+The 16-bit case uses three integer register arguments. RISC-V uses RV64IM
+with LP64 in all modes. The regular driver also tests RV64IMFD with LP64D.
+Use LLVM with all three architectures, LLD, `llvm-ar` and
 `llvm-dwarfdump`. On macOS use `--cc /usr/bin/clang` for the host reference
 and `--clang` for a cross-capable LLVM Clang.
 
 Each run verifies the relocatable and linked objects, checks the DWARF producer,
 source file and line of each rnqcc function, then executes mixed Clang and
 rnqcc code in Unicorn. The driver probes include a local header that checks
-`__OPTIMIZE__` against the requested mode. The 13 entry points and
-102 input triples give 1,326 comparisons against host C per target and mode,
-or 19,890 overall. Probes cover stack arguments, recursion, pointer arithmetic,
-data relocations, 64-byte function alignment and calls in both directions.
+`__OPTIMIZE__` against the requested mode. Each entry point receives 102 input
+triples, for 37,842 comparisons with host C across the full matrix. Probes
+cover NaNs, signed zero, unsigned conversions, mixed register and stack
+arguments, variadic calls in both directions, recursion, pointer arithmetic,
+data relocations and 64-byte function alignment.
 
 For a quick local check without Unicorn or LLVM, run
 `cargo test --locked --test cli native_elf_driver`. This checks the driver
 on the same targets at both optimization levels without `-g`, including
-the preprocessor's selection of the correct `__OPTIMIZE__` branch.
+the preprocessor's selection of the correct `__OPTIMIZE__` branch. On Linux
+x86-64 and AArch64 it also links with the host C compiler and verifies
+per-thread TLS initialization, variadic calls and startup and shutdown hooks.
 
 ## Performance and differential tests
 

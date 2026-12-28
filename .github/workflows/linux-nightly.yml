@@ -62,6 +62,8 @@ jobs:
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
       - name: Build compiler
         run: cargo build --release --locked
+      - name: Download and verify distribution and libc-test sources
+        run: python3 scripts/linux_sources.py target/distro --libc-test
       - name: Check standalone and driver ELF objects and DWARF against Clang
         run: |
           python3 -m venv target/emulator
@@ -71,18 +73,17 @@ jobs:
             echo "Native ELF mode $driver"
             target/emulator/bin/python scripts/native_elf_smoke.py \
               --cc clang --rnqcc target/release/rnqcc --driver "$driver" \
+              --builtins target/distro/compiler-rt-*/lib/builtins \
               2>&1 | tee "target/native-elf-$driver.log" || failed=1
           done
           exit "$failed"
-      - name: Download and verify distribution and libc-test sources
-        run: python3 scripts/linux_sources.py target/distro --libc-test
       - name: Compile kernel, musl and BusyBox and boot under QEMU
         run: |
           scripts/linux_arm64_distribution.sh target/distro 2>&1 | tee target/linux-build.log
-      - name: Compare static and shared libc-test programs with Clang under QEMU
+      - name: Compare static, shared and direct ELF libc-test programs with Clang under QEMU
         run: |
           python3 -u scripts/linux_arm64_libc_test.py target/distro target/distro/libc-test-*/ \
-            --compare-clang 2>&1 | tee target/libc-test-summary.log
+            --compare-clang --compare-native-elf 2>&1 | tee target/libc-test-summary.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:

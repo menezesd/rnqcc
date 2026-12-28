@@ -128,10 +128,12 @@ def compare_results(failures, control):
 
 
 class Build:
-    def __init__(self, args, out, *, reference=False):
+    def __init__(self, args, out, *, reference=False, native_opt=None):
         self.args = args
         self.out = out
         self.reference = reference
+        self.native_opt = native_opt
+        self.linkage = "static" if native_opt else args.linkage
         self.dsos = {}
         source = args.work / "musl-1.2.5"
         self.musl = out / source.name if reference else source
@@ -149,7 +151,10 @@ class Build:
             for name in (ROOT / "tests/fixtures/linux_arm64/builtins.txt").read_text().split()
         ]
         self.common = args.source / "src/common"
-        self.flags = ["-O2", "-fPIC", "-nostdinc", "-I", self.common]
+        if native_opt:
+            self.compiler += ["--native-elf", "--target", "aarch64-linux", "--internal-cpp"]
+        mode = [f"-{native_opt}"] if native_opt else ["-O2", "-fPIC"]
+        self.flags = [*mode, "-nostdinc", "-I", self.common]
         for name in ("obj/include", "include", "arch/aarch64", "arch/generic"):
             self.flags.extend(["-isystem", self.musl / name])
 
@@ -165,7 +170,7 @@ class Build:
         for obj in self.rt:
             source = builtins / ("aarch64" if obj.stem == "fp_mode" else "") / (obj.stem + ".c")
             run(*self.compiler, *self.flags, "-ffreestanding", "-I", builtins, "-c", source, "-o", obj)
-        if self.args.linkage == "static":
+        if self.linkage == "static":
             return
         run(*cmd, "LDFLAGS=-fuse-ld=lld -Wl,-Bsymbolic,-z,defs",
             "LIBCC=" + " ".join(map(str, self.rt)), "lib/libc.so",
@@ -173,14 +178,19 @@ class Build:
 
     def compile(self, src):
         obj = self.out / f"{src.parent.name}-{src.stem}.o"
-        run(*self.compiler, *self.flags, "-c", src, "-o", obj,
-            env={**os.environ, "RNQCC_LINUX_CC": "aarch64-linux"})
+        env = os.environ.copy()
+        if self.native_opt:
+            # Exercise the ordinary -c driver, including the test harness.
+            env.pop("RNQCC_LINUX_CC", None)
+        else:
+            env["RNQCC_LINUX_CC"] = "aarch64-linux"
+        run(*self.compiler, *self.flags, "-c", src, "-o", obj, env=env)
         return obj
 
     def build_dsos(self, cases):
         for dso in sorted({DSOS[c] for c in cases if c in DSOS}):
             obj = self.compile(self.args.source / "src" / f"{dso}.c")
-            if self.args.linkage == "static":
+            if self.linkage == "static":
                 self.dsos[dso] = obj, None
                 continue
             shared = self.out / (Path(dso).name + ".so")
@@ -210,7 +220,7 @@ class Build:
         for static in (False, True):
             if static and case in DYNAMIC_ONLY:
                 continue
-            if self.args.linkage not in ("both", "static" if static else "shared"):
+            if self.linkage not in ("both", "static" if static else "shared"):
                 continue
             result.append(self.link(case, obj, static))
         return result
@@ -222,6 +232,8 @@ class Build:
             run("llvm-ar", "rcs", self.out / "libtest.a", *pool.map(self.compile, common))
             runner = self.link("common/runtest", self.compile(self.common / "runtest.c"), static=True)
             runs = [exe for group in pool.map(self.test, cases) for exe in group]
+        if self.native_opt and len(runs) != len(cases):
+            raise SystemExit("Incomplete native ELF static test set")
         return runner, runs
 
     def boot(self, runner, runs):
@@ -234,7 +246,7 @@ class Build:
             f"file /bin/runtest {runner} 755 0 0",
             *(f"file /tests/{p.name} {p} 755 0 0" for p in runs),
         ]
-        if self.args.linkage != "static":
+        if self.linkage != "static":
             listing.extend([
                 f"file /lib/libc.so {self.lib}/libc.so 755 0 0",
                 "slink /lib/ld-musl-aarch64.so.1 libc.so 777 0 0",
@@ -272,7 +284,9 @@ busybox poweroff -f
                "-no-reboot", "-kernel", self.args.work / "Image", "-initrd", "tests.cpio",
                "-append", "quiet console=ttyAMA0 panic=1 rdinit=/init"]
         label = "clang" if self.reference else "rnqcc"
-        log = self.args.work / ("libc-test-clang.log" if self.reference else "libc-test.log")
+        if self.native_opt:
+            label = f"native-{self.native_opt}"
+        log = self.args.work / ("libc-test.log" if label == "rnqcc" else f"libc-test-{label}.log")
         with log.open("wb") as output:
             run(*cmd, cwd=self.out, stdout=output, timeout=self.args.timeout)
         failures = read_results(log, (p.name for p in runs))
@@ -282,9 +296,9 @@ busybox poweroff -f
         return failures
 
 
-def benchmark(args, cases, reference=False):
+def benchmark(args, cases, reference=False, native_opt=None):
     with tempfile.TemporaryDirectory(prefix="rnqcc-libc-") as name:
-        build = Build(args, Path(name), reference=reference)
+        build = Build(args, Path(name), reference=reference, native_opt=native_opt)
         if reference:
             build.build_reference()
         return build.boot(*build.build(cases))
@@ -300,6 +314,8 @@ def main():
     parser.add_argument("--case", action="append", help="group/test without .c, repeatable")
     parser.add_argument("--compare-clang", action="store_true",
                         help="also build a separate Clang musl and require identical results")
+    parser.add_argument("--compare-native-elf", action="store_true",
+                        help="also compare static --native-elf builds at -O0 and -O2 with Clang")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--timeout", type=int, default=300, help="seconds per complete QEMU boot")
     parser.add_argument("--test-timeout", type=int, default=30,
@@ -313,15 +329,26 @@ def main():
     if any(not re.fullmatch(r"[a-z]+/[a-zA-Z0-9_-]+", case) for case in cases):
         parser.error("--case requires a group and basename")
     cases = list(dict.fromkeys(cases))
+    static = [case for case in cases if case not in DYNAMIC_ONLY]
+    if args.compare_native_elf and args.linkage == "shared":
+        parser.error("--compare-native-elf requires --linkage static or both")
+    if (args.linkage == "static" or args.compare_native_elf) and not static:
+        parser.error("selected cases have no static programs")
     if args.linkage == "static":
-        cases = [case for case in cases if case not in DYNAMIC_ONLY]
-        if not cases:
-            parser.error("selected cases require --linkage shared or both")
+        cases = static
     failures = benchmark(args, cases)
-    if args.compare_clang:
+    if args.compare_clang or args.compare_native_elf:
         control = benchmark(args, cases, reference=True)
         compare_results(failures, control)
         print("PASS identical rnqcc and Clang results, including all failure diagnostics")
+        if args.compare_native_elf:
+            # Reuse the same independent Clang run. Never ignore a failed
+            # compilation, missing guest result or unexpected diagnostic.
+            expected = {k: v for k, v in control.items() if k.endswith("-static")}
+            for opt in ("O0", "O2"):
+                native = benchmark(args, static, native_opt=opt)
+                compare_results(native, expected)
+                print(f"PASS identical native ELF -{opt} and Clang static results")
     elif failures:
         raise SystemExit(f"{len(failures)} libc-test failures")
 

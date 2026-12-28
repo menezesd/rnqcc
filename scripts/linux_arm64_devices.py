@@ -7,6 +7,7 @@ and connects the guest to QEMU user-mode networking.
 
 import argparse
 import concurrent.futures
+import json
 import re
 import shutil
 import socket
@@ -30,6 +31,28 @@ file /init init 755 0 0
 """
 
 
+def send_key(qmp):
+    """Wait for complete QMP replies, including acknowledgement of the key."""
+    def expect(field):
+        for line in qmp:
+            message = json.loads(line)
+            if "event" in message:
+                continue
+            if field not in message:
+                raise RuntimeError(f"unexpected QEMU monitor reply: {message}")
+            return
+        raise RuntimeError("QEMU monitor disconnected")
+
+    expect("QMP")
+    for request in (
+        {"execute": "qmp_capabilities"},
+        {"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "a"}]}},
+    ):
+        qmp.write(json.dumps(request).encode() + b"\n")
+        qmp.flush()
+        expect("return")
+
+
 def interact(proc, tmp, server, runtime=False, shared=False, check_keys=False):
     passed = set()
     for raw in proc.stdout:
@@ -49,14 +72,8 @@ def interact(proc, tmp, server, runtime=False, shared=False, check_keys=False):
             with socket.socket(socket.AF_UNIX) as monitor:
                 monitor.settimeout(5)
                 monitor.connect(str(tmp / "mon"))
-                monitor.recv(4096)
-                monitor.sendall(b"sendkey a\n")
-                response = b""
-                while b"(qemu)" not in response:
-                    chunk = monitor.recv(4096)
-                    if not chunk:
-                        raise RuntimeError("QEMU monitor disconnected")
-                    response += chunk
+                with monitor.makefile("rwb") as qmp:
+                    send_key(qmp)
         elif line == "READY shell":
             proc.stdin.write(b'echo PASS "$((6*7))"; /bin/busybox poweroff -f\n')
             proc.stdin.flush()
@@ -132,7 +149,7 @@ slink /lib/ld-musl-aarch64.so.1 libc.so 777 0 0
         "none",
         "-serial",
         "stdio",
-        "-monitor",
+        "-qmp",
         "unix:mon,server=on,wait=off",
         "-no-reboot",
         "-kernel",

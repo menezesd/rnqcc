@@ -41884,6 +41884,28 @@ fn grouped_cleanup_and_unsized_compound_arrays() {
 }
 
 #[test]
+fn x86_asm_register_variables_bind_generic_inputs_and_outputs() {
+    let code = r#"
+        long transfer(long n) {
+            register long input asm("%" "rax") = n + 1;
+            register long output __asm__("rdx");
+            asm volatile("movq %1,%0" : "=r"(output) : "r"(input));
+            return output;
+        }
+        int main(void) { return transfer(41) != 42; }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        let asm = assembly_with_flags("fixed-register-vars", code, "x86_64-linux", &[opt]);
+        assert!(asm.contains("movq %rax,%rdx"), "{asm}");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            compile_and_run("fixed-register-vars", code, &[opt]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
 fn x86_asm_address_inputs_and_fixed_outputs_respect_operand_lifetimes() {
     let source = r#"
         unsigned long addr(long *p) {

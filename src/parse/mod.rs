@@ -2457,6 +2457,21 @@ impl Parser {
                     self.advance()?;
                 }
                 Some(Token::AsmLabel(label)) => {
+                    // A local register variable can bind an otherwise generic
+                    // "r" operand. Linux spells these with a leading '%' and
+                    // sometimes concatenates two string literals (put_user).
+                    // Keep the label for symbol renames on other declarations.
+                    if self.target.arch == Arch::X86_64 {
+                        attrs.argument_register = match label.strip_prefix('%').unwrap_or(&label) {
+                            "rax" | "eax" | "ax" | "al" => Some('a'),
+                            "rbx" | "ebx" | "bx" | "bl" => Some('b'),
+                            "rcx" | "ecx" | "cx" | "cl" => Some('c'),
+                            "rdx" | "edx" | "dx" | "dl" => Some('d'),
+                            "rsi" | "esi" | "si" | "sil" => Some('S'),
+                            "rdi" | "edi" | "di" | "dil" => Some('D'),
+                            _ => None,
+                        };
+                    }
                     self.pending_asm_label = Some(label);
                     self.advance()?;
                 }

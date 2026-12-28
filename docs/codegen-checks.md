@@ -464,8 +464,11 @@ python3 scripts/x86_64_varargs_abi_smoke.py --kernel "$work/bzImage" --cross-gcc
 On an x86-64 Linux host, `--cross-gcc gcc` works too. The build audits
 Kbuild's saved compiler commands, including the 16-bit setup and the
 decompressor's unbraced `while (1) asm("hlt");`. The tested build recorded
-601 x86-64 and 20 real-mode C commands. The boot check requires PID 1 to
-pass and the guest to reboot. Two more boots test variadic calls in both
+601 x86-64 and 20 real-mode C commands. PID 1 checks the initial argument
+count and the `/init` path before rebooting. This exercises the kernel's
+`put_user` call, which binds a generic inline assembly operand to `%rax`.
+Losing that binding used to replace `argc` with a stack address and crash
+musl before `main`. Two more boots test variadic calls in both
 directions at both optimization levels. Nightly saves the build, serial
 and ABI logs with `kernel-commands.tsv` in `x86-kernel-logs`. This small
 configuration disables objtool on all hosts.

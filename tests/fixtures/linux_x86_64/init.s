@@ -1,6 +1,8 @@
 .text
 .global _start
 _start:
+    mov (%rsp),%rdi
+    lea 8(%rsp),%rsi
     call main
     test %eax,%eax
     jnz 1f

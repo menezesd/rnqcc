@@ -12,7 +12,7 @@ binary. Each milestone should have a reproducible end-to-end test.
 | x86 32-bit and 16-bit | Direct ELF passed mixed Clang calls, pointer and data probes in both x86 modes. | Check the inline assembly used by the Linux setup objects. |
 | Native ELF writer | The standalone path and the regular driver at `-O0` and `-O2` passed mixed calls and data relocations on five targets. | Add TLS and short vector coverage. |
 | RISC-V 64 | RV64IM passed mixed calls, recursion, stack arguments and static storage tests in Unicorn. | Exercise these cases under Linux. |
-| SIMD and register allocation | The AArch64 array loops use NEON. The scalar recurrence no longer needs an extra register copy. | Reduce the cost of keeping values live across calls in the pressure workload. |
+| SIMD and register allocation | The AArch64 array loops use NEON. Balancing the unsigned sum reduced pressure benchmark CPU time by 28%. | Reduce the frame and stack traffic for values live across calls. |
 | DWARF | Direct ELF supports DWARF 4 function lines, parameters and local stack locations. | Add statement positions, prologue-aware locations and debugger tests. |
 
 Further compatibility targets include U-Boot, Doom or Quake, systemd, Mesa
@@ -153,7 +153,7 @@ extended the dependency chain. After coalescing that copy and folding a
 shift, the optimized kernel took 51.01 ms versus 63.67 ms before the fix
 and 51.35 ms at `-O0` on an Apple M5 Max (50,000 rounds, 11 runs).
 The [benchmark results](codegen-checks.md#integer-loop) include checksums,
-the four other workloads and the remaining gap on register pressure.
+the four other workloads and a [follow-up on register pressure](codegen-checks.md#loop-carried-unsigned-sums).
 
 Nightly saves timings and static assembly metrics for both
 `scripts/codegen_bench.py` and `scripts/codegen_bench.py --suite --scalar`

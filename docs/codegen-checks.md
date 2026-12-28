@@ -60,9 +60,25 @@ The register written by the first `mul` feeds the `lsr` and the next XOR.
 
 The fix reduced the kernel's optimized CPU time by about 20% on this machine.
 The small differences between branch timings are within the variation seen
-across runs. Register pressure remains a useful follow-up. That workload
-keeps eight values live across a call, and the optimized rnqcc function
-still has 15 stack references and a 112-byte frame.
+across runs.
+
+### Loop-carried unsigned sums
+
+In `pressure`, eight values stay live across a call to `adjust`. Previously
+all eight additions before that call depended on the previous iteration's
+result. The loop optimizer now sums the independent terms in a balanced
+tree and adds the accumulator last. It only regroups consecutive additions
+of the same unsigned type with private, single-use intermediate results.
+The loads stay in order. On AArch64 the function still has 74 instructions,
+15 stack references and a 112-byte frame.
+
+Repeating the suite command above with `7fe6eb9` as the baseline gave the
+following median child CPU times for the unchanged workload on a busy M5
+Max. Compare results within this run. Each executable printed `2028487851`.
+
+| Baseline -O2 | rnqcc -O2 | rnqcc -O2 without vectorization | Clang -O2 | GCC 15 -O2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 55.57 ms | 40.19 ms | 39.26 ms | 40.08 ms | 37.03 ms |
 
 ## Project checks
 

@@ -6,6 +6,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::alias::{Access, PointsTo};
 use super::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 
+mod sums;
+
 // ============================================================
 // Loop-Invariant Code Motion
 // ============================================================
@@ -124,6 +126,7 @@ pub(super) fn loop_invariant_code_motion(
     for target in &loops {
         target.blocks.for_each(|id| visits[id as usize] += 1);
     }
+    changed |= sums::balance(cfg, &visits, &licm);
     for target in &loops {
         let mut overlaps = false;
         target

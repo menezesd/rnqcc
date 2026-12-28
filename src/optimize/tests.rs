@@ -3032,3 +3032,67 @@ fn known_booleans_branch_straight_to_their_destination() {
         .count();
     assert_eq!(branches, 2, "{:#?}", func.body);
 }
+
+#[test]
+fn balances_only_private_unsigned_sums_with_a_loop_carried_operand() {
+    let [p, q, r, s] = [
+        "__rnqcc_tmp.0",
+        "__rnqcc_tmp.1",
+        "__rnqcc_tmp.2",
+        "__rnqcc_tmp.3",
+    ];
+    let add = |a, b, dst| TackyInstr::Binary {
+        op: TackyBinaryOp::Add,
+        left: v(a),
+        right: v(b),
+        dst: v(dst),
+    };
+    let chain = [
+        add("a", "x", p),
+        add(p, "b", q),
+        add(q, "c", r),
+        add(r, "d", s),
+    ];
+    let balanced = [
+        add("a", "b", p),
+        add("c", "d", q),
+        add(p, q, r),
+        add("x", r, s),
+    ];
+    let run = |ty, b_type, shared, escaped| {
+        let mut types: IndexMap<_, _> = ["x", "a", "b", "c", "d", p, q, r, s]
+            .into_iter()
+            .map(|n| (n.to_string(), ty))
+            .collect();
+        types.insert("b".into(), b_type);
+        let mut body = vec![
+            TackyInstr::Jump("loop".into()),
+            TackyInstr::Label("loop".into()),
+        ];
+        body.extend(chain.clone());
+        body.extend([
+            TackyInstr::Copy {
+                src: v(s),
+                dst: v("x"),
+            },
+            TackyInstr::JumpIfNotZero(v("again"), "loop".into()),
+            TackyInstr::Return(v(if shared { q } else { "x" })),
+        ]);
+        let mut func = empty_function(body);
+        let mut globals = HashSet::new();
+        if escaped {
+            globals.insert("b".to_string());
+        }
+        optimize_function(&mut func, &flags_with_licm(), &types, &globals);
+        func.body
+    };
+    for ty in [CType::UInt, CType::ULong] {
+        assert_eq!(&run(ty, ty, false, false)[2..6], &balanced);
+        assert_eq!(&run(ty, ty, true, false)[2..6], &chain);
+        assert_eq!(&run(ty, ty, false, true)[2..6], &chain);
+    }
+    for ty in [CType::Int, CType::Double, CType::Pointer] {
+        assert_eq!(&run(ty, ty, false, false)[2..6], &chain);
+    }
+    assert_eq!(&run(CType::UInt, CType::ULong, false, false)[2..6], &chain);
+}

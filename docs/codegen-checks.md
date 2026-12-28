@@ -430,6 +430,32 @@ The disk, device initramfs and monitor socket are temporary.
 
 ### Linux 6.6.1 x86-64
 
+The [nightly job](../.github/workflows/linux-nightly.yml) builds a fresh
+kernel with `CC=rnqcc` using the [test configuration](../tests/fixtures/linux_x86_64/linux.config).
+Use a separate tree for each compiler build. With LLVM 19, GNU Make, cpio
+and QEMU on PATH, run these commands from the repository root.
+
+```sh
+cargo build --release --locked
+work=target/linux-x86
+python3 scripts/linux_sources.py "$work" --kernel-only
+scripts/linux_kernel.sh "$work" x86_64
+python3 scripts/linux_x86_64_boot.py "$work/linux-6.6.1" --kernel "$work/bzImage"
+python3 scripts/x86_64_varargs_abi_smoke.py --kernel "$work/bzImage"
+python3 scripts/x86_64_varargs_abi_smoke.py --kernel "$work/bzImage" --cross-gcc x86_64-linux-gnu-gcc
+```
+
+On an x86-64 Linux host, `--cross-gcc gcc` works too. The build audits
+Kbuild's saved compiler commands, including the 16-bit setup and the
+decompressor's unbraced `while (1) asm("hlt");`. The tested build recorded
+601 x86-64 and 20 real-mode C commands. The boot check requires PID 1 to
+pass and the guest to reboot. Two more boots test variadic calls in both
+directions at both optimization levels. Nightly saves the build, serial
+and ABI logs with `kernel-commands.tsv` in `x86-kernel-logs`. This small
+configuration disables objtool on all hosts.
+
+#### Relinking an existing Clang kernel
+
 Use a separate, disposable in-tree LLVM build. Start with the following
 settings on a Linux host with the usual kernel build dependencies.
 

@@ -1,4 +1,4 @@
-name: ARM64 Linux and compiler checks
+name: Linux builds and compiler checks
 on:
   workflow_dispatch:
   schedule:
@@ -12,6 +12,42 @@ defaults:
     shell: bash
 
 jobs:
+  x86-kernel:
+    name: x86-64 Linux boot and variadic ABI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install kernel and emulator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 llvm-19 lld-19 gcc qemu-system-x86 \
+            flex bison libelf-dev libssl-dev bc cpio
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Build compiler
+        run: cargo build --release --locked
+      - name: Build and audit the x86-64 kernel and real-mode setup
+        run: |
+          python3 scripts/linux_sources.py target/linux-x86 --kernel-only
+          scripts/linux_kernel.sh target/linux-x86 x86_64 2>&1 | tee target/x86-build.log
+      - name: Boot the rnqcc initramfs and check PID 1
+        run: |
+          python3 scripts/linux_x86_64_boot.py target/linux-x86/linux-6.6.1 \
+            --kernel target/linux-x86/bzImage 2>&1 | tee target/x86-boot.log
+      - name: Run mixed Clang and GCC variadic calls under QEMU
+        run: |
+          python3 scripts/x86_64_varargs_abi_smoke.py --kernel target/linux-x86/bzImage \
+            2>&1 | tee target/x86-clang.log
+          python3 scripts/x86_64_varargs_abi_smoke.py --kernel target/linux-x86/bzImage \
+            --cross-gcc gcc 2>&1 | tee target/x86-gcc.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: x86-kernel-logs
+          path: |
+            target/x86-*.log
+            target/linux-x86/kernel-commands.tsv
   distribution:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -37,9 +37,6 @@ pub struct Lexer {
     line_starts: Vec<usize>,
     line_map: Option<Vec<SourceLineMapping>>,
     pending_tokens: VecDeque<Token>,
-    /// True right after `;`, `{`, `}`, or `:` (or at the start of input),
-    /// where a basic `asm("...")` is a statement rather than an asm label.
-    at_statement_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +191,6 @@ impl Lexer {
             line_starts,
             line_map: None,
             pending_tokens: VecDeque::new(),
-            at_statement_start: true,
         }
     }
 
@@ -207,7 +203,6 @@ impl Lexer {
             line_starts,
             line_map: Some(line_map),
             pending_tokens: VecDeque::new(),
-            at_statement_start: true,
         }
     }
 
@@ -1387,7 +1382,7 @@ impl Lexer {
         })
     }
 
-    fn read_identifier_or_keyword(&mut self) -> Result<Token, String> {
+    fn read_identifier_or_keyword(&mut self, tokens: &[SpannedToken]) -> Result<Token, String> {
         let mut word = String::new();
         while let Some((ch, len)) = self.peek_ident_continue() {
             word.push(ch);
@@ -1502,7 +1497,8 @@ impl Lexer {
                         self.pending_tokens.extend(tokens);
                         return Ok(first);
                     }
-                    if !self.at_statement_start && !asm_volatile {
+                    let statement_start = Self::asm_starts_statement(tokens);
+                    if !statement_start && !asm_volatile {
                         match text.trim().as_bytes() {
                             [b'"', b'x' | b'w', n @ b'0'..=b'8', b'"'] => {
                                 return Ok(Token::AsmArgumentRegister(
@@ -1527,8 +1523,7 @@ impl Lexer {
                             return Ok(Token::AsmLabel(label));
                         }
                     }
-                    if extended || (nonempty_template && (asm_volatile || self.at_statement_start))
-                    {
+                    if extended || (nonempty_template && (asm_volatile || statement_start)) {
                         // Re-lex the parenthesized operands as ordinary tokens.
                         self.pos = open_paren;
                         return Ok(Token::AsmStatement {
@@ -1677,8 +1672,31 @@ impl Lexer {
         Some(tokens)
     }
 
-    /// Distinguish executable templates from empty barriers and symbol-name
-    /// annotations, without mistaking a colon inside a string for an operand.
+    /// A closing parenthesis can finish a function declarator or a control
+    /// condition. Only the latter introduces an unbraced statement.
+    fn asm_starts_statement(tokens: &[SpannedToken]) -> bool {
+        use Token::*;
+        let mut before = tokens.iter().rev().map(|t| &t.token);
+        match before.next() {
+            None | Some(Semicolon | OpenBrace | CloseBrace | Colon | KWElse | KWDo) => true,
+            Some(CloseParen) => {
+                let mut depth = 1;
+                for token in before.by_ref() {
+                    match token {
+                        CloseParen => depth += 1,
+                        OpenParen => depth -= 1,
+                        _ => continue,
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                matches!(before.next(), Some(KWIf | KWWhile | KWFor | KWSwitch))
+            }
+            _ => false,
+        }
+    }
+
     /// The name in an asm label, which is one or more plain string literals.
     fn asm_label_text(text: &str) -> Option<String> {
         let mut label = String::new();
@@ -1694,6 +1712,8 @@ impl Lexer {
         (!label.is_empty()).then_some(label)
     }
 
+    /// Distinguish executable templates from empty barriers and symbol-name
+    /// annotations, without mistaking a colon inside a string for an operand.
     fn asm_template_properties(text: &str) -> (bool, bool) {
         let mut in_string = false;
         let mut escaped = false;
@@ -1808,10 +1828,6 @@ impl Lexer {
             self.skip_whitespace_and_comments()?;
             let start = self.pos;
             if let Some(tok) = self.pending_tokens.pop_front() {
-                self.at_statement_start = matches!(
-                    tok,
-                    Token::Semicolon | Token::OpenBrace | Token::CloseBrace | Token::Colon
-                );
                 tokens.push(SpannedToken {
                     token: tok,
                     span: self.span_for_offsets(start, start),
@@ -2029,7 +2045,7 @@ impl Lexer {
                 }
                 _ if is_ident_start(c) => {
                     self.pos -= 1; // unget
-                    self.read_identifier_or_keyword()?
+                    self.read_identifier_or_keyword(&tokens)?
                 }
                 _ if c == '\\'
                     && self
@@ -2037,7 +2053,7 @@ impl Lexer {
                         .is_some_and(|(ch, _)| is_ident_start(ch)) =>
                 {
                     self.pos -= 1; // unget
-                    self.read_identifier_or_keyword()?
+                    self.read_identifier_or_keyword(&tokens)?
                 }
                 _ if c == '\\' && self.starts_ucn_at(self.pos - 1) => {
                     let reason = self
@@ -2074,10 +2090,6 @@ impl Lexer {
 
             // Filter out ignored annotations and extensions.
             if tok != Token::Skip {
-                self.at_statement_start = matches!(
-                    tok,
-                    Token::Semicolon | Token::OpenBrace | Token::CloseBrace | Token::Colon
-                );
                 tokens.push(SpannedToken {
                     token: tok,
                     span: self.span_for_offsets(start, self.pos),
@@ -2343,6 +2355,12 @@ mod tests {
             "void f(void) { asm volatile(\"nop\"); }",
             "void f(int x) { asm(\"add %0, %0, #1\" : \"+r\"(x)); }",
             "void f(void) { asm(\"nop\"); }",
+            r#"void f(void) { while (1) asm("hlt"); }"#,
+            r#"void f(int x) { if ((x + 1)) asm("nop"); }"#,
+            r#"void f(int x) { if (x) return; else asm("nop"); }"#,
+            r#"void f(int n) { for (; n; --n) asm("nop"); }"#,
+            r#"void f(int n) { do asm("nop"); while (--n); }"#,
+            r#"void f(int x) { switch (x) asm("nop"); }"#,
         ] {
             let tokens = lex(source)?;
             assert!(

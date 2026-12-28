@@ -43634,6 +43634,21 @@ fn aarch64_got_relocations_use_asm_labels_for_weak_functions_and_objects() {
 }
 
 #[test]
+fn basic_asm_after_a_condition_is_a_statement() {
+    let source = r#"
+        extern int check(void) asm("check_renamed");
+        void stop(void) { while (1) asm("hlt"); }
+        void branch(void) { if (check()) asm("nop"); else asm("pause"); }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        let asm = assembly_with_flags("asm-condition", source, "x86_64-linux", &[opt]);
+        for text in ["hlt", "check_renamed", "nop", "pause"] {
+            assert!(asm.contains(text), "{opt} expected {text} in {asm}");
+        }
+    }
+}
+
+#[test]
 fn asm_labels_name_functions_and_variables() {
     let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
     let main = format!(

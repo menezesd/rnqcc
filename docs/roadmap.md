@@ -7,7 +7,7 @@ binary. Each milestone should have a reproducible end-to-end test.
 | Milestone | Current evidence | Next acceptance test |
 | --- | --- | --- |
 | Native x86-64 variadic ABI | Mixed rnqcc and Clang calls passed on macOS. Clang and GCC each passed both directions with rnqcc as Linux PID 1, including vectors and complex values. | Extend the matrix to wider vectors with AVX enabled. |
-| Direct kernel Kbuild | Linux 6.6.1 ARM64 built from clean sources with `CC=rnqcc` and passed QEMU device tests. | Validate additional configurations and the x86 boot path. |
+| Direct kernel Kbuild | Linux 6.6.1 ARM64 and [x86-64](codegen-checks.md#linux-661-x86-64) booted under QEMU with `CC=rnqcc`, including x86 real-mode setup. | Validate additional configurations with objtool enabled. |
 | musl libc | Static and shared musl 1.2.5 booted with BusyBox 1.36.1. The 370 libc-test runs matched the Clang control, including dynamic loading and TLS. | Expand math coverage and check newer musl releases against the same inputs. |
 | x86 32-bit and 16-bit | Direct ELF passed mixed Clang calls, pointer and data probes in both x86 modes. | Check the inline assembly used by the Linux setup objects. |
 | Native ELF writer | The standalone path and the regular driver at `-O0` and `-O2` passed mixed calls and data relocations on five targets. | Add TLS and short vector coverage. |

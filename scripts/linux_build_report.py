@@ -47,6 +47,9 @@ def audit(tree, target, report):
         if not any(mode == "code16" and src == "arch/x86/boot/main.c"
                    for mode, src, _ in records):
             raise SystemExit("Missing real-mode setup compiler records")
+        if not any(mode == "x86_64" and src == "arch/x86/boot/compressed/error.c"
+                   for mode, src, _ in records):
+            raise SystemExit("Missing x86-64 decompressor compiler records")
     report.write_text("target\tsource\toutput\n" + "".join(
         "\t".join(record) + "\n" for record in records
     ))

@@ -41398,6 +41398,53 @@ fn check_native_object(obj: &TempPath, class: u8, machine: u8, debug: bool) -> V
 }
 
 #[test]
+fn riscv_c_driver_keeps_float_abi_macros_and_object_flags_in_sync() {
+    let src = TempPath::new("riscv-abi", "c");
+    let obj = TempPath::new("riscv-abi", "o");
+    std::fs::write(
+        src.path(),
+        r#"
+        #if defined(__riscv_float_abi_soft) && !defined(__riscv_flen)
+        int soft(void) { return 0; }
+        #elif defined(__riscv_float_abi_double) && __riscv_flen == 64
+        int hard(void) { return 1; }
+        #else
+        #error "inconsistent RISC-V float ABI"
+        #endif
+    "#,
+    )
+    .unwrap();
+    for (flags, expected, symbol) in [
+        (&["-mabi=lp64d", "-mabi=lp64"][..], 0, "soft"),
+        (&["-mabi=lp64", "-mabi=lp64d"][..], 4, "hard"),
+        (&["-mgeneral-regs-only"][..], 0, "soft"),
+        (&[][..], 4, "hard"),
+    ] {
+        for native in [false, true] {
+            let mut cmd = Command::new(rnqcc());
+            if native {
+                cmd.arg("--native-elf");
+            }
+            let output = cmd
+                .args(["--target", "riscv64-linux", "-c", "--internal-cpp"])
+                .args(flags)
+                .arg(src.path())
+                .arg("-o")
+                .arg(obj.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{flags:?}: {}", stderr(output));
+            let bytes = check_native_object(&obj, 2, 243, false);
+            assert_eq!(bytes[48] & 6, expected, "EF_RISCV_FLOAT_ABI {flags:?}");
+            assert!(
+                bytes.split(|b| *b == 0).any(|s| s == symbol.as_bytes()),
+                "{flags:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_elf_driver_preprocesses_each_optimization_mode_without_debug_info() {
     let src = TempPath::new("native-driver", "c");
     std::fs::write(

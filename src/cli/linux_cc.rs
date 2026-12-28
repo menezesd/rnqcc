@@ -429,7 +429,7 @@ pub(super) fn run(args: Vec<OsString>, target: &str) -> Result<(), String> {
     if super::vectorization_flag(args) == Some(false) {
         cc.push("-fno-tree-vectorize".into());
     }
-    if has("-mgeneral-regs-only") || has("-mno-sse") || has("-mabi=lp64") {
+    if super::general_regs_only(args, target == "riscv64-linux") || has("-mno-sse") {
         cc.push("-mgeneral-regs-only".into());
     }
     if let Some(pic) = args

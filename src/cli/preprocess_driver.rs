@@ -5436,8 +5436,8 @@ fn apply_codegen_flags(
     target: &Target,
     flags: &[OsString],
 ) {
-    let flags = || flags.iter().rev().filter_map(|s| s.to_str());
-    if let Some(flag) = flags().find(|s| super::pic_flag(s).is_some()) {
+    let mut flags_rev = flags.iter().rev().filter_map(|s| s.to_str());
+    if let Some(flag) = flags_rev.find(|s| super::pic_flag(s).is_some()) {
         if super::pic_flag(flag) == Some(true) {
             let level = if flag.starts_with("-fP") { "2" } else { "1" };
             for name in ["__PIC__", "__pic__"] {
@@ -5450,10 +5450,9 @@ fn apply_codegen_flags(
             }
         }
     }
-    let general_only = flags().any(|s| s == "-mgeneral-regs-only");
+    let general_only = super::general_regs_only(flags, target.arch == Arch::Riscv64);
     if target.arch == Arch::Riscv64 {
-        let abi = flags().find(|s| s.starts_with("-mabi="));
-        if general_only || abi == Some("-mabi=lp64") {
+        if general_only {
             macros.remove("__riscv_flen");
             macros.remove("__riscv_float_abi_double");
             define_builtin_macro(macros, "__riscv_float_abi_soft", "1");

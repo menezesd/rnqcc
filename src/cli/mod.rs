@@ -1416,8 +1416,9 @@ pub fn external_cpp_target_macro_args(target: &Target, flags: &[OsString]) -> Ve
                     "-D__riscv=1",
                     "-D__CHAR_UNSIGNED__=1",
                     "-D__riscv_xlen=64",
-                    "-D__riscv_float_abi_double=1",
-                    "-D__riscv_flen=64",
+                    "-U__riscv_float_abi_double",
+                    "-U__riscv_float_abi_soft",
+                    "-U__riscv_flen",
                     "-D__riscv_mul=1",
                     "-D__riscv_div=1",
                     "-D__riscv_atomic=1",
@@ -1425,6 +1426,12 @@ pub fn external_cpp_target_macro_args(target: &Target, flags: &[OsString]) -> Ve
                 ]
                 .map(OsString::from),
             );
+            if general_regs_only(flags, true) {
+                args.push("-D__riscv_float_abi_soft=1".into());
+            } else {
+                args.push("-D__riscv_float_abi_double=1".into());
+                args.push("-D__riscv_flen=64".into());
+            }
         }
         Arch::X86_64 => {
             args.push(OsString::from("-D__x86_64__=1"));
@@ -1902,6 +1909,18 @@ fn pic_flag(s: &str) -> Option<bool> {
     }
 }
 
+// The last -mabi= wins. Keep preprocessing, assembly and C code generation
+// in sync when a build system appends flags to its toolchain defaults.
+fn general_regs_only(flags: &[OsString], riscv: bool) -> bool {
+    flags.iter().any(|s| s == "-mgeneral-regs-only")
+        || (riscv
+            && flags
+                .iter()
+                .rev()
+                .find_map(|a| a.to_str()?.strip_prefix("-mabi="))
+                == Some("lp64"))
+}
+
 fn integrated_assembly(
     target: Target,
     path: &str,
@@ -1920,9 +1939,7 @@ fn integrated_assembly(
         std::fs::read(path).map_err(|err| format!("could not read {path}: {err}"))?
     };
     let opts = compile::CompatibilityOptions {
-        general_regs_only: flags
-            .iter()
-            .any(|s| s == "-mgeneral-regs-only" || s == "-mabi=lp64"),
+        general_regs_only: general_regs_only(flags, target.arch == Arch::Riscv64),
         ..Default::default()
     };
     let object = rnqcc::backend::llvm::Machine::new(target, opts)?.assemble_for(&source, march)?;
@@ -2386,9 +2403,10 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 .rev()
                 .find(|arg| arg.to_string_lossy().starts_with("-mcmodel="))
                 .is_some_and(|arg| arg == "-mcmodel=kernel"),
-            general_regs_only: extra_preprocessor_args
-                .iter()
-                .any(|arg| arg == "-mgeneral-regs-only"),
+            general_regs_only: general_regs_only(
+                &extra_preprocessor_args,
+                target.arch == Arch::Riscv64,
+            ),
             freestanding: extra_preprocessor_args
                 .iter()
                 .any(|arg| arg == "-ffreestanding"),

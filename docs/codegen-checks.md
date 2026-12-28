@@ -10,37 +10,59 @@ are still useful for isolating individual kernel objects.
 
 ## Integer loop
 
-Save the earlier release executable before rebuilding rnqcc, then run
+Save the previous release binary as `target/baseline-rnqcc` before rebuilding.
+Use a real GCC installation for `--gcc`. On Apple Silicon we used GCC 15 and
+the system Clang.
 
 ```sh
 cargo build --release --locked
-python3 scripts/codegen_bench.py --baseline /path/to/baseline --gcc gcc-mp-15 --repeat 7 --rounds 50000
+python3 scripts/codegen_bench.py --baseline target/baseline-rnqcc --gcc gcc-mp-15 \
+    --scalar --repeat 11 --rounds 50000 --json target/kernel.json
+python3 scripts/codegen_bench.py --baseline target/baseline-rnqcc --gcc gcc-mp-15 \
+    --suite --scalar --repeat 11 --rounds 50000 --json target/suite.json
 ```
 
-All ten executables printed `2215351809`. Each round walks 1,024 unsigned
-integers. Times below are median child CPU milliseconds, including startup.
-The script also reports wall time. Other builds ran concurrently, so timing
-differences need confirmation on an idle machine.
+These are median child CPU milliseconds on an Apple M5 Max, including startup.
+The first command builds `benches/codegen.c` as a complete program. The
+second links each candidate's `benches/workloads.c` with the same separately
+compiled driver. All compilers and modes agreed on each checksum. The
+baseline is the release build immediately before the register allocator
+and immediate shift changes.
 
-| Compiler | Flags | Build CPU ms | Run CPU ms | Binary bytes | Kernel instructions | Stack references | Frame bytes |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Clang | -O0 | 95.76 | 105.78 | 33688 | 41 | 21 | 32 |
-| Clang | -O1 | 101.57 | 87.42 | 33688 | 20 | 0 | 0 |
-| Clang | -O2 | 106.67 | 86.9 | 33688 | 20 | 0 | 0 |
-| GCC 15 | -O0 | 172.57 | 204.37 | 33512 | 44 | 21 | 32 |
-| GCC 15 | -O1 | 182.23 | 86.23 | 33512 | 17 | 0 | 0 |
-| GCC 15 | -O2 | 187.46 | 87.01 | 33512 | 19 | 0 | 0 |
-| rnqcc before changes | default | 155.97 | 91.02 | 33544 | 34 | 0 | 64 |
-| rnqcc before changes | --optimize | 154.79 | 129.94 | 33544 | 33 | 0 | 64 |
-| rnqcc | default | 157.47 | 89.55 | 33544 | 26 | 0 | 0 |
-| rnqcc | --optimize | 155.79 | 106.38 | 33544 | 23 | 0 | 0 |
+| Workload | Baseline -O2 | rnqcc -O0 | rnqcc -O2 without vectorization | rnqcc -O2 | Clang -O2 | GCC 15 -O2 | Checksum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Integer kernel | 63.67 | 51.35 | 51.19 | 51.01 | 50.80 | 52.01 | 2215351809 |
+| Arrays | 3.91 | 19.63 | 16.73 | 3.78 | 3.89 | 13.97 | 939424367 |
+| Floating point | 3.84 | 19.43 | 14.40 | 3.71 | 3.88 | 13.68 | 306276411 |
+| Register pressure | 32.01 | 42.80 | 32.03 | 31.86 | 19.93 | 20.42 | 2028487851 |
+| Branches | 52.31 | 50.89 | 51.29 | 51.25 | 66.21 | 49.46 | 1807614032 |
 
-The instruction and stack columns describe the emitted `kernel` function.
-They count static instructions and explicit stack accesses. The frame column
-counts stack subtractions. A reserved frame can have zero accesses.
-The optimized kernel uses a scaled load and advances the scaled index by 37
-each iteration. The default build still multiplies the index. Its lower run
-time in this sample shows why instruction count alone cannot predict speed.
+### Why the optimized kernel slowed down
+
+The original 10,000-round case reproduced the slowdown at 11.02 ms
+unoptimized and 13.59 ms optimized. Disabling vectorization gave 13.52 ms.
+The optimized function made no stack accesses. Its multiply fed both the
+next iteration's XOR and a right shift. The allocator kept two copies of
+that 32-bit product, adding a move on the path back to the next iteration.
+
+In a separate check we interleaved 15 runs of each assembly variant at
+50,000 rounds. The original loop took 63.17 ms. Writing the multiply result
+directly to the accumulator took 50.76 ms. Replacing the removed instruction
+with a `nop` took 51.23 ms. Changing an unrelated index move to a 64-bit
+move left the cost at 62.69 ms. All variants printed `2215351809`.
+
+The allocator now recognizes full copies between two known 32-bit integers
+and gives priority to copies that keep both values live. It preserves the
+upper bits of a live wider source when a cast truncates it. AArch64 can read
+the product directly in an immediate shift. To inspect the generated loop,
+run `target/release/rnqcc -O2 -S benches/codegen.c -o target/kernel.s`.
+The register written by the first `mul` feeds the `lsr` and the next XOR.
+
+The fix reduced the kernel's optimized CPU time by about 20% on this machine.
+The small differences between branch timings are within the variation seen
+across runs. Register pressure remains a useful follow-up. That workload
+keeps eight values live across a call, and the optimized rnqcc function
+still has 15 stack references and a 112-byte frame.
 
 ## Project checks
 
@@ -98,6 +120,9 @@ preprocessor compile run passed 1,976 cases, with two GCC GIMPLE skips.
 The internal preprocessor compile run passed 1,975 cases and also skipped
 `pr110386-2.c` (Linux intrinsics). The runs used the same compiler build,
 before the final incomplete-array pointer and AArch64 atomic fixes.
+A separate rerun of GCC 12.4.0 passed all 1,609 selected execution cases
+with both the host and internal preprocessors. This includes the older
+`memset-2.c`, `memset-3.c` and `pr15262-1.c` callers without prototypes.
 See [the runner notes](c-subset.md#real-project-compatibility-work) for cases
 that stop after assembly generation.
 
@@ -115,7 +140,8 @@ the default optimization mode unless noted.
 | Wren 0.4.0 | 862 tests passed with 3,855 expectations in each of default and optimized builds. |
 | Brotli 1.1.0 | Static CMake build, all 14 CTest cases passed. |
 | PCRE2 10.44 | CMake with `PCRE2_SUPPORT_JIT=ON`, all four CTest cases passed, including JIT. |
-| TinyCC 0.9.28rc (mob snapshot) | rnqcc built tcc. Compiled and ran Hello World and a sum loop. The upstream tests passed with `make -C tests CC=clang all` using Clang for reference programs. Compiling the reference program itself with rnqcc still encounters duplicate block-local labels in `statement_expr_test`. |
+| TinyCC 0.9.28rc | Built TinyCC and passed the upstream test target with rnqcc as the configured compiler. Both rnqcc optimization modes matched Clang on all 1,017 lines of `tcctest.c`, including `statement_expr_test` and `local_label_test`. |
+| SQLite 3.50.4 | `scripts/sqlite_oracle.py` passed with both preprocessors. The rnqcc-built shell created a database, Clang's shell updated it, and queries from both shells agreed. |
 | nginx 1.26.2 | Disabled the rewrite and gzip modules. Validated the configuration with `nginx -t` and served a static file on loopback with byte-identical contents. |
 | GNU Make 4.4.1 | Disabled NLS and Guile. All 1,418 tests passed in the physical build path with GNU ar. The test compiler wrapper set `CC=/usr/bin/clang` for host tools and `TMPDIR=/tmp` to keep the cached NEON header outside the harness's scratch directory. |
 | libxml2 2.12.9 | Static build without Python, zlib, lzma or dynamic modules. `make check` completed, including 288,722 API cases and 1,384 fuzz inputs. |
@@ -134,6 +160,68 @@ do
     ./caller-clang >clang.out && ./caller-rnqcc >rnqcc.out && cmp clang.out rnqcc.out || exit 1
 done
 ```
+
+### TinyCC statement expressions on Apple Silicon
+
+Use an unpacked TinyCC mob snapshot at
+`ec246b34fea6d0ff5851f954194a9cfa392067ce` and set `RNQCC` to the absolute
+path of the rnqcc release binary. From a clean TinyCC source directory run
+
+```sh
+./configure --cc="$RNQCC"
+gmake -j6
+gmake test
+cd tests
+gmake -B CC=clang test.ref
+cp test.ref clang.ref
+gmake -B CC="$RNQCC" test.ref
+cmp clang.ref test.ref
+"$RNQCC" -I.. -flat_namespace -w -O2 -std=gnu99 -fno-omit-frame-pointer \
+    tcctest.c -o tcctest.opt
+./tcctest.opt >optimized.ref
+cmp clang.ref optimized.ref
+```
+
+The reference target uses `-O0`. Rebuilding that target forces the selected
+compiler to handle the repeated block-local labels. The executable also
+checks nested frame addresses, expression types and variadic formatting.
+
+### TinyCC on Linux
+
+Use the same unmodified snapshot and a fresh source tree. The Linux test
+also exercises function alignment, renamed weak symbols and references to
+undefined functions in unreachable branches. The x86-64 run adds byte
+registers and tied assembly operands.
+Generate a separate reference for each host compiler because the
+preprocessor selects different parts of the test.
+
+```sh
+set -e
+for cc in gcc clang; do
+    ./configure --cc="$cc"
+    (
+        cd tests
+        make -B CC="$cc" test.ref
+        for opt in -O0 -O2; do
+            "$RNQCC" --cc "$cc" -I.. -w "$opt" -std=gnu99 -fno-omit-frame-pointer \
+                tcctest.c -o tcctest.rn
+            ./tcctest.rn >rn.ref
+            cmp test.ref rn.ref
+        done
+    )
+done
+```
+
+On Debian 13 the output matched each reference byte for byte at both
+optimization levels.
+
+| Linux target | GCC 14 lines | Clang 19 lines |
+| --- | ---: | ---: |
+| x86-64 | 1,068 | 1,057 |
+| AArch64 | 1,043 | 1,033 |
+
+These comparisons exercise rnqcc on `tcctest.c` directly. The full TinyCC
+build and upstream test target above were checked on Apple Silicon.
 
 ### Ruby 3.3.6 on arm64 Darwin
 

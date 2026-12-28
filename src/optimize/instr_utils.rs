@@ -155,6 +155,11 @@ fn collect_static_refs(
         TackyInstr::LoadLabelAddress(_, dst) => {
             collect_static_val_ref(dst, static_var_names, referenced);
         }
+        TackyInstr::Vector(vector) => {
+            for value in vector.args.iter().chain([&vector.dst]) {
+                collect_static_val_ref(value, static_var_names, referenced);
+            }
+        }
         TackyInstr::InlineAsm(asm) => {
             for operand in &asm.operands {
                 collect_static_val_ref(&operand.val, static_var_names, referenced);
@@ -167,6 +172,131 @@ fn collect_static_refs(
         | TackyInstr::Unreachable
         | TackyInstr::SourceLine(_)
         | TackyInstr::Nop => {}
+    }
+}
+
+/// Visits the name of every variable and function in `instr`. Labels are not
+/// included.
+pub(crate) fn for_each_instr_name_mut(instr: &mut TackyInstr, f: &mut impl FnMut(&mut String)) {
+    let mut val = |val: &mut TackyVal| {
+        if let TackyVal::Var(name) = val {
+            f(name);
+        }
+    };
+    match instr {
+        TackyInstr::SourceLine(_)
+        | TackyInstr::Nop
+        | TackyInstr::Jump(_)
+        | TackyInstr::NonlocalJump(_)
+        | TackyInstr::Label(_)
+        | TackyInstr::Unreachable
+        | TackyInstr::AtomicFence => {}
+        TackyInstr::InlineAsm(asm) => asm.operands.iter_mut().for_each(|op| val(&mut op.val)),
+        TackyInstr::Vector(vector) => {
+            vector.args.iter_mut().for_each(&mut val);
+            val(&mut vector.dst);
+        }
+        TackyInstr::Return(v)
+        | TackyInstr::JumpIndirect(v)
+        | TackyInstr::JumpIfZero(v, _)
+        | TackyInstr::JumpIfNotZero(v, _)
+        | TackyInstr::LoadLabelAddress(_, v)
+        | TackyInstr::FrameAddress { dst: v }
+        | TackyInstr::VaStart { dst: v } => val(v),
+        TackyInstr::Unary { src, dst, .. }
+        | TackyInstr::Copy { src, dst }
+        | TackyInstr::SignExtend { src, dst }
+        | TackyInstr::ZeroExtend { src, dst }
+        | TackyInstr::Truncate { src, dst }
+        | TackyInstr::IntToDouble { src, dst }
+        | TackyInstr::IntToFloat { src, dst }
+        | TackyInstr::DoubleToInt { src, dst }
+        | TackyInstr::FloatToInt { src, dst }
+        | TackyInstr::UIntToDouble { src, dst }
+        | TackyInstr::UIntToFloat { src, dst }
+        | TackyInstr::DoubleToUInt { src, dst }
+        | TackyInstr::FloatToUInt { src, dst }
+        | TackyInstr::FloatToDouble { src, dst }
+        | TackyInstr::DoubleToFloat { src, dst }
+        | TackyInstr::GetAddress { src, dst }
+        | TackyInstr::Load {
+            src_ptr: src, dst, ..
+        }
+        | TackyInstr::Store {
+            src, dst_ptr: dst, ..
+        } => {
+            val(src);
+            val(dst);
+        }
+        TackyInstr::Binary {
+            left, right, dst, ..
+        } => {
+            val(left);
+            val(right);
+            val(dst);
+        }
+        TackyInstr::BuiltinSetjmp { buf, dst, .. } => {
+            val(buf);
+            val(dst);
+        }
+        TackyInstr::BuiltinLongjmp { buf, value } => {
+            val(buf);
+            val(value);
+        }
+        TackyInstr::FunCall {
+            name, args, dst, ..
+        } => {
+            args.iter_mut().for_each(&mut val);
+            val(dst);
+            f(name);
+        }
+        TackyInstr::AtomicFetch { ptr, arg, dst, .. }
+        | TackyInstr::AtomicExchange {
+            ptr,
+            value: arg,
+            dst,
+        } => {
+            val(ptr);
+            val(arg);
+            val(dst);
+        }
+        TackyInstr::AtomicCompareExchange {
+            ptr,
+            expected,
+            desired,
+            dst,
+        }
+        | TackyInstr::AtomicCompareSwap {
+            ptr,
+            expected,
+            desired,
+            dst,
+            ..
+        } => {
+            val(ptr);
+            val(expected);
+            val(desired);
+            val(dst);
+        }
+        TackyInstr::CopyToOffset { src, dst_name, .. } => {
+            val(src);
+            f(dst_name);
+        }
+        TackyInstr::CopyFromOffset { src_name, dst, .. } => {
+            val(dst);
+            f(src_name);
+        }
+        TackyInstr::AddPtr {
+            ptr, index, dst, ..
+        } => {
+            val(ptr);
+            val(index);
+            val(dst);
+        }
+        TackyInstr::CopyStruct { src_name, dst_name } => {
+            f(src_name);
+            f(dst_name);
+        }
     }
 }
 
@@ -286,6 +416,7 @@ pub(crate) fn for_each_instr_defined_var(instr: &TackyInstr, mut f: impl FnMut(&
         TackyInstr::CopyToOffset { dst_name, .. } | TackyInstr::CopyStruct { dst_name, .. } => {
             f(dst_name.as_str());
         }
+        TackyInstr::Vector(vector) => push_val_var_ref(&vector.dst, &mut f),
         TackyInstr::InlineAsm(asm) => {
             for val in asm.written_vals() {
                 if let TackyVal::Var(name) = val {
@@ -387,6 +518,11 @@ pub(crate) fn for_each_instr_source_var(instr: &TackyInstr, mut f: impl FnMut(&s
         } => f(name.as_str()),
         TackyInstr::CopyFromOffset { src_name, .. } => f(src_name.as_str()),
         TackyInstr::CopyStruct { src_name, .. } => f(src_name.as_str()),
+        TackyInstr::Vector(vector) => {
+            for val in &vector.args {
+                push_val_var_ref(val, &mut f);
+            }
+        }
         TackyInstr::InlineAsm(asm) => {
             for val in asm.read_vals() {
                 push_val_var_ref(val, &mut f);
@@ -435,6 +571,7 @@ mod tests {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,

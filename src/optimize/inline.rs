@@ -8,6 +8,10 @@ struct InlineCandidate {
     params: Vec<String>,
     body: Vec<TackyInstr>,
     return_value: Option<TackyVal>,
+    /// Structure returned by value, copied whole at the end of the body.
+    returned_struct: Option<String>,
+    struct_groups: Vec<(usize, usize, Vec<bool>)>,
+    hfa_groups: Vec<(usize, usize, CType, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,13 +28,23 @@ struct InlineExpansion<'a> {
     metadata: Vec<InlineMetadataCopy>,
 }
 
-pub(super) fn inline_functions(program: &mut TackyProgram, static_vars: &HashSet<String>) {
+pub(super) fn inline_functions(
+    program: &mut TackyProgram,
+    static_vars: &HashSet<String>,
+    inline_public: bool,
+) {
     let mut next_call_id = 0;
     // Follow small private call chains from leaves back to callers. A new
     // candidate must still fit the size budget after expanding its children.
     // Recursive groups never become leaves.
     for round in 0..4 {
-        if !inline_round(program, static_vars, &mut next_call_id, round > 0) {
+        if !inline_round(
+            program,
+            static_vars,
+            &mut next_call_id,
+            round > 0,
+            inline_public,
+        ) {
             break;
         }
     }
@@ -41,9 +55,15 @@ fn inline_round(
     static_vars: &HashSet<String>,
     next_call_id: &mut usize,
     followup: bool,
+    inline_public: bool,
 ) -> bool {
-    let mut candidates =
-        collect_inline_candidates(&program.top_level, &program.symbol_types, static_vars);
+    let mut candidates = collect_inline_candidates(
+        &program.top_level,
+        &program.symbol_types,
+        static_vars,
+        &program.var_struct_tags,
+        inline_public,
+    );
     if followup {
         // Avoid multiplying code size in shared wrappers. Relocatable
         // asm-goto needs a separate patch site for each inlined call.
@@ -90,12 +110,16 @@ fn inline_round(
                 &instr,
                 &func.name,
                 &candidates,
-                static_vars,
-                symbols,
+                &InlineContext {
+                    static_vars,
+                    symbols,
+                    array_sizes,
+                    var_struct_tags,
+                },
                 &mut metadata,
                 next_call_id,
             ) {
-                expanded_wrapper |= !func.global;
+                expanded_wrapper |= inline_public || !func.global;
                 rewritten.extend(expansion);
             } else {
                 rewritten.push(instr);
@@ -142,10 +166,29 @@ fn is_relocatable_asm(i: &TackyInstr) -> bool {
             && asm.operands.iter().any(|op| matches!(op.kind, TackyAsmOperandKind::Symbol(_))))
 }
 
+/// A few instructions without labels, which a second copy would define again,
+/// or symbols that belong to the function.
+fn is_short_asm(asm: &TackyInlineAsm) -> bool {
+    !asm.basic
+        && !asm.template.contains([':', '@'])
+        && !asm.template.contains("%=")
+        && asm.template.split(['\n', ';']).count() <= 8
+        && !asm
+            .template
+            .split(['\n', ';'])
+            .any(|line| line.trim_start().starts_with('.'))
+        && !asm
+            .operands
+            .iter()
+            .any(|op| matches!(op.kind, TackyAsmOperandKind::Symbol(_)))
+}
+
 fn collect_inline_candidates(
     top_level: &[TackyTopLevel],
     symbols: &indexmap::IndexMap<String, CType>,
     static_vars: &HashSet<String>,
+    var_struct_tags: &HashMap<String, String>,
+    inline_public: bool,
 ) -> HashMap<String, InlineCandidate> {
     let private: HashSet<_> = top_level
         .iter()
@@ -162,8 +205,11 @@ fn collect_inline_candidates(
             let TackyTopLevel::StaticVar(v) = item else {
                 return None;
             };
-            let (SymbolAttribute::Section(_) | SymbolAttribute::NoInline, name) =
-                SymbolAttribute::from_marker(&v.name)?
+            // Another definition may replace a weak one.
+            let (
+                SymbolAttribute::Section(_) | SymbolAttribute::NoInline | SymbolAttribute::Weak,
+                name,
+            ) = SymbolAttribute::from_marker(&v.name)?
             else {
                 return None;
             };
@@ -175,10 +221,12 @@ fn collect_inline_candidates(
         let TackyTopLevel::Function(func) = top else {
             continue;
         };
-        if placed.contains(func.name.as_str()) {
+        if placed.contains(func.name.as_str()) || (func.global && !inline_public) {
             continue;
         }
-        if let Some(candidate) = inline_candidate(func, symbols, static_vars, &private) {
+        if let Some(candidate) =
+            inline_candidate(func, symbols, static_vars, &private, var_struct_tags)
+        {
             candidates.insert(func.name.clone(), candidate);
         }
     }
@@ -190,12 +238,12 @@ fn inline_candidate(
     symbols: &indexmap::IndexMap<String, CType>,
     static_vars: &HashSet<String>,
     private: &HashSet<&str>,
+    var_struct_tags: &HashMap<String, String>,
 ) -> Option<InlineCandidate> {
-    if func.global
-        || matches!(func.return_type, CType::Struct | CType::LongDouble)
+    if func.return_type == CType::LongDouble
+        || func.hidden_return
         || !func.stack_params.is_empty()
         || !func.memory_param_blocks.is_empty()
-        || !func.struct_param_groups.is_empty()
     {
         return None;
     }
@@ -275,7 +323,9 @@ fn inline_candidate(
             }
             TackyInstr::Return(_) => return None,
             _ if return_value.is_some() => return None,
-            TackyInstr::InlineAsm(_) if memory_wrapper || is_relocatable_asm(instr) => {
+            TackyInstr::InlineAsm(asm)
+                if memory_wrapper || is_short_asm(asm) || is_relocatable_asm(instr) =>
+            {
                 body.push(instr.clone())
             }
             TackyInstr::FunCall { .. } if forwards => body.push(instr.clone()),
@@ -283,11 +333,20 @@ fn inline_candidate(
             _ => return None,
         }
     }
+    let passes_structs = func.return_type == CType::Struct || !func.struct_param_groups.is_empty();
     if body
         .iter()
-        .filter(|i| !matches!(i, TackyInstr::SourceLine(_)))
+        .filter(|i| match i {
+            TackyInstr::SourceLine(_) => false,
+            // Moving members around mostly disappears after expansion.
+            TackyInstr::CopyToOffset { .. }
+            | TackyInstr::CopyFromOffset { .. }
+            | TackyInstr::CopyStruct { .. } => !passes_structs,
+            _ => true,
+        })
         .count()
         > if branching { 32 } else { 16 }
+        || body.len() > 64
     {
         return None;
     }
@@ -318,6 +377,21 @@ fn inline_candidate(
             return None;
         }
     }
+    // Only the caller's own copy of a local may be renamed. Functions and
+    // string constants also have addresses, but keep their names.
+    for instr in &body {
+        if let TackyInstr::GetAddress {
+            src: TackyVal::Var(name),
+            ..
+        } = instr
+        {
+            if !static_vars.contains(name)
+                && (!name.contains('.') || !symbols.contains_key(name) || private.contains(&**name))
+            {
+                return None;
+            }
+        }
+    }
     // Label addresses must refer to a label in this expansion. In
     // particular, don't clone a reference to another function's label.
     for instr in &body {
@@ -336,8 +410,18 @@ fn inline_candidate(
         }
     }
 
+    let returned_struct = match (func.return_type, &return_value) {
+        (CType::Struct, TackyVal::Var(name)) if var_struct_tags.contains_key(name) => {
+            Some(name.clone())
+        }
+        (CType::Struct, _) => return None,
+        _ => None,
+    };
     Some(InlineCandidate {
         params: func.params.clone(),
+        returned_struct,
+        struct_groups: func.struct_param_groups.clone(),
+        hfa_groups: func.hfa_param_groups.clone(),
         body,
         return_value: (func.return_type != CType::Void).then_some(return_value),
     })
@@ -361,7 +445,12 @@ fn is_inline_safe_instr(instr: &TackyInstr) -> bool {
             | TackyInstr::UIntToFloat { .. }
             | TackyInstr::FloatToDouble { .. }
             | TackyInstr::DoubleToFloat { .. }
+            | TackyInstr::Load { .. }
             | TackyInstr::Store { .. }
+            | TackyInstr::GetAddress { .. }
+            | TackyInstr::CopyToOffset { .. }
+            | TackyInstr::CopyFromOffset { .. }
+            | TackyInstr::CopyStruct { .. }
             | TackyInstr::Label(_)
             | TackyInstr::LoadLabelAddress(_, _)
             | TackyInstr::Jump(_)
@@ -369,18 +458,33 @@ fn is_inline_safe_instr(instr: &TackyInstr) -> bool {
             | TackyInstr::JumpIfNotZero(_, _)
             | TackyInstr::AddPtr { .. }
             | TackyInstr::Binary { .. }
+            | TackyInstr::Vector(_)
     )
+}
+
+/// What is known about the names in a program while calls are expanded.
+#[derive(Clone, Copy)]
+struct InlineContext<'a> {
+    static_vars: &'a HashSet<String>,
+    symbols: &'a indexmap::IndexMap<String, CType>,
+    array_sizes: &'a indexmap::IndexMap<String, usize>,
+    var_struct_tags: &'a HashMap<String, String>,
 }
 
 fn inline_call_instr(
     instr: &TackyInstr,
     caller_name: &str,
     candidates: &HashMap<String, InlineCandidate>,
-    static_vars: &HashSet<String>,
-    symbols: &indexmap::IndexMap<String, CType>,
+    context: &InlineContext<'_>,
     metadata: &mut Vec<InlineMetadataCopy>,
     next_call_id: &mut usize,
 ) -> Option<Vec<TackyInstr>> {
+    let InlineContext {
+        static_vars,
+        symbols,
+        var_struct_tags,
+        ..
+    } = *context;
     let TackyInstr::FunCall {
         name,
         args,
@@ -388,6 +492,7 @@ fn inline_call_instr(
         stack_arg_indices,
         memory_arg_blocks,
         struct_arg_groups,
+        hfa_arg_groups,
         variadic,
         hidden_return,
         indirect,
@@ -402,18 +507,38 @@ fn inline_call_instr(
         || *indirect
         || !stack_arg_indices.is_empty()
         || !memory_arg_blocks.is_empty()
-        || !struct_arg_groups.is_empty()
     {
         return None;
     }
     let candidate = candidates.get(name)?;
-    if candidate.params.len() != args.len() {
+    let array_sizes = context.array_sizes;
+    let is_object =
+        |value: &TackyVal| matches!(value, TackyVal::Var(name) if array_sizes.contains_key(name));
+    if candidate.params.len() != args.len()
+        || candidate.struct_groups != *struct_arg_groups
+        || candidate.hfa_groups != *hfa_arg_groups
+    {
         return None;
+    }
+    // Pieces of a structure are passed by register class alone. Both sides
+    // have to agree on their types before a plain copy can carry them.
+    for &(start, count, _) in struct_arg_groups {
+        let pieces = start..start + count;
+        let (args, params) = (args.get(pieces.clone())?, candidate.params.get(pieces)?);
+        if !args.iter().zip(params).all(|(arg, param)| {
+            matches!(arg, TackyVal::Var(arg) if symbols.get(arg) == symbols.get(param))
+        }) {
+            return None;
+        }
     }
     let TackyVal::Var(dst_name) = dst else {
         return None;
     };
-    if candidate.return_value.is_some()
+    if let Some(returned) = &candidate.returned_struct {
+        if var_struct_tags.get(dst_name) != var_struct_tags.get(returned) {
+            return None;
+        }
+    } else if candidate.return_value.is_some()
         && matches!(
             symbols.get(dst_name),
             Some(CType::Void | CType::Struct | CType::LongDouble)
@@ -434,19 +559,26 @@ fn inline_call_instr(
     let mut rewritten = Vec::with_capacity(candidate.params.len() + candidate.body.len() + 1);
     for (param, arg) in candidate.params.iter().zip(args) {
         let renamed_param = expansion.rename_var(param);
-        rewritten.push(TackyInstr::Copy {
-            src: arg.clone(),
-            dst: TackyVal::Var(renamed_param),
-        });
+        rewritten.push(bind(
+            arg.clone(),
+            TackyVal::Var(renamed_param),
+            is_object(arg),
+            array_sizes.contains_key(param),
+        ));
     }
     let mut join = None;
     for instr in &candidate.body {
         if let TackyInstr::Return(value) = instr {
+            if candidate.returned_struct.is_some() {
+                return None;
+            }
             if candidate.return_value.is_some() {
-                rewritten.push(TackyInstr::Copy {
-                    src: rename_inline_val(value, &mut expansion),
-                    dst: dst.clone(),
-                });
+                rewritten.push(bind(
+                    rename_inline_val(value, &mut expansion),
+                    dst.clone(),
+                    is_object(value),
+                    is_object(dst),
+                ));
             }
             let label = join.get_or_insert_with(|| expansion.label("return"));
             rewritten.push(TackyInstr::Jump(label.clone()));
@@ -454,17 +586,45 @@ fn inline_call_instr(
             rewritten.push(rename_inline_instr(instr, &mut expansion));
         }
     }
-    if let Some(value) = &candidate.return_value {
-        rewritten.push(TackyInstr::Copy {
-            src: rename_inline_val(value, &mut expansion),
-            dst: dst.clone(),
+    if let Some(returned) = &candidate.returned_struct {
+        rewritten.push(TackyInstr::CopyStruct {
+            src_name: expansion.rename_var(returned),
+            dst_name: dst_name.clone(),
         });
+    } else if let Some(value) = &candidate.return_value {
+        rewritten.push(bind(
+            rename_inline_val(value, &mut expansion),
+            dst.clone(),
+            is_object(value),
+            is_object(dst),
+        ));
     }
     if let Some(label) = join {
         rewritten.push(TackyInstr::Label(label));
     }
     metadata.extend(expansion.metadata);
     Some(rewritten)
+}
+
+/// Move an argument or result. A vector may be in a variable of a register
+/// type, or in an object that is accessed in part.
+fn bind(src: TackyVal, dst: TackyVal, from_object: bool, to_object: bool) -> TackyInstr {
+    match (src, dst) {
+        (TackyVal::Var(src_name), TackyVal::Var(dst_name)) if from_object && to_object => {
+            TackyInstr::CopyStruct { src_name, dst_name }
+        }
+        (TackyVal::Var(src_name), dst) if from_object => TackyInstr::CopyFromOffset {
+            src_name,
+            offset: 0,
+            dst,
+        },
+        (src, TackyVal::Var(dst_name)) if to_object => TackyInstr::CopyToOffset {
+            src,
+            dst_name,
+            offset: 0,
+        },
+        (src, dst) => TackyInstr::Copy { src, dst },
+    }
 }
 
 impl InlineExpansion<'_> {
@@ -479,7 +639,11 @@ impl InlineExpansion<'_> {
         if let Some(renamed) = self.renames.get(name) {
             return renamed.clone();
         }
-        let renamed = format!("__rnqcc_inline.{}.{}", self.call_id, name);
+        // Expanded temporaries are still temporaries to later passes.
+        let renamed = match name.strip_prefix("__rnqcc_tmp.") {
+            Some(rest) => format!("__rnqcc_tmp.inline.{}.{rest}", self.call_id),
+            None => format!("__rnqcc_inline.{}.{name}", self.call_id),
+        };
         if self.symbols.contains_key(name) {
             self.metadata.push(InlineMetadataCopy {
                 original: name.to_string(),
@@ -510,6 +674,13 @@ fn rename_inline_instr(instr: &TackyInstr, expansion: &mut InlineExpansion<'_>) 
             }
             call
         }
+        TackyInstr::Vector(vector) => {
+            let mut vector = vector.clone();
+            for value in vector.args.iter_mut().chain([&mut vector.dst]) {
+                *value = rename_inline_val(value, expansion);
+            }
+            TackyInstr::Vector(vector)
+        }
         TackyInstr::InlineAsm(asm) => {
             let mut asm = asm.clone();
             for op in &mut asm.operands {
@@ -538,6 +709,41 @@ fn rename_inline_instr(instr: &TackyInstr, expansion: &mut InlineExpansion<'_>) 
             volatile: *volatile,
             src: rename_inline_val(src, expansion),
             dst_ptr: rename_inline_val(dst_ptr, expansion),
+        },
+        TackyInstr::Load {
+            volatile,
+            src_ptr,
+            dst,
+        } => TackyInstr::Load {
+            volatile: *volatile,
+            src_ptr: rename_inline_val(src_ptr, expansion),
+            dst: rename_inline_val(dst, expansion),
+        },
+        TackyInstr::GetAddress { src, dst } => TackyInstr::GetAddress {
+            src: rename_inline_val(src, expansion),
+            dst: rename_inline_val(dst, expansion),
+        },
+        TackyInstr::CopyToOffset {
+            src,
+            dst_name,
+            offset,
+        } => TackyInstr::CopyToOffset {
+            src: rename_inline_val(src, expansion),
+            dst_name: expansion.rename_var(dst_name),
+            offset: *offset,
+        },
+        TackyInstr::CopyStruct { src_name, dst_name } => TackyInstr::CopyStruct {
+            src_name: expansion.rename_var(src_name),
+            dst_name: expansion.rename_var(dst_name),
+        },
+        TackyInstr::CopyFromOffset {
+            src_name,
+            offset,
+            dst,
+        } => TackyInstr::CopyFromOffset {
+            src_name: expansion.rename_var(src_name),
+            offset: *offset,
+            dst: rename_inline_val(dst, expansion),
         },
         TackyInstr::Copy { src, dst } => TackyInstr::Copy {
             src: rename_inline_val(src, expansion),

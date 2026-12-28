@@ -29,11 +29,31 @@ typedef int (*Callback)(int, double, ...);
 int receive(int, double, ...);
 int forward(List);
 int vectors(Vec, int, ...);
+int pairs(double, ...);
 Vec sumvec(Vec, Vec);
 int fixed(int, int, int, int, int, int, int, ...);
 """
 
 RECEIVER = COMMON + r"""
+int pairs(double first, ...) {
+    List ap;
+    __builtin_va_start(ap, first);
+    _Complex float f = __builtin_va_arg(ap, _Complex float);
+    _Complex double d = __builtin_va_arg(ap, _Complex double);
+    _Complex double e = __builtin_va_arg(ap, _Complex double);
+    double middle = __builtin_va_arg(ap, double);
+    // The pair spills as a unit. The next scalar can still use XMM7.
+    _Complex double spilled = __builtin_va_arg(ap, _Complex double);
+    double tail = __builtin_va_arg(ap, double);
+    _Complex float last = __builtin_va_arg(ap, _Complex float);
+    _Complex long double wide = __builtin_va_arg(ap, _Complex long double);
+    __builtin_va_end(ap);
+    if (first!=1 || __real__ f!=2 || __imag__ f!=3) return 15;
+    if (__real__ d!=4 || __imag__ d!=5 || __real__ e!=4 || __imag__ e!=5) return 16;
+    if (middle!=6 || __real__ spilled!=4 || __imag__ spilled!=5 || tail!=7) return 17;
+    if (__real__ last!=2 || __imag__ last!=3 || __real__ wide!=8 || __imag__ wide!=9) return 18;
+    return 0;
+}
 int vectors(Vec first, int n, ...) {
     List ap;
     __builtin_va_start(ap, n);
@@ -95,6 +115,11 @@ int invoke(Callback fn) {
               3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 99L);
 }
 int main(void) {
+    _Complex float f; __real__ f=2; __imag__ f=3;
+    _Complex double d; __real__ d=4; __imag__ d=5;
+    _Complex long double wide; __real__ wide=8; __imag__ wide=9;
+    int result = pairs(1, f, d, d, 6.0, d, 7.0, f, wide);
+    if (result) return result;
     if (fixed(1,2,3,4,5,6,7,8, (__int128)5 << 80, 4.25L)) return 9;
     Vec a = {1,2,3,4}, b = {5,6,7,8};
     Half h = {101,102,103,104};
@@ -139,8 +164,8 @@ def boot_linux(directory, args):
         # Give each pair its own external names so all four can share PID 1.
         for role, source in [('caller', CALLER), ('receiver', RECEIVER)]:
             stem = f'{role}{index}'
-            source = re.sub(r'\b(main|invoke|receive|fixed|forward|vectors|sumvec)\b',
-                            lambda match: match.group() + str(index), source)
+            source = re.sub(r'\b(main|invoke|receive|fixed|forward|vectors|pairs|sumvec)\b',
+                            rf'\g<1>{index}', source)
             (directory / (stem + '.i')).write_text(source)
             if (index % 2 == 0) == (role == 'receiver'):
                 opt = ['--optimize'] if index >= 2 else []
@@ -169,7 +194,7 @@ def boot_linux(directory, args):
 
 def function_body(assembly, name):
     match = re.search(rf'(?m)^{name}:\s*\n(.*?)(?=^\s*\.size\s+{name}\b|^\s*\.globl\s|\Z)',
-                      assembly, re.S | re.M)
+                      assembly, re.DOTALL | re.MULTILINE)
     if match is None:
         raise AssertionError(f"missing function {name}")
     return match.group(1)
@@ -205,10 +230,12 @@ def main():
                 ('formatted', 1, 'printf@PLT'),
             ):
                 body = function_body(asm, name)
-                if not re.search(rf'\bmovb \${count}, %al\b', body):
-                    raise AssertionError(f'{name}: expected %al={count}\n{body}')
-                if f'call {callee}' not in body:
+                # An optimized sibling call can reuse the incoming return address.
+                transfer = re.search(rf'(?m)^\s*(?:call|jmp) {re.escape(callee)}\s*$', body)
+                if transfer is None:
                     raise AssertionError(f'{name}: missing call {callee}\n{body}')
+                if not re.search(rf'\bmovb \${count}, %al\b', body[:transfer.start()]):
+                    raise AssertionError(f'{name}: expected %al={count}\n{body}')
             for cc in args.host_cc:
                 runtime(Path(directory), args.rnqcc, cc, optimized)
             print(f'x86-64 variadic caller ABI checks passed (optimized={optimized})')

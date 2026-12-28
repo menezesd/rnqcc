@@ -30,8 +30,11 @@ RNQCC=/path/to/rnqcc python3 scripts/fuzz_smoke.py --seed 1234
 ```
 
 `--compare-runtime` builds each generated input with both rnqcc and the
-reference C compiler, runs both executables, and compares exit statuses. The
-reference compiler defaults to `cc` and can be overridden with `--cc` or `CC`.
+reference C compiler, runs both executables, and compares what they print. Both
+have to exit successfully. The programs compute with unsigned integers and use
+signed operands only in comparisons, so no input depends on undefined behavior.
+The nightly workflow does this on x86-64 and on ARM64 hosts. The reference
+compiler defaults to `cc` and can be overridden with `--cc` or `CC`.
 Runtime comparison is host-target only, so pass a runnable host target such as
 `x86_64-linux` on Linux or the default target on the host.
 

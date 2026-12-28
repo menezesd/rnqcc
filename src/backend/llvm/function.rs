@@ -179,7 +179,17 @@ impl<'m, 'a> Function<'m, 'a> {
         } else {
             ""
         };
+        let fp = if machine.options.frame_pointer {
+            " \"frame-pointer\"=\"all\""
+        } else {
+            ""
+        };
         let section = f.module.section(&func.name, "");
+        let alignment = program
+            .symbol_alignments
+            .get(&func.name)
+            .map(|a| format!(" align {a}"))
+            .unwrap_or_default();
         let jump_tables = if machine.options.no_jump_tables {
             " \"no-jump-tables\"=\"true\""
         } else {
@@ -196,7 +206,7 @@ impl<'m, 'a> Function<'m, 'a> {
             " noinline"
         };
         Ok(format!(
-            "\ndefine {link}{attr}{} {}({}) nounwind{noinline}{free}{jump_tables}{section}{debug} {{\nentry:\n{}{} }}\n",
+            "\ndefine {link}{attr}{} {}({}) nounwind{noinline}{free}{fp}{jump_tables}{section}{alignment}{debug} {{\nentry:\n{}{} }}\n",
             ty(result),
             symbol(&func.name),
             params.join(", "),

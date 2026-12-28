@@ -91,15 +91,15 @@ pub fn compile(source: &str, file: &str, arch: &str, debug_info: bool) -> Result
         if debug_info {
             files.insert(file.to_owned());
         }
-        let (ast, _) = parse::parse_for_compilation(
+        let (ast, facts) = parse::parse_for_compilation(
             lex::lex_spanned(source)?,
             target,
-            false,
-            false,
+            parse::ParseOptions::default(),
             debug_info.then_some(&mut files),
         )?;
         let resolved = resolve::resolve(ast).map_err(|e| e.render())?;
-        let program = tacky::generate_with_options(resolved.program, target, false)?;
+        let mut program = tacky::generate_with_options(resolved.program, target, false)?;
+        program.symbol_alignments.extend(facts.function_alignments);
         let regparm = if target.arch == Arch::Code16 { 3 } else { 0 };
         emit(&program, target, file, &files, regparm, true)
     })
@@ -141,7 +141,12 @@ pub(crate) fn emit(
                     Arch::AArch64 => aarch64::encode(&f)?,
                     _ => x86::encode(&f)?,
                 };
-                elf.function(ir, &code)?;
+                let alignment = program
+                    .symbol_alignments
+                    .get(&ir.name)
+                    .copied()
+                    .unwrap_or(1);
+                elf.function(ir, &code, alignment)?;
                 if !files.is_empty() {
                     let size = code.pc();
                     unwind.push((

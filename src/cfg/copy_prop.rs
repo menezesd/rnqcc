@@ -718,6 +718,23 @@ fn rewrite_instruction(
             src: replace_operand_typed(src, reaching, types),
             dst: dst.clone(),
         }),
+        TackyInstr::Vector(vector) => {
+            let mut vector = vector.clone();
+            // Integer constants need a scratch register each, of which there
+            // are two. Floating ones have to be in a register already.
+            let mut constants = 0;
+            for arg in &mut vector.args {
+                let new = replace_operand_typed(arg, reaching, types);
+                match new {
+                    TackyVal::Constant(_) if constants == 2 => continue,
+                    TackyVal::Constant(_) => constants += 1,
+                    TackyVal::Var(_) => {}
+                    _ => continue,
+                }
+                *arg = new;
+            }
+            Some(TackyInstr::Vector(vector))
+        }
         // Don't rewrite GetAddress (uses address, not value; changing address breaks aliasing)
         TackyInstr::GetAddress { .. } => Some(instr.clone()),
         TackyInstr::FunCall {
@@ -728,6 +745,7 @@ fn rewrite_instruction(
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups,
+            aligned_arg_groups,
             variadic,
             fixed_flat_arg_count,
             hidden_return,
@@ -750,6 +768,7 @@ fn rewrite_instruction(
                 memory_arg_blocks: memory_arg_blocks.clone(),
                 struct_arg_groups: struct_arg_groups.clone(),
                 hfa_arg_groups: hfa_arg_groups.clone(),
+                aligned_arg_groups: aligned_arg_groups.clone(),
                 variadic: *variadic,
                 fixed_flat_arg_count: *fixed_flat_arg_count,
                 hidden_return: *hidden_return,

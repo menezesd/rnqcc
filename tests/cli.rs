@@ -399,6 +399,65 @@ EOF\n\
 
 #[cfg(unix)]
 #[test]
+fn fuzz_smoke_script_reports_output_mismatches() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_rnqcc = TempPath::new("fuzz-smoke-output-mismatch-rnqcc", "sh");
+    std::fs::write(
+        fake_rnqcc.path(),
+        "#!/bin/sh\n\
+         out=\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"-o\" ]; then\n\
+             shift\n\
+             out=$1\n\
+           fi\n\
+           shift\n\
+         done\n\
+         if [ -z \"$out\" ]; then\n\
+           exit 0\n\
+         fi\n\
+         cat > \"$out\" <<'EOF'\n\
+#!/bin/sh\n\
+echo wrong\n\
+EOF\n\
+         chmod +x \"$out\"\n",
+    )
+    .map_err(|err| format!("failed to write fake rnqcc: {err}"))?;
+    let mut perms = std::fs::metadata(fake_rnqcc.path())
+        .map_err(|err| format!("missing fake rnqcc: {err}"))?
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(fake_rnqcc.path(), perms)
+        .map_err(|err| format!("failed to chmod fake rnqcc: {err}"))?;
+
+    let output = match Command::new("python3")
+        .arg("scripts/fuzz_smoke.py")
+        .arg("--seed")
+        .arg("23")
+        .arg("--cases")
+        .arg("1")
+        .arg("--rnqcc")
+        .arg(fake_rnqcc.path())
+        .arg("--target")
+        .arg("x86_64-linux")
+        .arg("--compare-runtime")
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("failed to run fuzz smoke script: {err}")),
+    };
+
+    assert!(!output.status.success());
+    let stderr = stderr(output);
+    assert!(stderr.contains("runtime mismatch:"), "{stderr}");
+    assert!(stderr.contains("rnqcc printed"), "{stderr}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn fuzz_smoke_reports_timeouts_cleanly() -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -5463,6 +5522,24 @@ fn arm64_binary128_conversions_are_numeric_in_both_directions() {
 }
 
 #[test]
+fn volatile_global_snapshot_is_not_reloaded_at_the_call() {
+    // musl's __tl_sync must pass the same value it tested to the futex
+    // wait. Reading the lock again after the thread exits can block on 0.
+    let source = r#"
+        extern volatile int lock;
+        void wait_for(volatile int *, int);
+        void sync(void) {
+            int value = lock;
+            if (value) wait_for(&lock, value);
+        }
+    "#;
+    for flags in [&["-O2"][..], &["-O2", "-fPIC"]] {
+        let asm = assembly_with_flags("volatile-snapshot", source, "aarch64-linux", flags);
+        assert_eq!(asm.matches("ldr w").count(), 1, "{asm}");
+    }
+}
+
+#[test]
 fn volatile_access_and_empty_asm_inputs_survive_optimization() {
     let src = TempPath::new("volatile-input", "c");
     let out = TempPath::new("volatile-input", "s");
@@ -7269,11 +7346,12 @@ fn emits_aarch64_macos_varargs_tail_on_stack() {
     let out = temp_file("aarch64-macos-varargs", "s");
     std::fs::write(
         &src,
-        "int printf(const char *fmt, ...);\nint main(void) { return printf(\"%f\", 2.0); }\n",
+        "int printf(const char *fmt, ...);\nint main(void) { return printf(\"%f %d\", 2.0, 7); }\n",
     )
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-macos", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -7284,6 +7362,11 @@ fn emits_aarch64_macos_varargs_tail_on_stack() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("ldr x0, [sp]"));
     assert!(asm.contains("str d16, [sp]"));
+    assert!(
+        asm.lines()
+            .any(|line| line.contains("str x") && line.ends_with("[sp, #8]")),
+        "{asm}"
+    );
     assert!(asm.contains("bl _printf"));
     assert!(!asm.contains("fmov d0"));
 
@@ -7638,8 +7721,7 @@ fn emits_aarch64_assembly_for_integer_if_else() {
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly output");
     assert!(asm.contains("cmp w9, #5"));
     assert!(!asm.contains("cset w9, gt"));
-    assert!(asm.contains("b.gt 1f"));
-    assert!(asm.contains("b .Lif_else"));
+    assert!(asm.contains("b.le .Lif_else"));
     assert!(asm.contains(".Lif_else"));
 
     let _ = std::fs::remove_file(out);
@@ -9489,6 +9571,44 @@ fn emits_aarch64_linux_static_data() {
 }
 
 #[test]
+fn static_initializers_can_index_string_literals() {
+    let source = r#"
+        char text[] = { "ab"[1], "xy" "z"[1+1], ""[0] };
+        int high = "\xff"[0];
+        int embedded = "a\0b"[2];
+        int wide = L"abc"[1] + 1;
+        unsigned short low = u"\U0001f600"[1];
+        unsigned __int128 scalar = U"\U0001f600"[0];
+        char *ptr = &"abc"[1];
+        int main(void) {
+            return text[0] != 'b' || text[1] != 'z' || text[2] ||
+                   high != (char)255 || embedded != 'b' || wide != 'c' ||
+                   low != 0xde00 || scalar != 0x1f600 || *ptr != 'b';
+        }
+    "#;
+    for flag in ["-fsigned-char", "-funsigned-char"] {
+        assert_eq!(
+            compile_and_run("literal-index", source, &["--internal-cpp", "-O2", flag]),
+            Some(0)
+        );
+    }
+    for index in ["-1", "3", "((__int128)1 << 64)", "i"] {
+        let src = TempPath::new("invalid-literal-index", "i");
+        let asm = TempPath::new("invalid-literal-index", "s");
+        std::fs::write(src.path(), format!("int i; int x = \"ab\"[{index}];")).unwrap();
+        let output = Command::new(rnqcc())
+            .arg("-S")
+            .arg(src.path())
+            .arg("-o")
+            .arg(asm.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "unexpected success for {index}");
+        assert!(stderr(output).contains("initializer must be a constant"));
+    }
+}
+
+#[test]
 fn emits_aarch64_linux_static_strings_and_pointer_init() {
     let src = temp_file("aarch64-linux-static-strings", "i");
     let out = temp_file("aarch64-linux-static-strings", "s");
@@ -9860,6 +9980,7 @@ fn emits_aarch64_assembly_for_char_pointer_load_and_store() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9887,6 +10008,7 @@ fn emits_aarch64_assembly_for_signed_char_extension() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -9912,6 +10034,7 @@ fn emits_aarch64_assembly_for_unsigned_char_extension() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -10849,6 +10972,7 @@ fn keeps_aarch64_integer_struct_argument_group_on_stack_when_not_enough_register
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -10881,6 +11005,7 @@ fn keeps_aarch64_fp_struct_argument_group_on_stack_when_not_enough_registers() {
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
+        .env("RNQCC_AARCH64_REGALLOC", "0")
         .args(["--target", "aarch64-linux", "-S", "-o"])
         .arg(&out)
         .arg(&src)
@@ -17066,8 +17191,8 @@ fn internal_cpp_if_conditions_handle_types_and_character_escapes() {
          #if (u'\\u1234' - 0x1235) < 0 || (U'\\u1234' - 0x1235) < 0 || (u8'A' - 66) < 0\n\
          #error unicode character constants must use unsigned preprocessor arithmetic\n\
          #endif\n\
-         #if (L'\\u1234' - 0x1235) >= 0\n\
-         #error wide character constants must use signed preprocessor arithmetic\n\
+         #if ((L'\\u1234' - 0x1235) >= 0) != defined(__WCHAR_UNSIGNED__)\n\
+         #error wide character arithmetic must match target wchar_t signedness\n\
          #endif\n\
          int conditional_types_ok;\n",
     )
@@ -18156,7 +18281,7 @@ fn internal_cpp_if_handles_prefixed_character_constants() {
     let src = temp_file("internal-cpp-prefixed-character-constants", "c");
     std::fs::write(
         &src,
-        "#if L'\\0' - 1 < 0 && u'a' == 'a' && U'\\n' == 10 && u8'x' == 'x'\n\
+        "#if L'\\0' == 0 && u'a' == 'a' && U'\\n' == 10 && u8'x' == 'x'\n\
          int prefixed_chars = 1;\n\
          #else\n\
          int prefixed_chars = 0;\n\
@@ -18487,6 +18612,56 @@ fn permits_old_c_implicit_function_calls() {
 
     let _ = std::fs::remove_file(src);
     let _ = std::fs::remove_file(exe);
+}
+
+#[test]
+fn implicit_hosted_memory_calls_preserve_pointer_types_and_values() {
+    let source = r#"
+        void free(void *);
+        _Static_assert(__builtin_types_compatible_p(__typeof__(malloc(1)), void *), "malloc");
+        _Static_assert(sizeof(memset(0, 0, 0)) == sizeof(void *), "memset");
+        int main(void) {
+            char buf[8];
+            char *p = malloc(sizeof buf);
+            if (!p || memset(p, 'a', sizeof buf) != p) return 1;
+            if (memcpy(buf, p, sizeof buf) != buf || buf[7] != 'a') return 2;
+            if (memmove(buf + 1, buf, 7) != buf + 1 || memchr(buf, 'a', 8) != buf) return 3;
+            p = realloc(p, 16);
+            if (!p || p[7] != 'a') return 4;
+            free(p);
+            p = calloc(8, 1);
+            if (!p || p[7]) return 5;
+            free(p);
+            return 0;
+        }
+    "#;
+    for flags in [&[][..], &["--internal-cpp", "-O2"][..]] {
+        assert_eq!(compile_and_run("implicit-memory", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn implicit_memory_signatures_respect_declarations_and_disabled_builtins() {
+    let declared = r#"
+        static int malloc(int x) { return x + 1; }
+        int main(void) { return malloc(41) != 42 || sizeof(malloc(0)) != sizeof(int); }
+    "#;
+    assert_eq!(
+        compile_and_run("declared-malloc", declared, &["-O2"]),
+        Some(0)
+    );
+    for flag in ["-ffreestanding", "-fno-builtin", "-fno-builtin-malloc"] {
+        assembly_with_flags(
+            "disabled-malloc",
+            r#"
+                _Static_assert(sizeof(malloc(1)) == sizeof(int), "implicit int");
+                _Static_assert(sizeof(__builtin_malloc(1)) == sizeof(void *), "explicit builtin");
+                int caller(void) { return malloc(1); }
+            "#,
+            "x86_64-linux",
+            &["--internal-cpp", flag],
+        );
+    }
 }
 
 #[test]
@@ -18998,7 +19173,7 @@ fn internal_cpp_provides_basic_virtual_compatibility_headers() {
              flags or_eq 8;\n\
              flags xor_eq 10;\n\
              return ok && !false && NULL == (void *)0 && nil == nullptr && offset == 4 &&\n\
-                    diff == 0 && sizeof(ap) == sizeof(char *) && (ok and not false) &&\n\
+                    diff == 0 && sizeof(ap) == sizeof(__builtin_va_list) && (ok and not false) &&\n\
                     (1 bitand 3) == 1 && (1 bitor 2) == 3 && (1 xor 3) == 2 &&\n\
                     flags == 4 && (compl 0) == -1 && (1 not_eq 2) &&\n\
                     CHAR_BIT == 8 &&\n\
@@ -20005,7 +20180,7 @@ fn internal_cpp_virtual_headers_tolerate_repeated_includes() {
              atomic_store(&value, 2);\n\
              tm.tm_year = 126;\n\
              st.st_mode = S_IFREG;\n\
-             return sizeof(va_list) == sizeof(char *) && sizeof(size_t) == sizeof(unsigned long) &&\n\
+             return sizeof(va_list) == sizeof(__builtin_va_list) && sizeof(size_t) == sizeof(unsigned long) &&\n\
                     S_ISREG(st.st_mode) && tm.tm_year == 126 && atomic_load(&value) + wide == 42 ? 42 : 1;\n\
          }\n",
     )
@@ -20375,41 +20550,31 @@ fn internal_cpp_expands_function_macros_across_physical_lines() {
 
 #[test]
 fn internal_cpp_stdarg_header_exposes_standard_macros() {
-    let src = temp_file("internal-cpp-stdarg-macros", "c");
-    let exe = temp_file("internal-cpp-stdarg-macros", "bin");
-    std::fs::write(
-        &src,
-        "#include <stdarg.h>\n\
-         int probe(int first, ...) {\n\
-             va_list ap;\n\
-             va_list copy;\n\
-             va_start(ap, first);\n\
-             va_copy(copy, ap);\n\
-             va_end(copy);\n\
-             va_end(ap);\n\
-             return sizeof(va_arg(ap, int)) == sizeof(int) ? 42 : 1;\n\
-         }\n\
-         int main(void) { return probe(0, 1); }\n",
-    )
-    .expect("failed to write source");
-
-    let output = Command::new(rnqcc())
-        .arg("--internal-cpp")
-        .arg("-nostdinc")
-        .arg("-o")
-        .arg(&exe)
-        .arg(&src)
-        .output()
-        .expect("failed to run rnqcc");
-
-    assert!(output.status.success(), "{}", stderr(output));
-    let status = Command::new(&exe)
-        .status()
-        .expect("failed to run executable");
-    assert_eq!(status.code(), Some(42));
-
-    let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(exe);
+    let source = r#"
+        #include <stdarg.h>
+        int probe(int first, ...) {
+            va_list ap, copy, alias;
+            va_start(ap, first);
+            va_copy(copy, ap);
+            __va_copy(alias, copy);
+            int sum = va_arg(ap, int) + va_arg(copy, int) + va_arg(alias, int);
+            va_end(alias);
+            va_end(copy);
+            va_end(ap);
+            return sizeof(va_arg(ap, int)) == sizeof(int) ? sum : 1;
+        }
+        int main(void) { return probe(0, 14, 1, 2); }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run(
+                "internal-cpp-stdarg",
+                source,
+                &["--internal-cpp", "-nostdinc", opt]
+            ),
+            Some(42)
+        );
+    }
 }
 
 #[test]
@@ -26846,11 +27011,13 @@ fn conditional_with_null_arm_takes_the_pointer_arm_type() {
             int b = (s ? (struct conn *)&s->c : NULL)->ctx;\n\
             int c = (s == NULL ? NULL : (s->type ? (struct conn *)&s->c : (s->type > 1 ? (struct conn *)0 : NULL)))->ctx;\n\
             int d = (s ? (struct conn *)&s->c : 0)->ctx;\n\
-            return a + b + c + d;\n\
+            int e = (s == NULL ? 0 : &s->c)->ctx;\n\
+            int f = (s == NULL ? 1 - 1 : &s->c)->ctx;\n\
+            return a + b + c + d + e + f;\n\
         }\n\
         typedef void (*report_fn)(const char *);\n\
         void set_routine(__attribute__((__noreturn__)) report_fn routine);\n\
-        int main(void) { struct ssl s = { 1, { 5 } }; return f(&s) == 20 ? 0 : 1; }\n";
+        int main(void) { struct ssl s = { 1, { 5 } }; return f(&s) == 30 ? 0 : 1; }\n";
     assert_eq!(compile_and_run("null-conditional", source, &[]), Some(0));
 }
 
@@ -29480,6 +29647,62 @@ int main(void) {
 }
 
 #[test]
+fn frame_builtins_follow_saved_callers_through_fixed_and_dynamic_frames() {
+    let source = r#"
+        #define KEEP __attribute__((noinline))
+        KEEP int check(void *frame, void *pc) {
+            return __builtin_frame_address(1 + 2) == frame &&
+                   __builtin_return_address(3U) == pc &&
+                   __builtin_return_address(0) != 0;
+        }
+        KEEP int via_fixed(void *frame, void *pc) {
+            return check(frame, pc);
+        }
+        KEEP int via_dynamic(void *frame, void *pc, int n) {
+            volatile char *buf = __builtin_alloca(n);
+            buf[n-1] = 41;
+            int result = via_fixed(frame, pc);
+            return buf[n-1] + result;
+        }
+        int main(int argc, char **argv) {
+            void *pc = __builtin_extract_return_addr(__builtin_return_address(0));
+            return via_dynamic(__builtin_frame_address(0), pc, argc+16);
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        let flags = [
+            opt,
+            "-fno-omit-frame-pointer",
+            "-fno-optimize-sibling-calls",
+        ];
+        assert_eq!(compile_and_run("caller-frames", source, &flags), Some(42));
+    }
+}
+
+#[test]
+fn frame_builtins_require_bounded_constant_depths() {
+    for (builtin, depth) in [
+        ("frame_address", "argc"),
+        ("frame_address", "-1"),
+        ("return_address", "256"),
+    ] {
+        let src = TempPath::new("bad-frame-depth", "c");
+        std::fs::write(
+            src.path(),
+            format!("void *f(int argc) {{ return __builtin_{builtin}({depth}); }}"),
+        )
+        .unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--stage", "tacky"])
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(stderr(output).contains("requires a constant frame depth"));
+    }
+}
+
+#[test]
 fn supports_builtin_frame_address_as_pointer_value() {
     let src = temp_file("builtin-frame-address", "c");
     let exe = temp_file("builtin-frame-address", "bin");
@@ -30402,7 +30625,11 @@ target:
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
     assert!(asm.contains("\tadrp x0, global_value"), "{asm}");
     assert!(asm.contains("\tadd x0, x0, :lo12:global_value"), "{asm}");
-    assert!(asm.contains("\tadd x0, sp,"), "{asm}");
+    assert!(
+        asm.contains("\tmov x0, sp") || asm.contains("\tadd x0, sp,"),
+        "{asm}"
+    );
+    assert!(asm.contains("\tmov x0, x29"), "{asm}");
     assert!(asm.contains("\tadrp x0, .L"), "{asm}");
     assert!(asm.contains("\tadd x0, x0, :lo12:.L"), "{asm}");
     assert!(!asm.contains("\tmov x0, x9"), "{asm}");
@@ -30437,9 +30664,9 @@ unsigned __int128 loadu(unsigned __int128 *p) { return *p; }
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-    assert!(asm.contains("\tldr w0, [x10]"), "{asm}");
-    assert!(asm.contains("\tldr x0, [x10]"), "{asm}");
-    assert!(asm.contains("\tldr d0, [x10]"), "{asm}");
+    assert!(asm.contains("\tldr w0, [x0]"), "{asm}");
+    assert!(asm.contains("\tldr x0, [x0]"), "{asm}");
+    assert!(asm.contains("\tldr d0, [x0]"), "{asm}");
     let body = |name: &str| {
         let label = format!("\n{name}:\n");
         let start = asm
@@ -30502,9 +30729,9 @@ double field_double(struct S s) {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-    assert!(asm.contains("\tldr w0, [sp"), "{asm}");
+    // The members of a local are scalars, so this never builds the structure.
+    assert!(asm.contains("field_int:\n\tmovz w0, #42\n\tret"), "{asm}");
     assert!(asm.contains("\tldr d0, [sp"), "{asm}");
-    assert!(!asm.contains("\tldr w9, [sp, #12]\n\tstr w9"), "{asm}");
     assert!(!asm.contains("\tldr d16, [sp, #24]\n\tstr d16"), "{asm}");
 
     let _ = std::fs::remove_file(src);
@@ -30854,7 +31081,7 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     assert!(!divneg128.contains("\tbl __divti3"), "{divneg128}");
     assert!(!divneg128.contains("\tstr x30,"), "{divneg128}");
     let divshift128 = body("divshift128");
-    assert!(divshift128.contains("\tasr x9, x9, #63"), "{divshift128}");
+    assert!(divshift128.contains("\tasr x9, x1, #63"), "{divshift128}");
     assert!(divshift128.contains("\tand x9, x9, #7"), "{divshift128}");
     assert!(divshift128.contains("\tadds x0, x0, x9"), "{divshift128}");
     assert!(divshift128.contains("\tadcs x1, x1, xzr"), "{divshift128}");
@@ -30873,8 +31100,8 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     );
     assert!(divwide128.contains("\tadds x0, x0, x9"), "{divwide128}");
     assert!(divwide128.contains("\tadcs x1, x1, x10"), "{divwide128}");
-    assert!(divwide128.contains("\tmov x0, x1"), "{divwide128}");
-    assert!(divwide128.contains("\tasr x0, x0, #32"), "{divwide128}");
+    assert!(!divwide128.contains("\tmov x0, x1"), "{divwide128}");
+    assert!(divwide128.contains("\tasr x0, x1, #32"), "{divwide128}");
     assert!(divwide128.contains("\tasr x1, x1, #63"), "{divwide128}");
     assert!(!divwide128.contains("\tbl __divti3"), "{divwide128}");
     let divnegshift128 = body("divnegshift128");
@@ -30886,17 +31113,17 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     );
     let modshift128 = body("modshift128");
     assert!(modshift128.contains("\tlsl x0, x0, #3"), "{modshift128}");
-    assert!(modshift128.contains("\tsubs x0, x0, x9"), "{modshift128}");
-    assert!(modshift128.contains("\tsbcs x1, x1, x10"), "{modshift128}");
+    assert!(modshift128.contains("\tsubs x9, x9, x0"), "{modshift128}");
+    assert!(modshift128.contains("\tsbcs x9, x9, x1"), "{modshift128}");
     assert!(!modshift128.contains("\tbl __modti3"), "{modshift128}");
     let modwide128 = body("modwide128");
-    assert!(modwide128.contains("\tlsl x1, x1, #32"), "{modwide128}");
-    assert!(modwide128.contains("\tsubs x0, x0, x9"), "{modwide128}");
-    assert!(modwide128.contains("\tsbcs x1, x1, x10"), "{modwide128}");
+    assert!(modwide128.contains("\tlsl x1, x0, #32"), "{modwide128}");
+    assert!(modwide128.contains("\tsubs x9, x9, x0"), "{modwide128}");
+    assert!(modwide128.contains("\tsbcs x9, x9, x1"), "{modwide128}");
     assert!(!modwide128.contains("\tbl __modti3"), "{modwide128}");
     let modnegshift128 = body("modnegshift128");
     assert!(
-        modnegshift128.contains("\tsubs x0, x0, x9"),
+        modnegshift128.contains("\tsubs x9, x9, x0"),
         "{modnegshift128}"
     );
     assert!(
@@ -30925,10 +31152,10 @@ __int128 vsar128(__int128 a, int n) { return a >> n; }
     assert!(!umodwide128.contains("\tbl __umodti3"), "{umodwide128}");
 
     for (name, call) in [
-        ("div128", "\tbl __divti3"),
-        ("mod128", "\tbl __modti3"),
-        ("udiv128", "\tbl __udivti3"),
-        ("umod128", "\tbl __umodti3"),
+        ("div128", "\tb __divti3"),
+        ("mod128", "\tb __modti3"),
+        ("udiv128", "\tb __udivti3"),
+        ("umod128", "\tb __umodti3"),
     ] {
         let body = body(name);
         assert!(body.contains(call), "{body}");
@@ -31208,7 +31435,7 @@ int ulezero(unsigned __int128 a) { return a <= 0; }
         "{scalar_divshift}"
     );
     assert!(
-        scalar_divshift.contains("\tandq $7, %r10"),
+        scalar_divshift.contains("\tshrq $61, %r10"),
         "{scalar_divshift}"
     );
     assert!(
@@ -31249,7 +31476,7 @@ int ulezero(unsigned __int128 a) { return a <= 0; }
         "{scalar_modshift}"
     );
     assert!(
-        scalar_modshift.contains("\tandq $7, %r10"),
+        scalar_modshift.contains("\tshrq $61, %r10"),
         "{scalar_modshift}"
     );
     assert!(scalar_modshift.contains("\tsalq $3,"), "{scalar_modshift}");
@@ -31374,7 +31601,8 @@ int call_stack(void) { return ninth(1, 2, 3, 4, 5, 6, 7, 8, 9); }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
-        .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
+        .args(["--target", "aarch64-linux", "--optimize"])
+        .args(["-fno-optimize-sibling-calls", "-S", "-o"])
         .arg(&out)
         .arg(&src)
         .output()
@@ -31431,7 +31659,8 @@ unsigned __int128 call_u(unsigned __int128 x) { return idu(x); }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
-        .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
+        .args(["--target", "aarch64-linux", "--optimize"])
+        .args(["-fno-optimize-sibling-calls", "-S", "-o"])
         .arg(&out)
         .arg(&src)
         .output()
@@ -31536,7 +31765,8 @@ long double call_ld(long double x) { return idld(x); }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
-        .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
+        .args(["--target", "aarch64-linux", "--optimize"])
+        .args(["-fno-optimize-sibling-calls", "-S", "-o"])
         .arg(&out)
         .arg(&src)
         .output()
@@ -31592,7 +31822,8 @@ struct Mixed call_mixed(long a, double b) { return make_mixed(a, b); }
     .expect("failed to write input");
 
     let output = Command::new(rnqcc())
-        .args(["--target", "aarch64-linux", "--optimize", "-S", "-o"])
+        .args(["--target", "aarch64-linux", "--optimize"])
+        .args(["-fno-optimize-sibling-calls", "-S", "-o"])
         .arg(&out)
         .arg(&src)
         .output()
@@ -32124,6 +32355,52 @@ int main(void) {
 }
 
 #[test]
+fn aarch64_loop_keeps_the_multiply_result_in_the_accumulator() {
+    let asm = assembly_with_flags(
+        "codegen-kernel",
+        include_str!("../benches/codegen.c"),
+        "aarch64-linux",
+        &["--internal-cpp", "-nostdinc", "-O2"],
+    );
+    let kernel = asm
+        .split_once("\nkernel:\n")
+        .unwrap()
+        .1
+        .split_once(".size kernel")
+        .unwrap()
+        .0;
+    // The running product feeds the next iteration's XOR and a shift.
+    // A separate copy on the recurrence costs a cycle on Apple Silicon.
+    let operands = |op: &str| -> Vec<_> {
+        kernel
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(op))
+            .unwrap_or_else(|| panic!("missing {op} in {kernel}"))
+            .split(", ")
+            .collect()
+    };
+    let product = operands("mul ")[0];
+    assert_eq!(operands("eor ")[1], product, "{kernel}");
+    assert_eq!(operands("lsr ")[1], product, "{kernel}");
+}
+
+#[test]
+fn copying_a_narrow_result_preserves_live_wide_operands() {
+    let source = r#"
+        __attribute__((noinline)) unsigned long fold(unsigned long x) {
+            unsigned copy = (unsigned)x;
+            return (x >> 32) + copy + (unsigned long)(copy >> 1);
+        }
+        int main(void) {
+            return fold(0xabcdef01f0000000ul) != 0x213cdef01ul;
+        }
+    "#;
+    for level in ["-O0", "-O2"] {
+        assert_eq!(compile_and_run("narrow-live", source, &[level]), Some(0));
+    }
+}
+
+#[test]
 fn aarch64_optimized_wide_power_of_two_shifts_use_direct_limb_lowering() {
     let out = temp_file("aarch64-unsigned-power-of-two", "s");
     let output = Command::new(rnqcc())
@@ -32135,9 +32412,9 @@ fn aarch64_optimized_wide_power_of_two_shifts_use_direct_limb_lowering() {
 
     assert!(output.status.success(), "{}", stderr(output));
     let asm = std::fs::read_to_string(&out).expect("failed to read assembly");
-    assert!(asm.contains("\tlsl x1, x1, #32"), "{asm}");
-    assert!(asm.contains("\tlsr x0, x0, #32"), "{asm}");
-    assert!(asm.contains("\tasr x0, x0, #32"), "{asm}");
+    assert!(asm.contains("\tlsl x1, x0, #32"), "{asm}");
+    assert!(asm.contains("\tlsr x0, x1, #32"), "{asm}");
+    assert!(asm.contains("\tasr x0, x1, #32"), "{asm}");
     assert!(asm.contains("\tand w0, w0, #31"), "{asm}");
     assert!(asm.contains("\tand x0, x0, #127"), "{asm}");
     assert!(asm.contains("\torr w0, w0, #32"), "{asm}");
@@ -32723,7 +33000,7 @@ fn initializes_struct_array_member_from_struct_expression() {
         r#"
 struct Inner {
     double a;
-    char b;
+    signed char b;
     int *p;
 };
 
@@ -35863,14 +36140,19 @@ fn assert_x86_64_linux_assembly_regression_case(name: &str, source: &str) {
                 "{name}: missing {instruction}: {asm}"
             );
         }
-        assert!(
-            !asm.contains("\tmulsd -"),
-            "{name}: double multiply read an x87 long-double spill slot: {asm}"
-        );
-        assert!(
-            !testl_body.contains("\tmovsd -"),
-            "{name}: x87 long-double value was read as an SSE double: {asm}"
-        );
+        // Inlining can put both multiplies in main. A double spill is
+        // fine as long as it isn't a read of an x87 long double.
+        for spill in asm
+            .lines()
+            .filter_map(|line| line.strip_prefix("\tfstpt -"))
+        {
+            for op in ["mulsd", "movsd"] {
+                assert!(
+                    !asm.contains(&format!("\t{op} -{spill},")),
+                    "{name}: {op} read an x87 long-double spill slot: {asm}"
+                );
+            }
+        }
     }
     if name == "x86-linux-local-vprintf-chk-keeps-native-va-list" {
         assert!(asm.contains("call __vprintf_chk"), "{name}: {asm}");
@@ -38325,6 +38607,42 @@ int main(void) {
 }
 
 #[test]
+fn virtual_stdarg_matches_each_target_abi() {
+    for (target, size) in [
+        ("aarch64-linux", 32),
+        ("aarch64-macos", 8),
+        ("x86_64-linux", 24),
+        ("x86_64-macos", 24),
+        ("i386-linux", 4),
+        ("i386-16-linux", 4),
+        ("riscv64-linux", 8),
+    ] {
+        let source = format!(
+            r#"
+                #include <stdarg.h>
+                _Static_assert(sizeof(va_list) == {size}, "{target} va_list size");
+                _Static_assert(__builtin_types_compatible_p(va_list, __builtin_va_list), "va_list");
+                int probe(int first, ...) {{
+                    va_list a, b;
+                    va_start(a, first);
+                    va_copy(b, a);
+                    int n = va_arg(b, int);
+                    va_end(b);
+                    va_end(a);
+                    return n;
+                }}
+            "#
+        );
+        assembly_with_flags(
+            "virtual-stdarg",
+            &source,
+            target,
+            &["--internal-cpp", "-nostdinc"],
+        );
+    }
+}
+
+#[test]
 fn variadic_control_builtins_have_void_type() {
     let src = temp_file("variadic-control-void-type", "c");
     let exe = temp_file("variadic-control-void-type", "bin");
@@ -38449,7 +38767,7 @@ fn atomic_loads_and_stores_are_fenced_on_both_sides() {
     let asm = temp_file("atomic-order-both-sides", "s");
     std::fs::write(&src, "void store(int *p, int v) { __atomic_store_n(p, v, 5); }\nint load(int *p) { return __atomic_load_n(p, 5); }\n").unwrap();
     for (target, fence, store_access, load_access) in [
-        ("x86_64-linux", "mfence", "(%r11)", "(%r11)"),
+        ("x86_64-linux", "mfence", "(%r", "(%r"),
         ("aarch64-linux", "dmb ish", "str w", "ldr w"),
     ] {
         for optimized in [false, true] {
@@ -40100,6 +40418,25 @@ fn static_pointer_table_selects_string_address() {
 }
 
 #[test]
+fn pointer_values_and_unresolved_weak_addresses_are_not_static_truths() {
+    for declarations in [
+        "extern int *p; int x = p ? 1 : 0;",
+        "extern int a __attribute__((weak)); int x = &a ? 1 : 0;",
+        "extern int f(void) __attribute__((weak)); int x = f ? 1 : 0;",
+    ] {
+        let src = TempPath::new("static-pointer-test", "c");
+        std::fs::write(src.path(), declarations).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--target", "x86_64-linux", "--stage", "tacky"])
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(stderr(output).contains("initializer must be constant"));
+    }
+}
+
+#[test]
 fn old_style_function_parameter_decays_to_pointer() {
     let source = "int inc(int i) { return i+1; } int apply(f) int f(); { return f(41); } int main(void) { return apply(inc) - 42; }";
     assert_eq!(compile_and_run("kr-callback", source, &[]), Some(0));
@@ -40156,6 +40493,160 @@ fn forwards_transparent_union_to_another_function() {
         int main(void) { return forward(inc) != 42; }
     "#;
     assert_eq!(compile_and_run("union-forward", source, &[]), Some(0));
+}
+
+#[test]
+fn unoptimized_links_ignore_unreachable_calls_and_preserve_live_labels() {
+    let source = r#"
+        extern int missing(void);
+        static inline int wrapper(void) { return missing(); }
+        static int visits;
+        int next(void) { return ++visits; }
+        int main(void) {
+            int a = 0 ? missing() : next();
+            if (next() && 0 && missing()) return missing();
+            if (next() || 1 || missing()) {} else return wrapper();
+            while (1) { break; missing(); }
+            goto done;
+            missing();
+            if (0) {
+                done: return a != 1 || visits != 3;
+            }
+            return missing();
+        }
+    "#;
+    for opt in [
+        "-O0",
+        "-O2",
+        "--fold-constants",
+        "--eliminate-unreachable-code",
+    ] {
+        assert_eq!(compile_and_run("dead-call", source, &[opt]), Some(0));
+        let asm = assembly_with_flags(
+            "live-addressed-label",
+            "int keep(void); int run(void) {
+                static void *p = &&here;
+                goto *p;
+                here: return keep();
+            }",
+            "x86_64-linux",
+            &[opt],
+        );
+        assert!(asm.contains("keep"), "{asm}");
+    }
+}
+
+#[test]
+fn constant_queries_and_conditional_pointer_qualifiers_match_gnu_c() {
+    let source = r#"
+        #define same(a, b) __builtin_types_compatible_p(__typeof__(a), b)
+        const int (*c)[2];
+        volatile int (*v)[2];
+        _Static_assert(same(1 ? c : v, const volatile int (*)[2]), "variables");
+        _Static_assert(same(1 ? (volatile int (*)[2][3])0 : (const int (*)[2][3])0,
+                            const volatile int (*)[2][3]), "nested arrays");
+        _Static_assert(!same(1 ? v : v, const int (*)[2]), "different qualifiers");
+        int main(void) {
+            int i = 0;
+            volatile int j = 0;
+            return !__builtin_constant_p(i && 0)
+                || !__builtin_constant_p(i * 0)
+                || !__builtin_constant_p(i && 0 ? i : 34)
+                || __builtin_constant_p(i++ * 0)
+                || __builtin_constant_p(j * 0)
+                || i;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run("conditional-types", source, &[opt]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn function_alignment_and_pointer_compound_literals_survive_lowering() {
+    let source = r#"
+        int first(void) { return 42; }
+        void __attribute__((aligned(64))) aligned(void) {}
+        __attribute__((aligned(32))) int proto(int);
+        __attribute__((aligned(8))) int proto(int);
+        int proto(int x) { return x; }
+        int shadow(void) {
+            char aligned __attribute__((aligned(8)));
+            return __alignof__(aligned);
+        }
+        _Static_assert(__alignof__(aligned) == 64, "function alignment");
+        void *p = (void *){ (void *)51 };
+        void **q = &(void *){ (void *)52 };
+        int main(void) {
+            return ((unsigned long)aligned & 63) || ((unsigned long)proto & 31)
+                || (unsigned long)p != 51 || (unsigned long)*q != 52 || shadow() != 8;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(compile_and_run("aligned-function", source, &[opt]), Some(0));
+    }
+    for arch in ["x86_64-linux", "aarch64-linux"] {
+        let asm = assembly_for("aligned-function", source, arch);
+        assert_contains_in_order(&asm, &[".p2align 6", "aligned:", ".p2align 5", "proto:"])
+            .unwrap();
+    }
+}
+
+#[test]
+fn statement_expressions_restore_shadowed_labels_and_return_aggregate_values() {
+    let source = r#"
+        struct pair { int a, b; };
+        #define item(v) ({ __label__ done; static int x = (v); goto done; done: x; })
+        int main(void) {
+            int count = 0;
+            struct pair p = ({
+                int x = item(40);
+                struct pair tmp = { x, item(41) };
+                tmp;
+            });
+            ({
+                {
+                    __label__ again;
+                    again: if (++count < 2) goto again;
+                }
+                goto again;
+            });
+            return 1;
+        again:
+            return count != 2 || p.a != 40 || p.b != 41;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(compile_and_run("statement-labels", source, &[opt]), Some(0));
+    }
+}
+
+#[test]
+fn sizeof_distinguishes_designators_from_promoted_and_decayed_values() {
+    let source = r#"
+        static int fn(void) { return 1; }
+        static int array[12];
+        static int sizes[] = { "text" ? sizeof(+((char)42)) : -1,
+                               &sizes ? sizeof(0, array) : -1 };
+        int check(int n, int (*a)[n][5]) {
+            return sizeof(*a) == n * 5 * sizeof(int) &&
+                   sizeof(*a + 1) == sizeof(a) && sizeof(1 + *a) == sizeof(a);
+        }
+        int main(void) {
+            int i = 0;
+            int a[3][5];
+            if (sizeof(fn) != 1 || sizeof(*&fn) != 1 ||
+                sizeof(0, fn) != sizeof(&fn)) return 1;
+            if (sizes[0] != sizeof(int) || sizes[1] != sizeof(int *)) return 2;
+            if (sizeof(i++, array) != sizeof(int *) || i) return 3;
+            if (sizeof(+(unsigned short)1) != sizeof(int)) return 4;
+            return !check(3, &a);
+        }
+    "#;
+    assert_eq!(compile_and_run("sizeof-decay", source, &["-O2"]), Some(0));
 }
 
 #[test]
@@ -40889,6 +41380,71 @@ fn inlining_preserves_explicit_kernel_reference_sections() {
     );
 }
 
+const NATIVE_ELF_TARGETS: [(&str, u8, u8); 5] = [
+    ("i386-16", 1, 3),
+    ("i386", 1, 3),
+    ("x86_64", 2, 62),
+    ("riscv64", 2, 243),
+    ("aarch64", 2, 183),
+];
+
+fn check_native_object(obj: &TempPath, class: u8, machine: u8, debug: bool) -> Vec<u8> {
+    let bytes = std::fs::read(obj.path()).unwrap();
+    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert_eq!(bytes[4], class);
+    assert_eq!(&bytes[16..20], &[1, 0, machine, 0]);
+    assert_eq!(bytes.windows(11).any(|s| s == b".debug_info"), debug);
+    bytes
+}
+
+#[test]
+fn native_elf_driver_preprocesses_each_optimization_mode_without_debug_info() {
+    let src = TempPath::new("native-driver", "c");
+    std::fs::write(
+        src.path(),
+        r#"
+        #ifdef __OPTIMIZE__
+        int optimized(void) { return 2; }
+        #else
+        int baseline(void) { return 0; }
+        #endif
+        "#,
+    )
+    .unwrap();
+    for (arch, class, machine) in NATIVE_ELF_TARGETS {
+        for (opt, symbol) in [("-O0", "baseline"), ("-O2", "optimized")] {
+            let obj = TempPath::new("native-driver", "o");
+            let mut cmd = Command::new(rnqcc());
+            cmd.args([
+                "--native-elf",
+                "-c",
+                "--internal-cpp",
+                "-ffreestanding",
+                opt,
+            ])
+            .arg("--target")
+            .arg(format!("{arch}-linux"));
+            if arch == "i386-16" {
+                cmd.arg("-mregparm=3");
+            } else if arch == "riscv64" {
+                cmd.arg("-mgeneral-regs-only");
+            }
+            let output = cmd
+                .arg(src.path())
+                .arg("-o")
+                .arg(obj.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arch} {opt}: {}", stderr(output));
+            let bytes = check_native_object(&obj, class, machine, false);
+            assert!(
+                bytes.split(|b| *b == 0).any(|s| s == symbol.as_bytes()),
+                "{arch} {opt}"
+            );
+        }
+    }
+}
+
 #[test]
 fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
     let src = TempPath::new("native-leaf", "c");
@@ -40898,13 +41454,7 @@ fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
         "int g = 3; extern int add(int*); int twice(int *p) { return *p*2 + add(&g); }",
     )
     .unwrap();
-    for (arch, class, machine) in [
-        ("i386-16", 1, 3),
-        ("i386", 1, 3),
-        ("x86_64", 2, 62),
-        ("riscv64", 2, 243),
-        ("aarch64", 2, 183),
-    ] {
+    for (arch, class, machine) in NATIVE_ELF_TARGETS {
         let output = Command::new(rnqcc())
             .arg(format!("--experimental-elf={arch}"))
             .arg("-g")
@@ -40914,11 +41464,7 @@ fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(output));
-        let bytes = std::fs::read(obj.path()).unwrap();
-        assert_eq!(&bytes[..4], b"\x7fELF");
-        assert_eq!(bytes[4], class);
-        assert_eq!(&bytes[16..20], &[1, 0, machine, 0]);
-        assert!(bytes.windows(11).any(|s| s == b".debug_info"));
+        check_native_object(&obj, class, machine, true);
         std::fs::remove_file(obj.path()).unwrap();
     }
     for code in [
@@ -41043,12 +41589,15 @@ fn aarch64_neon_respects_general_registers_only_and_freestanding() {
     let code = "typedef unsigned int V __attribute__((vector_size(16)));
         void combine(V *out,V *a,V *b){ *out=(*a+*b)^(*a-*b); }";
     let asm = assembly_with_flags("neon", code, "aarch64-linux", &["--optimize"]);
-    for op in ["add v16.4s", "sub v16.4s", "eor v16.16b"] {
+    for op in ["add v", "sub v", "eor v"] {
         assert!(asm.contains(op), "{asm}");
     }
     for flag in ["-mgeneral-regs-only", "-ffreestanding"] {
         let asm = assembly_with_flags("scalar", code, "aarch64-linux", &["--optimize", flag]);
-        assert!(!asm.contains("v16.") && !asm.contains("ldr q16"), "{asm}");
+        assert!(!asm.contains("add v") && !asm.contains("eor v"), "{asm}");
+        if flag == "-mgeneral-regs-only" {
+            assert!(!asm.contains("ldr q"), "{asm}");
+        }
     }
 }
 
@@ -41065,13 +41614,7 @@ fn short_vectors_use_baseline_simd_only_when_enabled() {
         ),
         (
             "aarch64-linux",
-            [
-                "add v16.8h",
-                "mul v16.8h",
-                "eor v16.16b",
-                "fsub v16.4s",
-                "fdiv v16.4s",
-            ],
+            ["add v", "mul v", "eor v", "fsub v", "fdiv v"],
         ),
     ] {
         let asm = assembly_with_flags("short-vectors", code, target, &["--optimize"]);
@@ -41294,6 +41837,75 @@ fn grouped_cleanup_and_unsized_compound_arrays() {
 }
 
 #[test]
+fn x86_asm_address_inputs_and_fixed_outputs_respect_operand_lifetimes() {
+    let source = r#"
+        unsigned long addr(long *p) {
+            unsigned long v;
+            asm volatile("movq %P1,%0" : "=r"(v) : "p"(p));
+            return v;
+        }
+        unsigned long same(unsigned long x) {
+            unsigned long v;
+            asm volatile("movq %1,%0" : "=a"(v) : "r"(x));
+            return v;
+        }
+        unsigned long early(unsigned long x) {
+            unsigned long v;
+            asm volatile("xorq %0,%0; addq %1,%0" : "=&a"(v) : "r"(x) : "cc");
+            return v;
+        }
+        unsigned long tied(unsigned long x) {
+            unsigned long v = 7;
+            asm volatile("addq %1,%0" : "+a"(v) : "r"(x) : "cc");
+            return v;
+        }
+        int main(void) {
+            long x = 42;
+            return addr(&x) != (unsigned long)&x || early(23) != 23
+                || same(67) != 67 || tied(41) != 48;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        let asm = assembly_with_flags("asm-inputs", source, "x86_64-linux", &[opt]);
+        let addr = asm
+            .split_once("addr:")
+            .unwrap()
+            .1
+            .split_once("same:")
+            .unwrap()
+            .0;
+        assert!(!addr.contains("movq (%"), "{asm}");
+        assert!(asm.contains("movq %rax,%rax"), "{asm}");
+        assert!(!asm.contains("addq %rax,%rax"), "{asm}");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(compile_and_run("asm-inputs", source, &[opt]), Some(0));
+    }
+}
+
+#[test]
+fn x86_asm_high_bytes_respect_clobbers_and_tied_inputs() {
+    let source = r#"
+        unsigned swap(unsigned x) {
+            asm volatile("xchgb %b0,%h1\n\trorl $16,%0\n\txchgb %b0,%h1"
+                         : "=q"(x) : "0"(x) : "eax", "edx", "cc");
+            return x;
+        }
+        int main(void) {
+            unsigned x = swap(0x01020304);
+            unsigned char y;
+            asm volatile("movb %h[word],%b0" : "=&q"(y) : [word] "r"(x));
+            return x != 0x04030201 || y != 2;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        let asm = assembly_with_flags("asm-high-byte", source, "x86_64-linux", &[opt]);
+        assert!(asm.contains("xchgb %cl,%ch"), "{asm}");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(compile_and_run("asm-high-byte", source, &[opt]), Some(0));
+    }
+}
+
+#[test]
 fn single_register_asm_aggregates_copy_bits_and_evaluate_lvalues_once() {
     let source = r#"
         typedef union { unsigned value; struct { unsigned short lo, hi; }; } lock;
@@ -41310,6 +41922,11 @@ fn single_register_asm_aggregates_copy_bits_and_evaluate_lvalues_once() {
         #endif
             if (out.lo != 0x3345 || out.hi != 0x1122 || index != 2) return 1;
             asm volatile("" : "=r"(out) : "0"(values[2]));
+            // TinyCC ties an address-sized struct to an integer output.
+            struct { unsigned long addr; } s = { (unsigned long)&values[2] };
+            unsigned long bits;
+            asm volatile("" : "=r"(bits) : "0"(s), "r"(index++) : "memory");
+            if (bits != s.addr || index != 3) return 2;
             return out.value != 0x33445566 || values[0].value != 0x01020003;
         }
     "#;
@@ -41468,21 +42085,38 @@ fn vectorized_scalar_loops_have_overlap_guards_and_a_scalar_tail() {
     for (arch, ops) in [
         (
             "aarch64-linux",
-            ["add v16.4s", "eor v16.16b", "fmul v16.4s", "fsub v16.2d"],
+            [
+                (".4s, v", "add"),
+                (".16b, v", "eor"),
+                (".4s, v", "fmul"),
+                (".2d, v", "fsub"),
+            ],
         ),
         (
             "x86_64-linux",
             [
-                "paddd %xmm15",
-                "pxor %xmm15",
-                "mulps %xmm15",
-                "subpd %xmm15",
+                (", %xmm", "paddd"),
+                (", %xmm", "pxor"),
+                (", %xmm", "mulps"),
+                (", %xmm", "subpd"),
             ],
         ),
     ] {
+        // `pxor` also clears a register, which takes one operand twice.
+        let has = |asm: &str, (operand, op): (&str, &str)| {
+            asm.lines().any(|line| {
+                let line = line.trim_start();
+                line.split_once(' ').is_some_and(|(name, operands)| {
+                    let repeated = operands
+                        .split_once(", ")
+                        .is_some_and(|(first, second)| first == second);
+                    name == op && operands.contains(operand) && !repeated
+                })
+            })
+        };
         let asm = assembly_with_flags("auto-vectorize", source, arch, &["-O2"]);
         for op in ops {
-            assert!(asm.contains(op), "{arch} missing {op} in {asm}");
+            assert!(has(&asm, op), "{arch} missing {op:?} in {asm}");
         }
         for flags in [
             &["-O0"][..],
@@ -41491,7 +42125,7 @@ fn vectorized_scalar_loops_have_overlap_guards_and_a_scalar_tail() {
         ] {
             let scalar = assembly_with_flags("no-vectors", source, arch, flags);
             assert!(
-                ops.iter().all(|op| !scalar.contains(op)),
+                ops.iter().all(|&op| !has(&scalar, op)),
                 "{arch} {flags:?} in {scalar}"
             );
         }
@@ -41508,8 +42142,225 @@ fn vectorized_scalar_loops_have_overlap_guards_and_a_scalar_tail() {
             arch,
             &["-O2"],
         );
-        assert!(!excluded.contains(ops[0]), "{excluded}");
+        assert!(!has(&excluded, ops[0]), "{excluded}");
     }
+}
+
+/// Compare a program's output with what it should be, at each optimization
+/// level and for both architectures where the host runs them.
+fn assert_output(name: &str, source: &str, expected: &str, levels: &[&str]) {
+    let mut targets = vec![""];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        targets.push("x86_64-macos");
+    }
+    for target in targets {
+        for level in levels {
+            let src = TempPath::new(name, "c");
+            let exe = TempPath::new(name, "bin");
+            std::fs::write(src.path(), source).unwrap();
+            let mut command = Command::new(rnqcc());
+            if !target.is_empty() {
+                command.args(["--target", target]);
+            }
+            let output = command
+                .args(["-w", level, "-o"])
+                .args([exe.path(), src.path()])
+                .arg("-lm")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", stderr(output));
+            let run = Command::new(exe.path()).output().unwrap();
+            assert!(run.status.success(), "{name} {target} {level}: {run:?}");
+            assert_eq!(stdout(run), expected, "{name} {target} {level}");
+        }
+    }
+}
+
+#[test]
+fn vectorized_loops_match_scalar_ones() {
+    assert_output(
+        "vector-loops",
+        include_str!("fixtures/vector-loops.c"),
+        include_str!("fixtures/vector-loops.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn vectors_are_aligned_in_structures() {
+    assert_output(
+        "vector-layout",
+        include_str!("fixtures/vector-layout.c"),
+        include_str!("fixtures/vector-layout.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn typedefs_give_their_alignment() {
+    assert_output(
+        "typedef-alignment",
+        include_str!("fixtures/typedef-alignment.c"),
+        include_str!("fixtures/typedef-alignment.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn locals_get_large_alignments() {
+    assert_output(
+        "aligned-locals",
+        include_str!("fixtures/aligned-locals.c"),
+        include_str!("fixtures/aligned-locals.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn implicit_vector_conversions_keep_all_bytes() {
+    assert_output(
+        "vector-conversions",
+        include_str!("fixtures/vector-conversions.c"),
+        include_str!("fixtures/vector-conversions.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn nested_initializers_match_the_reference() {
+    assert_output(
+        "nested-initializers",
+        include_str!("fixtures/nested-initializers.c"),
+        include_str!("fixtures/nested-initializers.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn initializers_size_their_arrays() {
+    assert_output(
+        "array-initializers",
+        include_str!("fixtures/array-initializers.c"),
+        include_str!("fixtures/array-initializers.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn vector_values_match_the_reference() {
+    assert_output(
+        "vector-values",
+        include_str!("fixtures/vector-values.c"),
+        include_str!("fixtures/vector-values.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn intrinsics_compute_like_plain_loops() {
+    let source = include_str!("fixtures/simd-kernels.c");
+    assert_output("simd-kernels", source, "ok\n", &["-O0", "-O2"]);
+}
+
+#[test]
+fn x86_64_inline_asm_takes_vector_operands() {
+    let source = "typedef int V __attribute__((vector_size(16)));
+        void f(V *out, V a, V b) {
+            V r;
+            __asm__(\"movdqa %1, %0\\n\\tpaddd %2, %0\" : \"=&x\"(r) : \"x\"(a), \"x\"(b));
+            __asm__(\"psubd %1, %0\" : \"+x\"(*out) : \"x\"(r));
+        }";
+    let asm = assembly_with_flags("asm-vectors", source, "x86_64-linux", &["-O2"]);
+    for op in ["movdqa %xmm", "paddd %xmm", "psubd %xmm"] {
+        assert!(asm.contains(op), "missing {op}\n{asm}");
+    }
+}
+
+#[test]
+fn intrinsics_select_their_instructions() {
+    for (target, flags, header, body, expected) in [
+        (
+            "aarch64-linux",
+            &["-O2"][..],
+            "arm_neon.h",
+            "uint8x16_t f(uint8x16_t a, uint8x16_t b) { return vrhaddq_u8(vaddq_u8(a, b), b); }",
+            &["add v", "urhadd v"][..],
+        ),
+        (
+            "x86_64-linux",
+            &["-O2"],
+            "emmintrin.h",
+            "__m128i f(__m128i a, __m128i b) { return _mm_slli_epi32(_mm_avg_epu8(a, b), 3); }",
+            &["pavgb ", "pslld $3, "],
+        ),
+        (
+            "x86_64-linux",
+            &["-O2", "-mavx2"],
+            "immintrin.h",
+            "void f(__m256i *a) { *a = _mm256_add_epi16(*a, _mm256_abs_epi8(*a)); }",
+            &["vpabsb %ymm", "vpaddw %ymm"],
+        ),
+    ] {
+        let code = format!("#include <{header}>\n{body}\n");
+        let asm = assembly_with_flags("intrinsics", &code, target, flags);
+        for op in expected {
+            assert!(asm.contains(op), "{target} missing {op}\n{asm}");
+        }
+        let calls = if target.starts_with("aarch64") {
+            "\tbl "
+        } else {
+            "\tcall"
+        };
+        assert!(!asm.contains(calls), "{asm}");
+    }
+}
+
+#[test]
+fn tail_calls_do_not_grow_the_stack() {
+    // The recursion here is far deeper than the stack without them.
+    assert_output(
+        "tail-calls",
+        include_str!("fixtures/tail-calls.c"),
+        include_str!("fixtures/tail-calls.txt"),
+        &["-O1", "-O2"],
+    );
+    let source = "int g(int); int f(int x) { return g(x + 1); }";
+    for (target, jump) in [
+        ("aarch64-linux", "\tb g\n"),
+        ("x86_64-linux", "\tjmp g@PLT\n"),
+    ] {
+        assert!(assembly_with_flags("tail", source, target, &["-O2"]).contains(jump));
+        for flag in ["-O0", "-g", "-fno-optimize-sibling-calls"] {
+            let asm = assembly_with_flags("tail", source, target, &["-O2", flag]);
+            assert!(!asm.contains(jump), "{target} {flag} in {asm}");
+        }
+    }
+}
+
+#[test]
+fn complex_values_match_the_reference() {
+    assert_output(
+        "complex-values",
+        include_str!("fixtures/complex-values.c"),
+        include_str!("fixtures/complex-values.txt"),
+        &["-O0", "-O2"],
+    );
+    assert_output(
+        "complex-long-double",
+        include_str!("fixtures/complex-long-double.c"),
+        include_str!("fixtures/complex-long-double.txt"),
+        &["-O0", "-O2"],
+    );
+}
+
+#[test]
+fn structs_reach_functions_without_a_prototype() {
+    assert_output(
+        "unprototyped-structs",
+        include_str!("fixtures/unprototyped-structs.c"),
+        include_str!("fixtures/unprototyped-structs.txt"),
+        &["-O0", "-O2"],
+    );
 }
 
 #[test]
@@ -41546,7 +42397,7 @@ fn volatile_parameter_qualifiers_survive_typedefs_and_resolution() {
         }
     "#;
     let asm = assembly_with_flags("volatile-params", code, "aarch64-linux", &["-O2"]);
-    assert!(!asm.contains("add v16.4s"), "{asm}");
+    assert!(!asm.contains(".4s"), "{asm}");
 }
 
 #[test]
@@ -41995,8 +42846,8 @@ fn optimized_call_graph_prunes_dead_cycles_and_keeps_indirect_roots() {
         asm(".pushsection .rodata\\n.quad asm_only\\n.popsection");
     "#;
     for (target, call) in [
-        ("aarch64-linux", "bl barrier"),
-        ("x86_64-linux", "call barrier"),
+        ("aarch64-linux", "\tb barrier"),
+        ("x86_64-linux", "\tjmp barrier"),
     ] {
         let asm = assembly_with_flags("private-chain", source, target, &["--internal-cpp", "-O2"]);
         for name in ["unused_a", "unused_b", "missing", "leaf", "mid", "wrap"] {
@@ -42408,4 +43259,565 @@ fn internal_cpp_cross_sysroot_can_supply_limits_via_include_next() {
     let out = internal_cpp_output("cross-limits", "#include <limits.h>\n#if !FROM_ROOT || LONG_WIDTH != 32 || LONG_MAX != 2147483647\n#error wrong header\n#endif\nint ok;\n",
         &["--target","i386-linux","--sysroot",root.path().to_str().unwrap()]);
     assert!(out.contains("int ok;"), "{out}");
+}
+
+/// Compile with each option set and compare against the expected status 0.
+/// Darwin hosts can run both of their architectures.
+fn assert_self_checking(name: &str, source: &str) {
+    let mut configurations: Vec<Vec<&str>> = vec![vec![], vec!["-O2"]];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        configurations.push(vec!["--target", "x86_64-macos"]);
+        configurations.push(vec!["--target", "x86_64-macos", "-O2"]);
+    }
+    for flags in configurations {
+        let status = compile_and_run(name, source, &flags);
+        assert_eq!(status, Some(0), "{name} {flags:?}");
+    }
+}
+
+#[test]
+fn variable_length_arrays_release_their_storage() {
+    // Without reclaiming, each of these loops needs gigabytes of stack.
+    assert_self_checking(
+        "vla-release",
+        r#"
+static int backward(int n) {
+    int count = 0;
+again:;
+    int a[n + count % 5];
+    a[n - 1] = count;
+    if (a[n - 1] != count) return 1;
+    if (++count < 300000) goto again;
+    return 0;
+}
+static int nested(int n) {
+    int outer[n];
+    for (int i = 0; i < n; i++) outer[i] = i;
+    for (int r = 0; r < 100000; r++) {
+        int inner[n * 3];
+        inner[n * 3 - 1] = r;
+        if (r % 3 == 0) continue;
+        int last[n];
+        last[n - 1] = -r;
+        if (inner[n * 3 - 1] != r) return 2;
+    }
+    for (int i = 0; i < n; i++) if (outer[i] != i) return 3;
+    return 0;
+}
+struct node { struct node *next; int value; };
+static int with_alloca(int n) {
+    struct node *head = 0;
+    int sum = 0;
+    for (int i = 0; i < 100; i++) {
+        int a[n];
+        for (int k = 0; k < n; k++) a[k] = -1;
+        struct node *item = __builtin_alloca(sizeof *item);
+        item->next = head;
+        item->value = i;
+        head = item;
+    }
+    for (; head; head = head->next) sum += head->value;
+    return sum != 4950;
+}
+int main(void) { return backward(1000) | nested(300) << 2 | with_alloca(40) << 4; }
+"#,
+    );
+}
+
+#[test]
+fn empty_structures_take_no_variadic_argument_slot() {
+    assert_self_checking(
+        "empty-variadic",
+        r#"
+#include <stdarg.h>
+struct empty {};
+struct three { char x[3]; };
+static int f(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct three t = va_arg(ap, struct three);
+    struct empty e = va_arg(ap, struct empty);
+    (void)e;
+    int k = va_arg(ap, int);
+    va_end(ap);
+    return t.x[2] != 3 || k != 77;
+}
+int main(void) {
+    struct empty e;
+    struct three t = {{1, 2, 3}};
+    return f(3, t, e, 77);
+}
+"#,
+    );
+}
+
+#[test]
+fn wide_signed_division_by_powers_of_two_rounds_toward_zero() {
+    assert_self_checking(
+        "wide-pow2-division",
+        r#"
+__attribute__((noinline)) long long d40(long long x) { return x / (1LL << 40); }
+__attribute__((noinline)) long long m40(long long x) { return x % (1LL << 40); }
+__attribute__((noinline)) long long n40(long long x) { return x / -(1LL << 40); }
+__attribute__((noinline)) long long d32(long long x) { return x / (1LL << 32); }
+__attribute__((noinline)) int d3(int x) { return x / -8; }
+int main(void) {
+    if (d40(1) != 0 || d40(-1) != 0 || d40((3LL << 40) + 5) != 3) return 1;
+    if (d40(-(3LL << 40) - 5) != -3 || d40(-(3LL << 40)) != -3) return 2;
+    if (m40(1) != 1 || m40(-7) != -7 || m40((5LL << 40) + 9) != 9) return 3;
+    if (n40(1) != 0 || n40((2LL << 40) + 1) != -2 || n40(-(2LL << 40)) != 2) return 4;
+    if (d32(-1) != 0 || d32(-(1LL << 32)) != -1 || d32((1LL << 32) - 1) != 0) return 5;
+    return d3(-17) != 2 || d3(17) != -2 || d3(7) != 0;
+}
+"#,
+    );
+}
+
+#[test]
+fn x86_64_aligns_overflowing_structures_to_sixteen_bytes() {
+    let asm = assembly_with_flags(
+        "x86-64-aligned-overflow",
+        r#"
+struct __attribute__((aligned(16))) T { long a, b; };
+void f(int a, int b, int c, int d, int e, int g, int h, struct T t);
+void call(struct T t) { f(1, 2, 3, 4, 5, 6, 7, t); }
+long take(int a, int b, int c, int d, int e, int g, int h, struct T t) { return t.b; }
+"#,
+        "x86_64-linux",
+        &[],
+    );
+    // The seventh integer fills one eightbyte and the next one is padding.
+    assert!(asm.contains(", 16(%rsp)"), "{asm}");
+    assert!(asm.contains(", 24(%rsp)"), "{asm}");
+    assert!(!asm.contains(", 8(%rsp)"), "{asm}");
+    assert!(asm.contains("40(%rbp)"), "{asm}");
+}
+
+#[test]
+fn optimized_control_flow_and_aggregates_keep_their_meaning() {
+    assert_self_checking(
+        "control-and-aggregates",
+        r#"
+typedef struct { double x, y, z; } V;
+typedef struct { long a, b; } L;
+typedef struct { unsigned char r, g; short s; unsigned u; _Bool f; } M;
+static V add(V a, V b) { V r = { a.x + b.x, a.y + b.y, a.z + b.z }; return r; }
+static V scale(V a, double k) { V r; r.x = a.x * k; r.y = a.y * k; r.z = a.z * k; return r; }
+static L swap(L v) { L r = { v.b, v.a }; return r; }
+static int max(int a, int b) { return a > b ? a : b; }
+static double least(double a, double b) { return !(a >= b) ? a : b; }
+static long rotate3(long a, long b, long c, int n) {
+    if (!n) return a * 100 + b * 10 + c;
+    return rotate3(b, c, a, n - 1);
+}
+static unsigned char wrap(unsigned char a, int n) { return n ? wrap(a + 77, n - 1) : a; }
+static int own_frame(int n, int *up) {
+    int here = n;
+    if (!n) return *up;
+    return own_frame(n - 1, &here);
+}
+static int scan(const int *p, int n, int k) {
+    int hits = 0;
+    for (int i = 0; i < n; i++) {
+        if ((p[i] == k && i > 1) || p[i] == -k) hits += 100;
+        if (!(p[i] < 0 || p[i] > 9)) hits++;
+    }
+    return hits;
+}
+int main(void) {
+    V v = { 1, 2, 3 }, p = { 0 };
+    for (int i = 0; i < 4; i++) p = add(p, scale(v, 2));
+    if (p.x != 8 || p.y != 16 || p.z != 24) return 1;
+    L l = { 3, 1L << 40 };
+    for (int i = 0; i < 7; i++) l = swap(l);
+    if (l.a != 1L << 40 || l.b != 3) return 2;
+    M m = { 250, 1, -5, 4000000000u, 7 }, n = m;
+    n.r += 10; n.s *= 3; n.u += 500000000u;
+    if (n.r != 4 || n.s != -15 || n.u != 205032704u || n.f != 1 || m.r != 250) return 3;
+    if (!(m.u > 5u)) return 4;
+    if (rotate3(1, 2, 3, 10001) != 312 || wrap(3, 10003) != (unsigned char)(3 + 77 * 10003L)) return 5;
+    if (own_frame(5, 0) != 1) return 6;
+    int data[] = { 4, -7, 7, 12, 7 };
+    if (scan(data, 5, 7) != 303) return 7;
+    if (max(-3, 2) != 2 || max(5, -5) != 5 || least(1, 2) != 1) return 8;
+    double nan = __builtin_nan("");
+    return least(nan, 1) == nan || least(1, nan) != 1;
+}
+"#,
+    );
+}
+
+#[test]
+fn aarch64_selects_without_branching() {
+    let asm = assembly_with_flags(
+        "aarch64-select",
+        "int max(int a, int b) { return a > b ? a : b; }\n\
+         int count(int *p, int n) { int c = 0; for (int i = 0; i < n; i++) if (p[i] < 3) c++; return c; }\n",
+        "aarch64-linux",
+        &["-O2"],
+    );
+    assert!(asm.contains("\tcsel "), "{asm}");
+    assert!(asm.contains("\tcsinc "), "{asm}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn aarch64_acle_header_provides_scalar_intrinsics() {
+    assert_eq!(
+        compile_and_run(
+            "acle",
+            r#"
+#include <arm_acle.h>
+int main(void) {
+    if (__rev(0x11223344) != 0x44332211 || __rbit(1) != 0x80000000u) return 1;
+    if (__clz(77) != 25 || __clzll(77) != 57 || __ror(0x80000001u, 4) != 0x18000000) return 2;
+    __dmb(11);
+    __isb(15);
+    return __revsh((short)0x80ff) != -128;
+}
+"#,
+            &["-O2"],
+        ),
+        Some(0)
+    );
+}
+
+#[test]
+fn optimized_tail_recursion_does_not_grow_the_stack() {
+    let source = "static int down(int n, int s) { if (!n) return s; return down(n - 1, s ^ n); }\n\
+        int main(void) { return down(50000000, 0) != 50000000; }\n";
+    assert_eq!(
+        compile_and_run("deep-tail-recursion", source, &["-O2"]),
+        Some(0)
+    );
+}
+
+#[test]
+fn negative_zero_conditions_are_false() {
+    assert_self_checking(
+        "negative-zero-condition",
+        r#"
+static int choose(double x) { if (x) return 1; return 0; }
+int main(void) {
+    if (-0.0) return 1;
+    if (-0.0f) return 2; else if (!-0.0) ; else return 3;
+    if (-0.0 && 1) return 4;
+    if (choose(-0.0)) return 5;
+    if (0.25) return 0;
+    return 6;
+}
+"#,
+    );
+}
+
+#[test]
+fn floating_values_convert_to_the_whole_range_of_wide_integers() {
+    assert_self_checking(
+        "floating-to-wide",
+        r#"
+typedef unsigned long long U;
+__attribute__((noinline)) U from_float(float x) { return (U)x; }
+__attribute__((noinline)) U from_double(double x) { return (U)x; }
+__attribute__((noinline)) U from_long_double(long double x) { return (U)x; }
+__attribute__((noinline)) __int128 wide(long double x) { return (__int128)x; }
+__attribute__((noinline)) long double narrow(__int128 x) { return (long double)x; }
+int main(void) {
+    if (from_float(9223372036854775808.0f) != 1ULL << 63 || from_float(3.9f) != 3) return 1;
+    if (from_double(13835058055282163712.5) != 13835058055282163712ULL) return 2;
+    if (from_double(9223372036854774784.0) != 9223372036854774784ULL) return 3;
+    if (from_long_double(18446744073709549568.0L) != 18446744073709549568ULL) return 4;
+    if (from_long_double(5.5L) != 5 || (U)1e19L != 10000000000000000000ULL) return 5;
+    if (wide(-1267650600228229401496703205376.0L) != -((__int128)1 << 100)) return 6;
+    if (narrow((__int128)3 << 90) != 3713820117856140824697372672.0L) return 7;
+    return 0;
+}
+"#,
+    );
+}
+
+/// Like `assert_self_checking` for a program made of two source files.
+fn assert_self_checking_pair(name: &str, main: &str, other: &str) {
+    let mut targets = vec![""];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        targets.push("x86_64-macos");
+    }
+    for target in targets {
+        for optimize in [false, true] {
+            let sources = [TempPath::new(name, "c"), TempPath::new(name, "c")];
+            std::fs::write(sources[0].path(), main).expect("failed to write input");
+            std::fs::write(sources[1].path(), other).expect("failed to write input");
+            let exe = TempPath::new(name, "bin");
+            let mut command = Command::new(rnqcc());
+            if !target.is_empty() {
+                command.args(["--target", target]);
+            }
+            if optimize {
+                command.arg("-O2");
+            }
+            let output = command
+                .arg("-o")
+                .arg(exe.path())
+                .args(sources.iter().map(TempPath::path))
+                .output()
+                .expect("failed to run rnqcc");
+            assert!(output.status.success(), "{}", stderr(output));
+            let status = Command::new(exe.path())
+                .status()
+                .expect("failed to run executable");
+            assert_eq!(status.code(), Some(0), "{name} {target} {optimize}");
+        }
+    }
+}
+
+#[test]
+fn operands_defined_in_another_file_keep_their_addresses() {
+    assert_self_checking_pair(
+        "extern-operands",
+        r#"
+extern unsigned limit, count;
+extern __int128 a, b;
+extern struct { char c; __int128 m; } s;
+extern _Bool flag;
+int main(void) {
+    unsigned local[2] = { 5, 9 };
+    unsigned *p = local;
+    if (count > limit || !(limit > count)) return 1;
+    if (count > p[1] || limit < p[0]) return 2;
+    if (a * b != ((__int128)21 << 64) + 35) return 3;
+    if (a << b != ((__int128)384 << 64) + 640) return 4;
+    s.c = 6;
+    s.m = 2;
+    s.c += s.m;
+    s.m -= s.c;
+    if (s.c != 8 || s.m != -6) return 5;
+    s.m /= 4;
+    if (s.m != -1) return 6;
+    flag++;
+    flag++;
+    if (flag != 1) return 7;
+    return 0;
+}
+"#,
+        "unsigned limit = 40, count = 7; __int128 a = ((__int128)3 << 64) + 5, b = 7;\n\
+         struct { char c; __int128 m; } s; _Bool flag;\n",
+    );
+}
+
+#[test]
+fn aarch64_got_relocations_use_asm_labels_for_weak_functions_and_objects() {
+    let source = r#"
+        extern int __attribute__((weak)) hook(void) asm("renamed_fn");
+        extern struct { int a, b; } obj asm("renamed_obj") __attribute__((weak));
+        int main(void) {
+            if (hook) return hook();
+            if (&obj) {
+                obj.b = obj.a + 1;
+                return obj.b;
+            }
+            return 0;
+        }
+    "#;
+    for flags in [&["-O0"][..], &["-O2"], &["-O2", "-fPIC"]] {
+        let asm = assembly_with_flags("weak-asm-got", source, "aarch64-linux", flags);
+        for name in ["renamed_fn", "renamed_obj"] {
+            assert!(asm.contains(&format!(".weak {name}")), "{asm}");
+            assert!(asm.contains(&format!(":got:{name}")), "{asm}");
+            assert!(asm.contains(&format!(":got_lo12:{name}")), "{asm}");
+        }
+        for name in ["hook", "obj"] {
+            assert!(!asm.contains(&format!(":got:{name}")), "{asm}");
+            assert!(!asm.contains(&format!(":got_lo12:{name}")), "{asm}");
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(compile_and_run("weak-asm-got", source, flags), Some(0));
+    }
+}
+
+#[test]
+fn asm_labels_name_functions_and_variables() {
+    let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
+    let main = format!(
+        "int f(int) __asm__(\"{prefix}\" \"other_name\");\n\
+         extern int v __asm(\"{prefix}other_value\"), w;\n\
+         int defined(int x) __asm__(\"{prefix}visible\");\n\
+         int defined(int x) {{ return x * 2; }}\n\
+         int (*table[])(int) = {{ f, defined }};\n\
+         int check(void);\n\
+         int main(void) {{\n\
+             int g(int) __asm__(\"{prefix}other_name\");\n\
+             register int f_ = 3;\n\
+             return f(f_) + v + w + table[0](4) + table[1](5) + g(6) != 5 + 11 + 6 + 10 + 8 || check() != 14;\n\
+         }}\n"
+    );
+    assert_self_checking_pair(
+        "asm-label",
+        &main,
+        "int other_value = 10, w = 1; int visible(int);\n\
+         int other_name(int x) { return x + 2; }\n\
+         int check(void) { return visible(7); }\n",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_file_functions_use_the_layout_of_their_headers() {
+    // On x86-64 the headers select `_stat$INODE64` with an asm label.
+    assert_self_checking(
+        "darwin-inode64",
+        r#"
+#include <dirent.h>
+#include <sys/stat.h>
+int main(void) {
+    struct stat s;
+    if (stat("/", &s) || !S_ISDIR(s.st_mode)) return 1;
+    DIR *d = opendir("/");
+    int found = 0;
+    for (struct dirent *e; (e = readdir(d));) found += e->d_name[0] == 'u' && e->d_name[1] == 's';
+    return !found;
+}
+"#,
+    );
+}
+
+#[test]
+fn wide_integer_conditions_and_constants_use_every_bit() {
+    assert_self_checking(
+        "wide-bits",
+        r#"
+typedef unsigned __int128 U;
+typedef __int128 I;
+static U high = (U)1 << 100;
+__attribute__((noinline)) U minus(U x) { return x - ((U)1 << 100); }
+__attribute__((noinline)) int below(U x) { return ((U)1 << 100) < x; }
+__attribute__((noinline)) U over(U x) { return ((U)1 << 100) / x; }
+__attribute__((noinline)) I half(I x) { return x / 2; }
+__attribute__((noinline)) I rest(I x) { x %= 8; return x; }
+__attribute__((noinline)) I rest_wide(I x) { return x % ((I)1 << 70); }
+int main(void) {
+    U top = (U)1 << 127;
+    int one = 1;
+    if (!high || !(one && ((U)1 << 100)) || !(((U)1 << 100) ? 1 : 0)) return 1;
+    if ((U)1 << 100) one = 2;
+    if (one != 2) return 2;
+    if (minus(top) != ((U)0x7ffffff << 100)) return 3;
+    if (!below(top) || below(5) || over(top) != 0 || over(4) != (U)1 << 98) return 4;
+    if (half(-7) != -3 || half(-((I)1 << 65)) != -((I)1 << 64)) return 5;
+    if (rest(-9) != -1 || rest(((I)3 << 64) + 13) != 5) return 6;
+    if (rest_wide(-(((I)5 << 70) + 3)) != -3) return 7;
+    return 0;
+}
+"#,
+    );
+}
+
+#[test]
+fn optimized_constant_arithmetic_preserves_floating_point_exceptions() {
+    let source = r#"
+        #include <fenv.h>
+        #pragma STDC FENV_ACCESS ON
+        int main(void) {
+            feclearexcept(FE_ALL_EXCEPT);
+            volatile float invalid = 0 / 0.0f;
+            if (!fetestexcept(FE_INVALID)) return 1;
+            feclearexcept(FE_ALL_EXCEPT);
+            volatile double infinite = 1.0 / -0.0;
+            if (!fetestexcept(FE_DIVBYZERO)) return 2;
+            feclearexcept(FE_ALL_EXCEPT);
+            volatile float overflow = 0x1p100f * 0x1p100f;
+            if (!fetestexcept(FE_OVERFLOW)) return 3;
+            feclearexcept(FE_ALL_EXCEPT);
+            volatile double third = 1.0 / 3.0;
+            return !fetestexcept(FE_INEXACT);
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run("float-exceptions", source, &[opt, "-lm"]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn folded_float_arithmetic_has_float_precision() {
+    assert_self_checking(
+        "float-folding",
+        r#"
+static double widen(float x) { return x; }
+int main(void) {
+    float third = 11.0f;
+    third /= 3;
+    volatile float a = 11.0f, b = 3.0f;
+    float expected = a / b;
+    return widen(third) != widen(expected) || (double)third == 11.0 / 3;
+}
+"#,
+    );
+}
+
+#[test]
+fn long_double_conditions_compare_with_zero() {
+    assert_self_checking(
+        "long-double-condition",
+        r#"
+__attribute__((noinline)) int test(long double x) {
+    int n = 0;
+    if (x) n |= 1;
+    if (!x) n |= 2;
+    n |= (x ? 4 : 8) | (x && 1) << 4 | (x || 0) << 5;
+    while (x) { x = 0; n |= 64; }
+    return n;
+}
+int main(void) {
+    long double tiny = 1;
+    for (int i = 0; i < 900; i++) tiny /= 2;
+    if (test(0) != 10 || test(-0.0L) != 10) return 1;
+    return test(tiny) != 117 || test(-2) != 117 || test(__builtin_nan("")) != 117;
+}
+"#,
+    );
+}
+
+#[test]
+fn x86_64_preprocessing_announces_the_enabled_vector_extensions() {
+    let source = "a __SSE2__ b __SSE4_2__ c __AVX2__ d __AVX512F__ e __SSE__\n";
+    for (target, flags, expected) in [
+        (
+            "x86_64-linux",
+            &[][..],
+            "a 1 b __SSE4_2__ c __AVX2__ d __AVX512F__ e 1",
+        ),
+        (
+            "x86_64-macos",
+            &[],
+            "a 1 b __SSE4_2__ c __AVX2__ d __AVX512F__ e 1",
+        ),
+        ("x86_64-linux", &["-mavx2"], "a 1 b 1 c 1 d __AVX512F__ e 1"),
+        (
+            "x86_64-linux",
+            &["-march=haswell", "-mno-avx"],
+            "a 1 b 1 c __AVX2__ d __AVX512F__ e 1",
+        ),
+        (
+            "x86_64-linux",
+            &["-mno-sse2"],
+            "a __SSE2__ b __SSE4_2__ c __AVX2__ d __AVX512F__ e 1",
+        ),
+        (
+            "x86_64-linux",
+            &["-mgeneral-regs-only"],
+            "a __SSE2__ b __SSE4_2__ c __AVX2__ d __AVX512F__ e __SSE__",
+        ),
+    ] {
+        let input = TempPath::new("x86-simd-macros", "c");
+        std::fs::write(input.path(), source).unwrap();
+        let output = Command::new(rnqcc())
+            .args(["--target", target, "-E"])
+            .args(flags)
+            .arg(input.path())
+            .output()
+            .unwrap();
+        let text = stdout(output);
+        assert!(text.contains(expected), "{target} {flags:?}\n{text}");
+    }
 }

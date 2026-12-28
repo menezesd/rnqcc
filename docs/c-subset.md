@@ -17,14 +17,17 @@ single target.
   string literals with common C byte escapes, and pointer arithmetic
 - variable-length arrays with any number of run-time dimensions, pointers to
   them, `[*]` and variably modified parameters, and run-time `sizeof`; each bound
-  is evaluated once, where the type is declared
+  is evaluated once, where the type is declared; storage is reclaimed after
+  its scope ends, at the latest when the function declares its next array
+  (AArch64 keeps it until return in a function that also calls `alloca`)
 - ordinary, wide, UTF-8, UTF-16, and UTF-32 character literals, including
   target-specific wide-character signedness and typed UTF character constants
 - `_Alignas` / `alignas` on objects and struct members; `_Alignof` / `alignof`
   and GNU `__alignof__` for type names and expressions
 - local variables, globals, static storage, and static local variables; static
   pointer initializers may reference named objects, arrays, functions, and
-  string literals
+  string literals. Constant subscripts of ordinary and wide string literals
+  can initialize static integers, including the terminating zero.
 - `if`, `while`, `do`, `for`, `break`, `continue`, `goto`, labels, and `switch`
 - C11 `_Generic` selections resolved by the frontend for ordinary scalar,
   pointer, array-decayed, function-decayed, and aggregate expression types;
@@ -37,7 +40,8 @@ single target.
   struct layout
 - C99 compound literals for automatic objects and static aggregate/scalar
   initializers; array compound literals (including unsized `(int[]){...}`)
-  initialize static pointers with the address of their own static storage
+  initialize static pointers with the address of their own static storage.
+  Static initializers may use a pointer compound literal or its address.
 - Clang's `__builtin___CFStringMakeConstantString` (CoreFoundation `CFSTR()`),
   in expressions and static initializers
 - integer bit-fields that fit within their declared storage unit, including
@@ -67,8 +71,9 @@ assembly/linking.
 ## Accepted With Simplifications
 
 - `float` has distinct 4-byte layout and single-precision arithmetic/conversion
-  lowering. `long double` and `_Float*` type names are still accepted as
-  compatibility aliases for the compiler's `double` representation.
+  lowering. `long double` uses x87 extended precision on x86, binary64 on
+  AArch64 macOS and binary128 on AArch64 Linux and RISC-V. Its literals
+  are parsed at target precision. The `_Float*` names are compatibility aliases.
 - `_Atomic(...)`, `_Atomic` qualifiers, and `static_assert` / `_Static_assert`
   are accepted for hosted-header compatibility. `_Thread_local`/`__thread`
   storage is tracked distinctly and lowers to ELF local-exec TLS sections and
@@ -85,9 +90,9 @@ assembly/linking.
   numbered and `[named]` outputs and inputs, `=`/`+`/`&` modifiers, `r`/`g`
   registers, fixed x86-64 `a`/`b`/`c`/`d`/`S`/`D` registers, FP/SIMD `w`
   (AArch64) and `x` (x86-64) registers (integers in them move bit-for-bit),
-  memory (`m`, AArch64 `Q`), immediates (`i`, `n`, ...), matching (`"0"`)
+  memory (`m`, AArch64 `Q`), x86-64 addresses (`p`), immediates (`i`, `n`, ...), matching (`"0"`)
   constraints, register clobbers (callee-saved ones are saved around the
-  template), and template modifiers such as `%w0`, `%x1`, `%k0`, `%b0`, `%c0`,
+  template), and template modifiers such as `%w0`, `%x1`, `%k0`, `%b0`, `%h0`, `%c0`,
   `%[name]`, `%=`, and `{att|intel}` alternatives. The optimizer treats an asm
   statement like a call. `asm goto` supports numbered and named destinations
   (`%l0`, `%l[label]`) and commits outputs on both branches and fallthrough.
@@ -97,9 +102,22 @@ assembly/linking.
   keep their C lowering.
 - GNU packed enums select the smallest supported integer width that covers
   their enumerators. Explicit fixed underlying types take precedence.
-- GNU statement expressions of the form `({ ... expr; })` are supported for
-  scalar and aggregate-side-effect macros; the value is the final expression
-  statement, or `void` when the block does not end in an expression statement.
+- GNU statement expressions of the form `({ ... expr; })` can return a scalar
+  or an aggregate. Without a final expression statement the type is `void`.
+  A block-local `__label__` can shadow a label in an enclosing block. Repeated
+  macro expansions get independent labels, including inside statement expressions.
+- In a hosted translation unit, an undeclared call to `malloc`, `calloc`,
+  `realloc`, `memchr`, `memcpy`, `memmove` or `memset` uses the library
+  signature. This avoids truncating pointers in old C sources. A visible
+  declaration takes precedence. Use `-ffreestanding` or `-fno-builtin` to
+  suppress this inference. Currently a named `-fno-builtin-...` flag also
+  suppresses it for all seven functions. Include the appropriate header in
+  new code.
+- `__builtin_frame_address` and `__builtin_return_address` take a constant
+  depth from 0 through 255. For nonzero depths the caller chain must exist
+  and keep its frame links. Compile the whole chain with
+  `-fno-omit-frame-pointer -fno-optimize-sibling-calls` and prevent inlining
+  of frames you inspect. Reading past the end of the chain can fault.
 - `_Noreturn`, C23/C++-style `[[noreturn]]`, GNU
   `__attribute__((noreturn))`, and MSVC `__declspec(noreturn)` are tracked on
   direct function declarations for missing-return and unreachable-statement
@@ -115,7 +133,8 @@ assembly/linking.
   under the macOS linker's `-dead_strip`.
 - GNU `__attribute__((aligned(n)))` and MSVC `__declspec(align(n))` alignment
   annotations are honored for object declarations and struct/union members when
-  `n` is an integer constant expression.
+  `n` is an integer constant expression. GNU function alignment is also
+  honored on prototypes and definitions, using the strongest declared alignment.
 - GNU `__attribute__((packed))` / `__attribute__((__packed__))` is honored on
   whole struct/union definitions and individual members for layout, including
   dense member placement, aggregate alignment 1, non-recursive nested struct
@@ -144,12 +163,13 @@ assembly/linking.
   libc-style control/allocation helpers including
   `__builtin_abort`, `__builtin_exit`, `__builtin_printf`,
   `__builtin_sprintf`, `__builtin_snprintf`, `__builtin_puts`,
-  `__builtin_alloca` (a run-time size is served from the heap and freed
-  when the function returns, since frames are addressed from a fixed stack
-  pointer; memory abandoned by `longjmp` is not reclaimed),
-  `__builtin_malloc`, `__builtin_free`, and standard
-  absolute-value helpers, floating math aliases including `__builtin_fabs`,
-  `__builtin_copysign`, `__builtin_pow`, and complex conjugate families,
+  `__builtin_alloca` (on x86-64 a run-time size is served from the heap and
+  freed when the function returns, since frames are addressed from a fixed
+  stack pointer; memory abandoned by `longjmp` is not reclaimed),
+  `__builtin_malloc`, `__builtin_calloc`, `__builtin_realloc`, `__builtin_free`,
+  and standard absolute-value helpers, floating math aliases including
+  `__builtin_fabs`, `__builtin_fabsl`, `__builtin_copysignl`, `__builtin_pow`,
+  and complex conjugate families,
   `__builtin_object_size`, `__builtin_dynamic_object_size`, and libc-style
   aliases such as `__builtin_memcpy`, `__builtin_memmove`,
   `__builtin_memset`, `__builtin_memcmp`, `__builtin_strlen`, and
@@ -194,22 +214,20 @@ assembly/linking.
   pointer objects.
   `__atomic_thread_fence`, `__atomic_signal_fence`, and `__sync_synchronize`
   emit full backend memory fences.
-- `_Complex float` and `_Complex double` results are returned like a two-member
-  struct (`xmm0:xmm1` on x86-64, `d0:d1` on AArch64) so they interoperate with
-  libm's `cexp`, `casin`, ...; `_Complex long double` still returns through a
-  hidden pointer. AArch64 passes and returns supported homogeneous floating
-  aggregates in one floating-point register per member, including nested
-  structs, arrays, and homogeneous unions.
-- GCC-style builtin floating names are parsed as compatibility aliases, not as
-  separate IEEE formats.
-- C99 `_Complex` / GNU `__complex__` type specifiers are parsed as compatibility
-  modifiers over the existing `float`/`double` representation for header
-  declarations; complex arithmetic and ABI-accurate complex object layout are
-  not implemented.
+- C99 `_Complex` and GNU `__complex__` values store the real component
+  followed by the imaginary component. On SysV x86-64 a complex float fits
+  in one XMM register and a complex double uses two. Complex long double
+  arguments use memory and results use a pair of x87 registers. AArch64
+  treats floating complex values like a homogeneous two-member aggregate.
+  On binary128 targets compiler-rt can use `__builtin_fabsf128` and
+  `__builtin_copysignf128` for long double operations.
 - On x86-64 Linux and macOS, `__builtin_va_list` and `__gnuc_va_list` use
-  the SysV array of one 24-byte record. The compiler saves the low 64 bits
-  of each unnamed XMM register. Full-width vector varargs remain unsupported.
-  AArch64 Linux uses a 32-byte record and AArch64 macOS uses a stack cursor.
+  the SysV array of one 24-byte record. Unnamed XMM arguments have 16-byte
+  save slots. AArch64 Linux uses a 32-byte record. A complex argument takes
+  two SIMD registers if available, otherwise the entire value goes on the
+  stack. AArch64 macOS and RISC-V use an 8-byte cursor. Both i386 modes use
+  a 4-byte cursor. The internal `stdarg.h` uses `__builtin_va_copy` for both
+  `va_copy` and `__va_copy`, including on array-based ABIs.
 - The internal preprocessor handles local and `-I` includes,
   object/function/variadic macros, stringification, token pasting,
   `__FILE__`, `__LINE__`, stateful/source builtins, common predefined ABI macros,
@@ -261,6 +279,27 @@ assembly/linking.
   `-iquote`, `-isystem`,
   `-idirafter`, and `-nostdinc` are supported.
 
+## SIMD
+
+- GNU vector types of 8 and 16 bytes, and of 32 bytes with AVX, are held in
+  vector registers. Operators on them use vector instructions where the
+  processor has them and otherwise work lane by lane.
+- `<arm_neon.h>` has the NEON intrinsics for 8 to 64-bit integers, polynomials,
+  `float` and `double`, and the AES, SHA, dot product and polynomial
+  multiplication ones. `<immintrin.h>` and the headers it stands for cover SSE
+  to AVX2, FMA, F16C, AES, PCLMULQDQ, BMI and POPCNT. Each intrinsic becomes the
+  instruction it is named after.
+- `-msse*`, `-mavx`, `-mavx2`, `-mfma`, `-mbmi*`, `-mpopcnt`, `-mlzcnt`, their
+  `-mno-` forms and `-march=` define the feature macros that projects test. The
+  default is SSE2 on Linux and SSE4.1 on macOS. They do not make rnqcc use newer
+  instructions on its own. On AArch64, `-march=armv8.x-a+crypto` and similar do
+  the same.
+- The headers come from `scripts/gen_arm_neon.py` and
+  `scripts/gen_x86_intrinsics.py`. With `--test DIR N`, these write programs
+  that call every intrinsic, to compare rnqcc with another compiler.
+- `<arm_acle.h>` provides the CRC32, bit-counting, byte-reversal, rotation,
+  hint and barrier intrinsics as inline assembly.
+
 ## Unsupported Or Incomplete
 
 - Full source spans are not carried through every diagnostic yet.
@@ -272,33 +311,61 @@ assembly/linking.
   preprocessors and reports the first token difference; `--external-as-gnu`
   and `--ignore-attributes` filter out compiler-identity and availability
   noise.
-- NEON/SVE and x86 SIMD intrinsics have no native lowering; their feature
-  macros are left undefined so portable fallbacks are chosen. For projects that
-  include `<arm_neon.h>` unconditionally on AArch64, rnqcc supplies a portable
-  header (generated by `scripts/gen_arm_neon_shim.py`) that implements a
-  commonly used subset with element loops: arithmetic, compares, widening,
-  narrowing, saturating, lane, permute, structured load/store, and table
-  lookups. It is correct but slow; intrinsics outside the subset are missing.
+- SVE, AVX-512 and MMX have no intrinsics, and their feature macros stay
+  undefined. Half-precision NEON types are missing.
+- Functions with target attributes such as `target("avx2")` may use the
+  intrinsics they name, but arguments and results wider than 16 bytes travel in
+  memory rather than in `ymm` registers, and AArch64 passes structures of
+  vectors in memory. Such functions cannot be called across a boundary with
+  code from another compiler.
 - Full arbitrary-width `_BitInt(N)` needs a real bit-precise integer type in the
   rich type representation, usual arithmetic conversions that preserve precision
   and signedness, constant folding with unsigned modulo behavior at result
   widths, cast/assignment truncation and sign extension, TACKY value metadata,
   static initializer handling, and backend lowering for non-native widths.
-- AArch64 code generation register-allocates 32/64-bit integer and pointer values
-  in x0-x6. Scalar leaf functions can also use x7, x12 and x13 when their
-  instructions leave these registers free. Floating-point, byte/halfword,
-  wide-integer and aggregate values and values live across calls stay in
-  stack slots. `RNQCC_AARCH64_REGALLOC=0`
+- AArch64 code generation register-allocates integer and pointer values, of any
+  width up to 64 bits, in x0-x6 and `float`/`double` values in SIMD registers.
+  A register holding a byte or halfword always has the value zero-extended, as
+  `ldrb` and `ldrh` leave it. Scalar leaf functions can also use x7, x12 and
+  x13 when their instructions leave these registers free. Optimized functions
+  can keep values live across calls in x19-x28 and d8-d15. Wide-integer and
+  unsplit aggregate values stay in stack slots. `RNQCC_AARCH64_REGALLOC=0`
   disables allocation and `=temps` restricts it to compiler temporaries.
 
 ## Optimization coverage
+
+At `-O0`, literal branches and short-circuit expressions can still remove
+unreachable calls from the object file. For example, `next() && 0 && missing()`
+evaluates `next()` and needs no definition of `missing`. A label reachable
+by another path keeps its code. For a plain nonvolatile integer `x`,
+`__builtin_constant_p` recognizes results such as `x * 0` and `x && 0`.
+
+Runtime constant folding of `float` and `double` arithmetic keeps inexact
+operations and operations that raise floating-point exceptions for execution
+on the target. This lets programs observe the corresponding exception flags.
+Static initializers are evaluated separately.
 
 With `--optimize`, integer comparisons on direct branches refine the ranges
 of local `int` and `unsigned int` values. Control-flow joins combine ranges.
 Back edges discard incoming facts. The pass skips nonlocal jumps, inline
 assembly and computed gotos. Loop optimizations can move invariant unsigned
 products into a preheader and replace a constant multiple of an unsigned
-induction variable with repeated addition in single-latch loops.
+induction variable with repeated addition in single-latch loops. In small
+loops, integer and address arithmetic that cannot trap also moves out of
+conditional blocks.
+
+- A function that returns the result of calling itself becomes a loop, unless
+  it takes the address of a local, which each activation must own. Calls to
+  other functions in tail position remain calls.
+- Local structures whose address is never needed are split into one variable
+  per member, provided that every access agrees on the members. Functions that
+  call `setjmp` keep theirs in memory.
+- Small `static` functions are inlined, including ones that load from memory or
+  that take and return structures in registers.
+- `&&`, `||` and `!` in conditions branch directly instead of computing 0 or 1.
+- Simple loops test their condition at the bottom.
+- On AArch64 a branch around one register move or increment becomes `csel` or
+  `csinc`.
 
 ## Real Project Compatibility Work
 

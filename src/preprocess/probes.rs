@@ -178,6 +178,8 @@ const CONTROL_AND_CALL_BUILTIN_PROBES: &[&str] = &[
     "__builtin_alloca",
     "__builtin_alloca_uninitialized",
     "__builtin_malloc",
+    "__builtin_calloc",
+    "__builtin_realloc",
     "__builtin_free",
 ];
 

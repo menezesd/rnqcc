@@ -57,6 +57,16 @@ struct FloatSuffixes {
     ordinary_float: bool,
 }
 
+impl FloatSuffixes {
+    fn wrap(&self, literal: Token) -> Token {
+        if self.imaginary {
+            Token::ImaginaryLiteral(Box::new(literal))
+        } else {
+            literal
+        }
+    }
+}
+
 // Round hexadecimal literals directly to the requested IEEE format, retaining
 // the guard and sticky bits needed for ties-to-even rounding.
 fn parse_hex_float_bits(
@@ -819,9 +829,7 @@ impl Lexer {
                     ));
                 }
             }
-            return Ok(if suffixes.imaginary {
-                Token::ImaginaryDoubleLiteral(value)
-            } else if suffixes.long_double {
+            return Ok(suffixes.wrap(if suffixes.long_double {
                 Token::LongDoubleLiteral(num_str)
             } else if suffixes.ordinary_float {
                 let rounded = num_str
@@ -830,7 +838,7 @@ impl Lexer {
                 Token::FloatLiteral(f64::from(rounded))
             } else {
                 Token::DoubleLiteral(value)
-            });
+            }));
         }
 
         let mut radix = 10;
@@ -928,9 +936,7 @@ impl Lexer {
                         .map(f64::from_bits)
                         .ok_or_else(|| format!("invalid hexadecimal float literal: {}", spelling))
                 };
-                return Ok(if suffixes.imaginary {
-                    Token::ImaginaryDoubleLiteral(rounded64()?)
-                } else if suffixes.long_double {
+                return Ok(suffixes.wrap(if suffixes.long_double {
                     Token::LongDoubleLiteral(spelling.replace('\'', ""))
                 } else if suffixes.ordinary_float {
                     let rounded = parse_hex_float_bits(&spelling, 23, 8, 127)
@@ -941,7 +947,7 @@ impl Lexer {
                     Token::FloatLiteral(f64::from(rounded))
                 } else {
                     Token::DoubleLiteral(rounded64()?)
-                });
+                }));
             }
         } else if self.peek() == Some('0') && matches!(self.peek_ahead(1), Some('b' | 'B')) {
             self.advance();
@@ -1067,9 +1073,7 @@ impl Lexer {
                     ));
                 }
             }
-            return Ok(if suffixes.imaginary {
-                Token::ImaginaryDoubleLiteral(value)
-            } else if suffixes.long_double {
+            return Ok(suffixes.wrap(if suffixes.long_double {
                 Token::LongDoubleLiteral(num_str)
             } else if suffixes.ordinary_float {
                 let rounded = num_str
@@ -1078,7 +1082,7 @@ impl Lexer {
                 Token::FloatLiteral(f64::from(rounded))
             } else {
                 Token::DoubleLiteral(value)
-            });
+            }));
         }
 
         let num_end = self.pos;
@@ -1498,18 +1502,6 @@ impl Lexer {
                         self.pending_tokens.extend(tokens);
                         return Ok(first);
                     }
-                    if let Some(tokens) = Self::asm_tied_zero_assignment_tokens(&text) {
-                        let mut tokens = VecDeque::from(tokens);
-                        let first = tokens.pop_front().unwrap_or(Token::Skip);
-                        self.pending_tokens.extend(tokens);
-                        return Ok(first);
-                    }
-                    if let Some(tokens) = Self::asm_simple_operand_side_effect_tokens(&text) {
-                        let mut tokens = VecDeque::from(tokens);
-                        let first = tokens.pop_front().unwrap_or(Token::Skip);
-                        self.pending_tokens.extend(tokens);
-                        return Ok(first);
-                    }
                     if !self.at_statement_start && !asm_volatile {
                         match text.trim().as_bytes() {
                             [b'"', b'x' | b'w', n @ b'0'..=b'8', b'"'] => {
@@ -1530,6 +1522,9 @@ impl Lexer {
                             b"\"esp\"" => return Ok(Token::AsmStackPointer(Arch::I386)),
                             b"\"rsp\"" => return Ok(Token::AsmStackPointer(Arch::X86_64)),
                             _ => {}
+                        }
+                        if let Some(label) = Self::asm_label_text(&text) {
+                            return Ok(Token::AsmLabel(label));
                         }
                     }
                     if extended || (nonempty_template && (asm_volatile || self.at_statement_start))
@@ -1684,6 +1679,21 @@ impl Lexer {
 
     /// Distinguish executable templates from empty barriers and symbol-name
     /// annotations, without mistaking a colon inside a string for an operand.
+    /// The name in an asm label, which is one or more plain string literals.
+    fn asm_label_text(text: &str) -> Option<String> {
+        let mut label = String::new();
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let (part, after) = rest.strip_prefix('"')?.split_once('"')?;
+            if part.contains(['\\', '\n']) {
+                return None;
+            }
+            label.push_str(part);
+            rest = after.trim_start();
+        }
+        (!label.is_empty()).then_some(label)
+    }
+
     fn asm_template_properties(text: &str) -> (bool, bool) {
         let mut in_string = false;
         let mut escaped = false;
@@ -1709,36 +1719,6 @@ impl Lexer {
         (nonempty, false)
     }
 
-    fn asm_tied_zero_assignment_tokens(text: &str) -> Option<Vec<Token>> {
-        let mut parts = text.split(':');
-        let template = parts.next()?.trim();
-        if !matches!(template, "\"\"" | "__extension__ \"\"") {
-            return None;
-        }
-        let outputs = parts.next()?.trim();
-        let inputs = parts.next()?.trim();
-        let output_name = Self::first_parenthesized_identifier(outputs)?;
-        if !inputs.contains("\"0\"") && !inputs.contains("'0'") {
-            return None;
-        }
-        let value_text = Self::first_parenthesized_text(inputs)?;
-        let value = value_text.trim();
-        let value_tokens = Self::simple_asm_value_tokens(value)?;
-        let mut tokens = vec![Token::Identifier(output_name), Token::Assign];
-        tokens.extend(value_tokens);
-        Some(tokens)
-    }
-
-    fn simple_asm_value_tokens(value: &str) -> Option<Vec<Token>> {
-        if let Some(name) = value.trim().strip_prefix('&') {
-            return Some(vec![
-                Token::Ampersand,
-                Self::simple_asm_value_token(name.trim())?,
-            ]);
-        }
-        Some(vec![Self::simple_asm_value_token(value)?])
-    }
-
     fn simple_asm_value_token(value: &str) -> Option<Token> {
         let integer = value
             .trim_end_matches(['l', 'L', 'u', 'U'])
@@ -1754,26 +1734,6 @@ impl Lexer {
         }
     }
 
-    fn asm_simple_operand_side_effect_tokens(text: &str) -> Option<Vec<Token>> {
-        let mut parts = text.split(':');
-        let template = parts.next()?.trim();
-        if !matches!(template, "\"\"" | "__extension__ \"\"") {
-            return None;
-        }
-        let outputs = parts.next()?.trim();
-        let output = Self::last_parenthesized_text(outputs)?.trim();
-        let call = output.strip_prefix('*').unwrap_or(output).trim();
-        let name = call.strip_suffix("()")?.trim();
-        if !is_identifier_text(name) {
-            return None;
-        }
-        Some(vec![
-            Token::Identifier(name.to_string()),
-            Token::OpenParen,
-            Token::CloseParen,
-        ])
-    }
-
     fn first_parenthesized_identifier(text: &str) -> Option<String> {
         let inner = Self::first_parenthesized_text(text)?.trim().to_string();
         if is_identifier_text(&inner) {
@@ -1787,24 +1747,6 @@ impl Lexer {
         let start = text.find('(')? + 1;
         let end = text[start..].find(')')? + start;
         Some(&text[start..end])
-    }
-
-    fn last_parenthesized_text(text: &str) -> Option<&str> {
-        let end = text.rfind(')')?;
-        let mut depth = 0usize;
-        for (idx, ch) in text[..=end].char_indices().rev() {
-            match ch {
-                ')' => depth += 1,
-                '(' => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(&text[idx + 1..end]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
     }
 
     fn parenthesized_identifier_texts(text: &str) -> impl Iterator<Item = &str> {
@@ -2510,7 +2452,11 @@ mod tests {
         let tokens = lex("double a = 0.0f16; double b = 1.0bf16; double c = 2.0F128i;")?;
         assert!(tokens.contains(&Token::DoubleLiteral(0.0)));
         assert!(tokens.contains(&Token::DoubleLiteral(1.0)));
-        assert!(tokens.contains(&Token::ImaginaryDoubleLiteral(2.0)));
+        assert!(
+            tokens.contains(&Token::ImaginaryLiteral(Box::new(Token::DoubleLiteral(
+                2.0
+            ))))
+        );
         Ok(())
     }
 

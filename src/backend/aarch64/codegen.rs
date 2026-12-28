@@ -154,6 +154,7 @@ fn scalar_stack_layout(ty: AsmType, os: TargetOs, variadic_tail: bool) -> (usize
         AsmType::Longword | AsmType::Float => 4,
         AsmType::Quadword | AsmType::Double => 8,
         AsmType::Octword | AsmType::LongDouble => 16,
+        AsmType::Vector256 => 32,
     };
     let size = if os == TargetOs::MacOs && !variadic_tail {
         natural
@@ -1043,35 +1044,23 @@ fn emit_i128_signed_power_of_two_remainder(
         _ => unreachable!("signed 128-bit power-of-two remainder shift is in range"),
     }
 
-    instructions.push(AsmInstr::Mov(
-        AsmType::Quadword,
-        dst_low.clone(),
-        AsmOperand::Reg(Reg::R10),
-    ));
-    instructions.push(AsmInstr::Mov(
-        AsmType::Quadword,
-        dst_high.clone(),
-        AsmOperand::Reg(Reg::R11),
-    ));
+    // Subtract in R10: both sides can be in memory, and moving memory to
+    // memory uses the scratch registers.
     let (left_low, left_high) = i128_part_operands(left, ctx.stack_slots, ctx.global_vars)?;
-    instructions.push(AsmInstr::Mov(AsmType::Quadword, left_low, dst_low.clone()));
-    instructions.push(AsmInstr::Mov(
-        AsmType::Quadword,
-        left_high,
-        dst_high.clone(),
-    ));
-    instructions.push(AsmInstr::Binary(
-        AsmType::Quadword,
-        AsmBinaryOp::SubSetFlags,
-        AsmOperand::Reg(Reg::R10),
-        dst_low,
-    ));
-    instructions.push(AsmInstr::Binary(
-        AsmType::Quadword,
-        AsmBinaryOp::Sbb,
-        AsmOperand::Reg(Reg::R11),
-        dst_high,
-    ));
+    for (minuend, op, part) in [
+        (left_low, AsmBinaryOp::SubSetFlags, dst_low),
+        (left_high, AsmBinaryOp::Sbb, dst_high),
+    ] {
+        let result = AsmOperand::Reg(Reg::R10);
+        instructions.push(AsmInstr::Mov(AsmType::Quadword, minuend, result.clone()));
+        instructions.push(AsmInstr::Binary(
+            AsmType::Quadword,
+            op,
+            part.clone(),
+            result.clone(),
+        ));
+        instructions.push(AsmInstr::Mov(AsmType::Quadword, result, part));
+    }
     Ok(())
 }
 
@@ -2043,6 +2032,9 @@ fn aarch64_inline_asm_clobber(
         "v" | "q" | "d" | "s" | "h" | "b" if number <= 31 => Ok(match number {
             0..=7 => ClobberedRegister::Xmm(AARCH64_INLINE_ASM_FP_POOL[number as usize]),
             8..=15 => ClobberedRegister::Saved(format!("d{number}")),
+            20.. => ClobberedRegister::Xmm(
+                crate::backend::regalloc::AARCH64_VECTOR[number as usize - 20],
+            ),
             _ => ClobberedRegister::Ignore,
         }),
         _ => Err(format!(
@@ -2115,7 +2107,8 @@ fn asm_type_for_val(val: &TackyVal, types: &IndexMap<String, CType>) -> Result<A
             CType::Int128 | CType::UInt128 => Ok(AsmType::Octword),
             CType::Float => Ok(AsmType::Float),
             CType::Double => Ok(AsmType::Double),
-            CType::LongDouble => Ok(AsmType::LongDouble),
+            CType::LongDouble | CType::Vector128 => Ok(AsmType::LongDouble),
+            CType::Vector256 => Ok(AsmType::Vector256),
             CType::Void => Ok(AsmType::Longword),
             CType::Struct => Ok(AsmType::Quadword),
         },
@@ -2254,14 +2247,14 @@ fn group_register_needs(is_sse: &[bool]) -> RegisterNeeds {
 }
 
 fn data_operand_with_offset(name: &str, offset: i32) -> AsmOperand {
+    // `name` can already address a member, as in `object+16`.
+    let (base, start) =
+        split_data_offset(name).map_or((name, 0), |split| (split.base, split.offset));
+    let offset = start + i64::from(offset);
     if offset == 0 {
-        AsmOperand::Data(name.to_string())
+        AsmOperand::Data(base.to_string())
     } else {
-        AsmOperand::Data(format!(
-            "{}{}",
-            name,
-            assembly_offset_suffix(i64::from(offset))
-        ))
+        AsmOperand::Data(format!("{base}{}", assembly_offset_suffix(offset)))
     }
 }
 
@@ -2330,6 +2323,12 @@ fn rewrite_data_operands(
             | AsmInstr::AArch64DoubleToFloat(src, dst) => {
                 rewrite(src);
                 rewrite(dst);
+            }
+            AsmInstr::Vector(vector) => {
+                for (_, arg) in &mut vector.args {
+                    rewrite(arg);
+                }
+                rewrite(&mut vector.dst.1);
             }
             AsmInstr::AArch64AddPtr(ptr, index, _, dst) => {
                 rewrite(ptr);
@@ -2553,6 +2552,7 @@ fn hfa_elem_asm_type(ctype: CType) -> Option<AsmType> {
     match ctype {
         CType::Float => Some(AsmType::Float),
         CType::Double => Some(AsmType::Double),
+        CType::LongDouble | CType::Vector128 => Some(AsmType::LongDouble),
         _ => None,
     }
 }
@@ -2723,15 +2723,44 @@ fn single_use_fusion_destinations(
     // Count only adjacent comparison/branch and address/load candidates.
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for pair in function.body.windows(2) {
-        if let [TackyInstr::AddPtr {
+        let address = match &pair[0] {
+            TackyInstr::AddPtr {
+                dst: TackyVal::Var(name),
+                ..
+            }
+            | TackyInstr::Binary {
+                op: TackyBinaryOp::Add,
+                left: TackyVal::Var(_),
+                right: TackyVal::Constant(_),
+                dst: TackyVal::Var(name),
+            } => Some(name),
+            _ => None,
+        };
+        let used = match &pair[1] {
+            TackyInstr::Load {
+                src_ptr: TackyVal::Var(ptr),
+                ..
+            }
+            | TackyInstr::Store {
+                dst_ptr: TackyVal::Var(ptr),
+                ..
+            } => Some(ptr),
+            _ => None,
+        };
+        if let (Some(name), true) = (address, address == used) {
+            if name.starts_with("__rnqcc_tmp.") {
+                uses.insert(name.as_str(), 0);
+            }
+        }
+        if let [TackyInstr::Load {
             dst: TackyVal::Var(name),
             ..
-        }, TackyInstr::Load {
-            src_ptr: TackyVal::Var(ptr),
+        }, TackyInstr::SignExtend {
+            src: TackyVal::Var(value),
             ..
         }] = pair
         {
-            if name == ptr && name.starts_with("__rnqcc_tmp.") {
+            if name == value && name.starts_with("__rnqcc_tmp.") {
                 uses.insert(name.as_str(), 0);
             }
         }
@@ -2907,6 +2936,11 @@ fn collect_stack_slots(
             }
         }
         match instr {
+            TackyInstr::Vector(vector) => {
+                for value in vector.args.iter().chain([&vector.dst]) {
+                    collect_var(value, &mut vars, &mut seen_vars, global_vars);
+                }
+            }
             TackyInstr::InlineAsm(asm) => {
                 for operand in &asm.operands {
                     collect_var(&operand.val, &mut vars, &mut seen_vars, global_vars);
@@ -3098,7 +3132,8 @@ fn collect_stack_slots(
                     CType::Int | CType::UInt => 4,
                     CType::Float => 4,
                     CType::Long | CType::ULong | CType::Pointer => 8,
-                    CType::Int128 | CType::UInt128 | CType::LongDouble => 16,
+                    CType::Int128 | CType::UInt128 | CType::LongDouble | CType::Vector128 => 16,
+                    CType::Vector256 => 32,
                     CType::Void => 4,
                     CType::Double => 8,
                     CType::Struct => {
@@ -3112,6 +3147,13 @@ fn collect_stack_slots(
         let align = if let Some(&decl_align) = alignments.get(&var) {
             i32::try_from(decl_align)
                 .map_err(|_| format!("AArch64 backend alignment too large for {}", var))?
+        } else if types
+            .get(&var)
+            .is_some_and(|ty| ty.alignment() >= STACK_ALIGNMENT as usize)
+        {
+            // Register-sized temporaries can lack a declaration. A spilled
+            // 128-bit SIMD value still needs a naturally aligned Q load/store.
+            STACK_ALIGNMENT
         } else if size >= STACK_SLOT_SIZE {
             STACK_SLOT_SIZE
         } else {
@@ -3440,6 +3482,7 @@ fn is_unsigned_val(val: &TackyVal, types: &IndexMap<String, CType>) -> bool {
             .get(name)
             .copied()
             .is_some_and(|ctype| !ctype.is_signed()),
+        TackyVal::UInt128Constant(_) => true,
         _ => false,
     }
 }
@@ -3450,24 +3493,82 @@ fn is_unsigned_comparison_val(val: &TackyVal, types: &IndexMap<String, CType>) -
             .get(name)
             .copied()
             .is_some_and(|ctype| ctype != CType::Double && !ctype.is_signed()),
+        TackyVal::UInt128Constant(_) => true,
         _ => false,
     }
 }
 
-/// Byte and halfword values stay in memory: their loads perform the
-/// sign/zero extension that register-to-register moves and compares would
-/// otherwise have to reproduce.
-fn is_aarch64_register_candidate_type(ctype: CType) -> bool {
+fn is_narrow_integer(ctype: CType) -> bool {
     matches!(
         ctype,
-        CType::Float
-            | CType::Double
-            | CType::Int
-            | CType::UInt
-            | CType::Long
-            | CType::ULong
-            | CType::Pointer
+        CType::Char
+            | CType::SChar
+            | CType::UnsignedPlainChar
+            | CType::UChar
+            | CType::Bool
+            | CType::Short
+            | CType::UShort
     )
+}
+
+/// Byte and halfword registers hold the zero-extended value that a load from
+/// the variable's stack slot would produce. [`normalize_narrow_writes`]
+/// maintains this for every definition, so readers need not distinguish them.
+fn is_aarch64_register_candidate_type(ctype: CType) -> bool {
+    is_narrow_integer(ctype)
+        || matches!(
+            ctype,
+            CType::Float
+                | CType::Double
+                | CType::Vector128
+                | CType::Int
+                | CType::UInt
+                | CType::Long
+                | CType::ULong
+                | CType::Pointer
+        )
+}
+
+/// Clear the unused high bits after each write of a byte or halfword variable
+/// that may be given a register. Loads already do this, as do copies from
+/// another such variable, which stay plain moves so they can be coalesced.
+fn normalize_narrow_writes(instructions: &mut Vec<AsmInstr>, types: &IndexMap<String, CType>) {
+    let narrow = |op: &AsmOperand| {
+        let AsmOperand::Pseudo(name) = op else {
+            return None;
+        };
+        let ctype = types.get(name).copied()?;
+        is_narrow_integer(ctype).then(|| AsmType::from(ctype))
+    };
+    let mut result = Vec::with_capacity(instructions.len());
+    for mut instr in std::mem::take(instructions) {
+        let mut fix = None;
+        match &mut instr {
+            AsmInstr::Mov(ty, src, dst) if narrow(dst).is_some() => match src {
+                AsmOperand::Imm(value) => {
+                    *value &= if *ty == AsmType::Byte { 0xff } else { 0xffff };
+                }
+                AsmOperand::Reg(_) | AsmOperand::Xmm(_) => {
+                    instr = AsmInstr::MovZeroExtend(*ty, *ty, src.clone(), dst.clone());
+                }
+                AsmOperand::Pseudo(_) if narrow(src) != Some(*ty) => {
+                    instr = AsmInstr::MovZeroExtend(*ty, *ty, src.clone(), dst.clone());
+                }
+                _ => {}
+            },
+            AsmInstr::Movsx(_, _, _, dst)
+            | AsmInstr::Binary(_, _, _, dst)
+            | AsmInstr::Unary(_, _, dst)
+            | AsmInstr::AArch64Rem(_, _, _, _, dst) => {
+                fix =
+                    narrow(dst).map(|ty| AsmInstr::MovZeroExtend(ty, ty, dst.clone(), dst.clone()));
+            }
+            _ => {}
+        }
+        result.push(instr);
+        result.extend(fix);
+    }
+    *instructions = result;
 }
 
 /// Register allocation mode from `RNQCC_AARCH64_REGALLOC`: unset or `all`
@@ -3510,28 +3611,20 @@ fn compute_register_candidates(
     let mut blocked = HashSet::with_capacity(body.len());
     for instr in body {
         if let TackyInstr::FunCall {
-            name,
-            args,
-            dst,
-            stack_arg_indices,
-            memory_arg_blocks,
-            struct_arg_groups,
-            hfa_arg_groups: _,
-            variadic,
-            hidden_return,
-            ..
+            name, args, dst, ..
         } = instr
         {
             blocked.insert(name.clone());
-            // Plain scalar calls marshal arguments through ordinary operands;
-            // anything involving aggregates, stack arguments, varargs or a
-            // hidden return buffer keeps its values in memory.
-            let simple = stack_arg_indices.is_empty()
-                && memory_arg_blocks.is_empty()
-                && struct_arg_groups.is_empty()
-                && !*variadic
-                && !*hidden_return;
-            if !simple {
+            // Scalars are marshalled through ordinary operands, including
+            // aggregate pieces and outgoing stack arguments. Wide values
+            // are split by reading the halves of a stack slot.
+            let wide = |value: &TackyVal| {
+                matches!(
+                    val_ctype(value, types),
+                    Some(CType::Int128 | CType::UInt128 | CType::LongDouble)
+                )
+            };
+            if wide(dst) || args.iter().any(wide) {
                 if let TackyVal::Var(name) = dst {
                     blocked.insert(name.clone());
                 }
@@ -3564,6 +3657,18 @@ fn compute_register_candidates(
             blocked.insert(name.clone());
             continue;
         }
+        // Member accesses move one scalar to or from the aggregate's slot,
+        // and calls were handled above.
+        match instr {
+            TackyInstr::FunCall { .. } => continue,
+            TackyInstr::CopyToOffset { src: value, .. }
+            | TackyInstr::CopyFromOffset { dst: value, .. }
+                if val_ctype(value, types).is_some_and(is_aarch64_register_candidate_type) =>
+            {
+                continue
+            }
+            _ => {}
+        }
         let mut vars: Vec<String> = Vec::new();
         crate::optimize::instr_utils::for_each_instr_defined_var(instr, |v| {
             vars.push(v.to_string())
@@ -3573,6 +3678,20 @@ fn compute_register_candidates(
         });
         if vars.iter().any(|v| is_memory_only(v)) {
             blocked.extend(vars);
+        } else if matches!(
+            instr,
+            TackyInstr::InlineAsm(_)
+                | TackyInstr::AtomicFetch { .. }
+                | TackyInstr::AtomicExchange { .. }
+                | TackyInstr::AtomicCompareExchange { .. }
+                | TackyInstr::AtomicCompareSwap { .. }
+                | TackyInstr::BuiltinSetjmp { .. }
+        ) {
+            // These write results without clearing the high register bits.
+            blocked.extend(
+                vars.into_iter()
+                    .filter(|v| types.get(v).copied().is_some_and(is_narrow_integer)),
+            );
         }
     }
 
@@ -3780,6 +3899,12 @@ fn replace_spilled_pseudos(
             | AsmInstr::StoreIndirect(_, op, _) => {
                 replace_op(op, stack_slots)?;
             }
+            AsmInstr::Vector(vector) => {
+                for (_, arg) in &mut vector.args {
+                    replace_op(arg, stack_slots)?;
+                }
+                replace_op(&mut vector.dst.1, stack_slots)?;
+            }
             AsmInstr::AArch64AddPtr(ptr, index, _, dst) => {
                 replace_op(ptr, stack_slots)?;
                 replace_op(index, stack_slots)?;
@@ -3884,11 +4009,13 @@ fn scalar_leaf(body: &[AsmInstr], before_allocation: bool) -> bool {
     })
 }
 
-#[derive(Clone, Copy)]
-struct FunctionOptions {
-    no_coalescing: bool,
-    general_regs_only: bool,
-    optimize: bool,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CodegenOptions {
+    pub no_coalescing: bool,
+    pub general_regs_only: bool,
+    pub optimize: bool,
+    pub frame_pointer: bool,
+    pub pic: bool,
 }
 
 fn convert_function(
@@ -3896,13 +4023,15 @@ fn convert_function(
     target: &Target,
     program: &TackyProgram,
     long_double_consts: &mut Vec<(String, f64)>,
-    options: FunctionOptions,
+    options: CodegenOptions,
     debug_frames: &mut HashMap<String, DebugFrame>,
 ) -> Result<AsmFunction, String> {
-    let FunctionOptions {
+    let CodegenOptions {
         no_coalescing,
         general_regs_only,
         optimize,
+        frame_pointer,
+        ..
     } = options;
     let types = &program.symbol_types;
     let array_sizes = &program.array_sizes;
@@ -3922,6 +4051,14 @@ fn convert_function(
         }
         asm_type_for_val(val, types)
     };
+    let mut read_vars = HashSet::new();
+    for instr in &function.body {
+        crate::optimize::for_each_instr_source_var(instr, |name| {
+            if !read_vars.contains(name) {
+                read_vars.insert(name.to_string());
+            }
+        });
+    }
     let safe_fused_destinations = single_use_fusion_destinations(function, global_vars);
     let debug = function
         .body
@@ -3930,13 +4067,18 @@ fn convert_function(
     // Fixed frames can be repacked after register allocation. Give the
     // interference graph distinct initial slots there. For constrained
     // frames, assign slots from the original live intervals just once.
+    let frame_pointer = frame_pointer
+        || function
+            .body
+            .iter()
+            .any(|i| matches!(i, TackyInstr::FrameAddress { .. }));
     let repackable = optimize
+        && !frame_pointer
         && !debug
         && !function.body.iter().any(|i| {
             matches!(
                 i,
-                TackyInstr::FrameAddress { .. }
-                    | TackyInstr::VaStart { .. }
+                TackyInstr::VaStart { .. }
                     | TackyInstr::BuiltinSetjmp { .. }
                     | TackyInstr::BuiltinLongjmp { .. }
             ) || matches!(i, TackyInstr::InlineAsm(asm) if !asm.precise_clobbers)
@@ -3999,29 +4141,30 @@ fn convert_function(
         .checked_add(extra_slots as i32 * 8)
         .ok_or("AArch64 inline assembly frame overflow")?;
     let stack_size = align_to(stack_size, STACK_ALIGNMENT)?;
-    let saves_link_register = function.body.iter().any(|instr| match instr {
-        TackyInstr::FunCall { .. } => true,
-        TackyInstr::Binary {
-            op,
-            left,
-            right,
-            dst,
-        } => {
-            (matches!(asm_type_for_val(dst, types), Ok(AsmType::LongDouble))
-                && long_double_helper(op).is_some()
-                || (long_double_comparison_helper(op).is_some()
-                    && (matches!(asm_type_for_val(left, types), Ok(AsmType::LongDouble))
-                        || matches!(asm_type_for_val(right, types), Ok(AsmType::LongDouble)))))
-                || (matches!(
-                    (op, asm_type_for_val(dst, types)),
-                    (
-                        TackyBinaryOp::Div | TackyBinaryOp::Mod,
-                        Ok(AsmType::Octword)
-                    )
-                ) && i128_div_or_mod_requires_helper(op, left, right, types))
-        }
-        _ => false,
-    });
+    let saves_link_register = frame_pointer
+        || function.body.iter().any(|instr| match instr {
+            TackyInstr::FunCall { .. } => true,
+            TackyInstr::Binary {
+                op,
+                left,
+                right,
+                dst,
+            } => {
+                (matches!(asm_type_for_val(dst, types), Ok(AsmType::LongDouble))
+                    && long_double_helper(op).is_some()
+                    || (long_double_comparison_helper(op).is_some()
+                        && (matches!(asm_type_for_val(left, types), Ok(AsmType::LongDouble))
+                            || matches!(asm_type_for_val(right, types), Ok(AsmType::LongDouble)))))
+                    || (matches!(
+                        (op, asm_type_for_val(dst, types)),
+                        (
+                            TackyBinaryOp::Div | TackyBinaryOp::Mod,
+                            Ok(AsmType::Octword)
+                        )
+                    ) && i128_div_or_mod_requires_helper(op, left, right, types))
+            }
+            _ => false,
+        });
     let frame_size = compute_frame_size(stack_size, saves_link_register)?;
     let link_register_offset = saves_link_register
         .then(|| compute_link_register_offset(frame_size))
@@ -4063,7 +4206,10 @@ fn convert_function(
         instructions.push(AsmInstr::AllocateStack(i64::from(frame_size)));
     }
     if let Some(offset) = link_register_offset {
-        instructions.push(AsmInstr::AArch64SaveLink(offset));
+        instructions.push(AsmInstr::AArch64SaveLink {
+            offset,
+            frame_pointer,
+        });
     }
     let va_slot = |offset: i32| AsmOperand::Stack(i64::from(va_base + offset));
     if varargs {
@@ -4604,6 +4750,111 @@ fn convert_function(
                 }
             }
         }
+        // The scratch address dies at the access. Keeping it out of the
+        // allocator also lets the emitter use an indexed addressing mode.
+        let address = match instr {
+            TackyInstr::AddPtr {
+                ptr,
+                index,
+                scale,
+                dst: TackyVal::Var(name),
+            } => Some((ptr, index, *scale, name)),
+            TackyInstr::Binary {
+                op: TackyBinaryOp::Add,
+                left,
+                right: offset @ TackyVal::Constant(_),
+                dst: TackyVal::Var(name),
+            } => Some((left, offset, 1, name)),
+            _ => None,
+        };
+        if let Some((ptr, index, scale, name)) =
+            address.filter(|(.., name)| safe_fused_destinations.contains(*name))
+        {
+            let is_address = |value: &TackyVal| matches!(value, TackyVal::Var(n) if n == name);
+            let scratch = AsmInstr::AArch64AddPtr(
+                val_operand(ptr, &stack_slots, global_vars)?,
+                val_operand(index, &stack_slots, global_vars)?,
+                scale,
+                AsmOperand::Reg(Reg::R11),
+            );
+            match next_instr {
+                Some(TackyInstr::Load { src_ptr, dst, .. }) if is_address(src_ptr) => {
+                    body_iter.next();
+                    instructions.push(scratch);
+                    let ty = asm_type_for_val(dst, types)?;
+                    if let (
+                        TackyVal::Var(loaded),
+                        Some(TackyInstr::SignExtend { src, dst: wide }),
+                    ) = (dst, body_iter.peek())
+                    {
+                        let wide_ty = asm_type_for_val(wide, types)?;
+                        if src == dst
+                            && safe_fused_destinations.contains(loaded)
+                            && matches!(wide_ty, AsmType::Longword | AsmType::Quadword)
+                        {
+                            instructions.push(AsmInstr::Movsx(
+                                ty,
+                                wide_ty,
+                                AsmOperand::Indirect(Reg::R11, 0),
+                                val_operand(wide, &stack_slots, global_vars)?,
+                            ));
+                            body_iter.next();
+                            continue;
+                        }
+                    }
+                    instructions.push(AsmInstr::LoadIndirect(
+                        ty,
+                        Reg::R11,
+                        val_operand(dst, &stack_slots, global_vars)?,
+                    ));
+                    continue;
+                }
+                Some(TackyInstr::Store { src, dst_ptr, .. })
+                    if is_address(dst_ptr)
+                        && !is_address(src)
+                        && asm_type_for_val(src, types)? != AsmType::Octword =>
+                {
+                    body_iter.next();
+                    instructions.push(scratch);
+                    instructions.push(AsmInstr::StoreIndirect(
+                        asm_type_for_val(src, types)?,
+                        val_operand(src, &stack_slots, global_vars)?,
+                        Reg::R11,
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let (
+            TackyInstr::Load {
+                src_ptr,
+                dst: TackyVal::Var(loaded),
+                ..
+            },
+            Some(TackyInstr::SignExtend { src, dst: wide }),
+        ) = (instr, next_instr)
+        {
+            let wide_ty = asm_type_for_val(wide, types)?;
+            if matches!(src, TackyVal::Var(name) if name == loaded)
+                && safe_fused_destinations.contains(loaded)
+                && matches!(wide_ty, AsmType::Longword | AsmType::Quadword)
+            {
+                instructions.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    val_operand(src_ptr, &stack_slots, global_vars)?,
+                    AsmOperand::Reg(Reg::R11),
+                ));
+                instructions.push(AsmInstr::Movsx(
+                    asm_type_for_val(src, types)?,
+                    wide_ty,
+                    AsmOperand::Indirect(Reg::R11, 0),
+                    val_operand(wide, &stack_slots, global_vars)?,
+                ));
+                body_iter.next();
+                continue;
+            }
+        }
         if let TackyInstr::AddPtr {
             ptr,
             index,
@@ -4611,33 +4862,6 @@ fn convert_function(
             dst,
         } = instr
         {
-            // The scratch address dies at the load. Keeping it out of the
-            // allocator also lets the emitter use a scaled addressing mode.
-            if let (
-                TackyVal::Var(name),
-                Some(TackyInstr::Load {
-                    src_ptr,
-                    dst: value,
-                    ..
-                }),
-            ) = (dst, next_instr)
-            {
-                if src_ptr == dst && safe_fused_destinations.contains(name) {
-                    instructions.push(AsmInstr::AArch64AddPtr(
-                        val_operand(ptr, &stack_slots, global_vars)?,
-                        val_operand(index, &stack_slots, global_vars)?,
-                        *scale,
-                        AsmOperand::Reg(Reg::R11),
-                    ));
-                    instructions.push(AsmInstr::LoadIndirect(
-                        asm_type_for_val(value, types)?,
-                        Reg::R11,
-                        val_operand(value, &stack_slots, global_vars)?,
-                    ));
-                    body_iter.next();
-                    continue;
-                }
-            }
             if is_returned_local(dst, next_instr, global_vars) {
                 if let Some(ty) = scalar_computed_return_type(function.return_type, dst, types)? {
                     let ret_dst = scalar_return_operand(ty);
@@ -4679,8 +4903,9 @@ fn convert_function(
         if let TackyInstr::FrameAddress { dst } = instr {
             if is_returned_local(dst, next_instr, global_vars) {
                 if let Some(ty) = scalar_computed_return_type(function.return_type, dst, types)? {
-                    instructions.push(AsmInstr::Lea(
-                        AsmOperand::Stack(i64::from(frame_size)),
+                    instructions.push(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        AsmOperand::Reg(Reg::BP),
                         scalar_return_operand(ty),
                     ));
                     emit_epilogue(
@@ -5190,6 +5415,15 @@ fn convert_function(
             }
             TackyInstr::SourceLine(pos) => instructions.push(AsmInstr::SourceLine(*pos)),
             TackyInstr::Nop => {}
+            TackyInstr::Vector(vector) => {
+                crate::backend::common::VectorInstr::lower(
+                    vector,
+                    &mut |val| val_operand(val, &stack_slots, global_vars),
+                    &mut |val| asm_type_for_val(val, types),
+                    XmmReg::XMM19,
+                    &mut instructions,
+                )?;
+            }
             TackyInstr::InlineAsm(asm) => {
                 let extra = extra_asm_registers(asm)?;
                 let slot = |i: usize| AsmOperand::Stack(i64::from(asm_base) + 8 * i as i64);
@@ -5404,6 +5638,18 @@ fn convert_function(
                             global_vars,
                         )?;
                     }
+                    emit_epilogue(
+                        &mut instructions,
+                        frame_size,
+                        large_stack_size,
+                        link_register_offset,
+                    );
+                    continue;
+                }
+                if function.return_type == CType::Void
+                    && !function.hidden_return
+                    && matches!(val, TackyVal::Constant(_))
+                {
                     emit_epilogue(
                         &mut instructions,
                         frame_size,
@@ -5864,8 +6110,9 @@ fn convert_function(
                 ));
             }
             TackyInstr::FrameAddress { dst } => {
-                instructions.push(AsmInstr::Lea(
-                    AsmOperand::Stack(i64::from(frame_size)),
+                instructions.push(AsmInstr::Mov(
+                    AsmType::Quadword,
+                    AsmOperand::Reg(Reg::BP),
                     val_operand(dst, &stack_slots, global_vars)?,
                 ));
             }
@@ -6032,6 +6279,7 @@ fn convert_function(
                 dst,
                 stack_arg_indices,
                 memory_arg_blocks,
+                aligned_arg_groups: _,
                 struct_arg_groups,
                 hfa_arg_groups,
                 variadic,
@@ -6309,10 +6557,19 @@ fn convert_function(
                                     outgoing_bytes,
                                 ));
                             }
-                            StackArg::Scalar(AsmType::LongDouble, val, _) => {
-                                instructions.push(AsmInstr::AArch64StoreOutgoingArg(
-                                    AsmType::LongDouble,
+                            StackArg::Scalar(AsmType::Longword, val, true) => {
+                                // Darwin gives each unnamed integer an eight-byte
+                                // slot. Read only the promoted int, then write the
+                                // whole slot so its padding contains no stale data.
+                                instructions.push(AsmInstr::AArch64LoadAdjusted(
+                                    AsmType::Longword,
                                     val_operand(val, &stack_slots, global_vars)?,
+                                    Reg::R10,
+                                    outgoing_bytes,
+                                ));
+                                instructions.push(AsmInstr::AArch64StoreOutgoingArg(
+                                    AsmType::Quadword,
+                                    AsmOperand::Reg(Reg::R10),
                                     stack_byte_offset(0, arg_offset)?,
                                     outgoing_bytes,
                                 ));
@@ -6412,7 +6669,10 @@ fn convert_function(
                 if outgoing_bytes > 0 {
                     instructions.push(AsmInstr::DeallocateStack(i64::from(outgoing_bytes)));
                 }
-                if *hidden_return {
+                let ignored = optimize
+                    && matches!(dst, TackyVal::Var(name)
+                        if name.starts_with("__rnqcc_tmp.") && !read_vars.contains(name));
+                if *hidden_return || ignored {
                     continue;
                 }
                 if is_returned_local(dst, next_instr, global_vars)
@@ -6764,8 +7024,14 @@ fn convert_function(
     }
 
     rewrite_long_double_immediates(&mut instructions, long_double_consts);
+    normalize_narrow_writes(&mut instructions, types);
 
     let mut asm_function = AsmFunction {
+        alignment: program
+            .symbol_alignments
+            .get(&function.name)
+            .copied()
+            .unwrap_or(1),
         name: function.name.clone(),
         global: function.global,
         instructions,
@@ -6852,17 +7118,22 @@ pub fn gen(
     target: &Target,
     no_coalescing: bool,
 ) -> Result<AsmProgram, String> {
-    gen_with_options(program, target, no_coalescing, false, false, false)
+    gen_with_options(
+        program,
+        target,
+        CodegenOptions {
+            no_coalescing,
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn gen_with_options(
     program: &TackyProgram,
     target: &Target,
-    no_coalescing: bool,
-    general_regs_only: bool,
-    pic: bool,
-    optimize: bool,
+    options: CodegenOptions,
 ) -> Result<AsmProgram, String> {
+    let pic = options.pic;
     // Default-visible definitions and unresolved names may be interposed.
     // Keep direct addressing for local constants, functions and static data.
     let mut got = HashSet::new();
@@ -6906,11 +7177,7 @@ pub(crate) fn gen_with_options(
                     target,
                     program,
                     &mut long_double_consts,
-                    FunctionOptions {
-                        no_coalescing,
-                        general_regs_only,
-                        optimize,
-                    },
+                    options,
                     &mut debug_frames,
                 )?;
                 let tls_model = if pic && target.os == TargetOs::Linux {
@@ -7141,6 +7408,7 @@ mod tests {
             size: 16,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         });
 
         assert_eq!(regs, vec![RegId::Gp(Reg::AX), RegId::Gp(Reg::DI)]);
@@ -7194,6 +7462,7 @@ mod tests {
             size: 16,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         });
 
         assert_eq!(
@@ -7213,6 +7482,7 @@ mod tests {
             size: 16,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         });
 
         assert_eq!(regs, vec![RegId::Gp(Reg::AX), RegId::Gp(Reg::DI)]);
@@ -7332,13 +7602,14 @@ mod tests {
         assert!(!multiply
             .instructions
             .iter()
-            .any(|instr| matches!(instr, AsmInstr::AArch64SaveLink(_))));
+            .any(|instr| matches!(instr, AsmInstr::AArch64SaveLink { .. })));
         Ok(())
     }
 
     #[test]
     fn spilled_pseudo_self_moves_are_removed_during_rewrite() {
         let mut function = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![AsmInstr::Mov(

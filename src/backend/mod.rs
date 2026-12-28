@@ -7,6 +7,8 @@ pub mod native;
 pub mod regalloc;
 pub(crate) mod schedule;
 pub(crate) mod simd;
+pub(crate) mod tail_call;
+pub(crate) mod thread_local;
 pub mod x86_64;
 
 use crate::types::*;

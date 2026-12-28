@@ -4,7 +4,7 @@ use super::{Addresses, CType, HashMap, HashSet, IndexMap, Op, TackyFunction, I, 
 use crate::optimize::constant_folding::{
     cast_integer_constant, evaluate_integer, is_integer_scalar_type,
 };
-use crate::optimize::instr_utils::for_each_instr_defined_var;
+use crate::optimize::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
 
 type Types = IndexMap<String, CType>;
 type Sizes = IndexMap<String, usize>;
@@ -171,6 +171,124 @@ impl Memory {
     }
 }
 
+/// Name the local object in loads and stores through its address, so that
+/// taking the address for `s.x += 1` does not keep `s` in memory.
+pub(in crate::optimize) fn access_directly(
+    f: &mut TackyFunction,
+    types: &Types,
+    sizes: &Sizes,
+    statics: &HashSet<String>,
+) -> bool {
+    let mut definitions: HashMap<String, usize> = HashMap::new();
+    for i in &f.body {
+        for_each_instr_defined_var(i, |n| {
+            if let Some(count) = definitions.get_mut(n) {
+                *count += 1;
+            } else {
+                definitions.insert(n.to_owned(), 1);
+            }
+        });
+    }
+    // A temporary with one definition holds the same address wherever it
+    // is used, whatever was called or stored in between.
+    let mut pointers = Addresses::default();
+    let mut changed = false;
+    for i in &mut f.body {
+        let object = |pointer: &V, value: &V| {
+            let a = pointers.get(pointer)?;
+            let width = match value {
+                V::Constant(k) if i32::try_from(*k).is_ok() => 4,
+                V::Var(n) => match types.get(n)? {
+                    CType::Float | CType::Double | CType::Vector128 | CType::Vector256 => {
+                        types.get(n)?.size()
+                    }
+                    ty if is_integer_scalar_type(*ty) && ty.size() <= 8 => ty.size(),
+                    CType::Pointer => 8,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let size = i64::try_from(*sizes.get(&a.name)?).ok()?;
+            (a.offset >= 0
+                && a.offset.checked_add(i64::from(width))? <= size
+                && !statics.contains(&a.name))
+            .then(|| a.clone())
+        };
+        let direct = match i {
+            I::Load {
+                volatile: false,
+                src_ptr,
+                dst,
+            } => object(src_ptr, dst).map(|a| I::CopyFromOffset {
+                src_name: a.name,
+                offset: a.offset,
+                dst: dst.clone(),
+            }),
+            I::Store {
+                volatile: false,
+                src,
+                dst_ptr,
+            } => object(dst_ptr, src).map(|a| I::CopyToOffset {
+                src: src.clone(),
+                dst_name: a.name,
+                offset: a.offset,
+            }),
+            _ => None,
+        };
+        if let Some(direct) = direct {
+            *i = direct;
+            changed = true;
+            continue;
+        }
+        if matches!(
+            i,
+            I::GetAddress { .. } | I::Copy { .. } | I::Binary { .. } | I::AddPtr { .. }
+        ) {
+            pointers.track(i, types);
+            for_each_instr_defined_var(i, |n| {
+                if definitions.get(n) != Some(&1) {
+                    pointers.0.remove(n);
+                }
+            });
+        }
+    }
+    if changed {
+        remove_unused_addresses(f, &pointers);
+    }
+    changed
+}
+
+fn remove_unused_addresses(f: &mut TackyFunction, pointers: &Addresses) {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for i in &f.body {
+        for_each_instr_source_var(i, |n| {
+            if pointers.0.contains_key(n) {
+                *uses.entry(n.to_owned()).or_default() += 1;
+            }
+        });
+    }
+    let mut keep = vec![true; f.body.len()];
+    for (i, keep) in f.body.iter().zip(&mut keep).rev() {
+        let (I::GetAddress { dst: V::Var(n), .. }
+        | I::Copy { dst: V::Var(n), .. }
+        | I::Binary { dst: V::Var(n), .. }
+        | I::AddPtr { dst: V::Var(n), .. }) = i
+        else {
+            continue;
+        };
+        if pointers.0.contains_key(n) && uses.get(n).is_none_or(|count| *count == 0) {
+            *keep = false;
+            for_each_instr_source_var(i, |n| {
+                if let Some(count) = uses.get_mut(n) {
+                    *count -= 1;
+                }
+            });
+        }
+    }
+    let mut keep = keep.into_iter();
+    f.body.retain(|_| keep.next().unwrap_or(true));
+}
+
 pub(in crate::optimize) fn forward(
     f: &mut TackyFunction,
     types: &Types,
@@ -184,8 +302,8 @@ pub(in crate::optimize) fn forward(
     {
         return false;
     }
+    let mut changed = access_directly(f, types, sizes, statics);
     let mut memory = Memory::default();
-    let mut changed = false;
     for i in &mut f.body {
         if let Some(new) = memory.replacement(i, types, sizes) {
             *i = new;

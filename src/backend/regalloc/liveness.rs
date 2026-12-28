@@ -59,6 +59,7 @@ pub(super) fn build_asm_cfg(instrs: &[AsmInstr]) -> Vec<AsmBlock> {
             | AsmInstr::JmpIndirect(_)
             | AsmInstr::BuiltinLongjmp { .. }
             | AsmInstr::Ret
+            | AsmInstr::TailCall(..)
             | AsmInstr::Unreachable
                 if i + 1 < instrs.len() && leader_set.insert(i + 1) =>
             {
@@ -103,7 +104,10 @@ pub(super) fn build_asm_cfg(instrs: &[AsmInstr]) -> Vec<AsmBlock> {
         let last_idx = blocks[bi].end - 1;
         let last = &instrs[last_idx];
         match last {
-            AsmInstr::Ret | AsmInstr::Unreachable | AsmInstr::NonlocalJmp(_) => {
+            AsmInstr::Ret
+            | AsmInstr::TailCall(..)
+            | AsmInstr::Unreachable
+            | AsmInstr::NonlocalJmp(_) => {
                 blocks[bi].reaches_exit = true;
             }
             AsmInstr::Jmp(label) => {

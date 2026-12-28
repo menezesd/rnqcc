@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 // Retain symbols mentioned only by a template. Mach-O adds one leading
 // underscore even to identifiers that start with an underscore themselves.
 // The '$' before an AT&T immediate is punctuation, or part of a symbol.
-fn asm_references(text: &str, add: &mut impl FnMut(&str)) {
+pub(crate) fn asm_references(text: &str, add: &mut impl FnMut(&str)) {
     for word in text
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '$'))
         .filter(|s| !s.is_empty())

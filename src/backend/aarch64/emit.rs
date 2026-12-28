@@ -1,5 +1,6 @@
 use crate::backend::common::static_init_total_size;
 use crate::types::*;
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 fn invalid_input<T>(message: impl Into<String>) -> io::Result<T> {
@@ -62,6 +63,8 @@ fn reg_name(reg: Reg, ty: AsmType) -> io::Result<&'static str> {
     }
 }
 
+const VECTOR_SCRATCH: [XmmReg; 4] = [XmmReg::XMM16, XmmReg::XMM17, XmmReg::XMM18, XmmReg::XMM19];
+
 fn xmm_number(reg: XmmReg) -> u8 {
     reg as u8
 }
@@ -118,6 +121,7 @@ fn inline_asm_operand_text(
                 ))
             }
         },
+        InlineAsmArg::Text(text) => text.clone(),
         InlineAsmArg::StackPointer => "sp".to_string(),
         InlineAsmArg::Symbol(name, offset) => match modifier {
             None | Some('c') if *offset == 0 => name.clone(),
@@ -182,6 +186,35 @@ fn emit_inline_asm(
     Ok(())
 }
 
+/// v16-v18 serve moves between memory operands, so spilled operands of a
+/// vector instruction take the registers after them.
+fn emit_vector(
+    w: &mut dyn Write,
+    vector: &crate::backend::common::VectorInstr,
+    target: &Target,
+) -> io::Result<()> {
+    if vector.is_identity() {
+        return Ok(());
+    }
+    let mut lowered = Vec::new();
+    vector.clone().legalize(&VECTOR_SCRATCH, &mut lowered);
+    for instr in &lowered {
+        match instr {
+            AsmInstr::Vector(vector) => {
+                emit_inline_asm(
+                    w,
+                    &vector
+                        .to_inline_asm(&mut |_, _| None)
+                        .map_err(io::Error::other)?,
+                )?;
+            }
+            AsmInstr::Mov(ty, src, dst) => emit_mov(w, target, *ty, src, dst)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn fp_name(reg: XmmReg) -> &'static str {
     match reg {
         XmmReg::XMM0 => "d0",
@@ -200,6 +233,22 @@ fn fp_name(reg: XmmReg) -> &'static str {
         XmmReg::XMM13 => "d13",
         XmmReg::XMM14 => "d14",
         XmmReg::XMM15 => "d15",
+        XmmReg::XMM16 => "d16",
+        XmmReg::XMM17 => "d17",
+        XmmReg::XMM18 => "d18",
+        XmmReg::XMM19 => "d19",
+        XmmReg::XMM20 => "d20",
+        XmmReg::XMM21 => "d21",
+        XmmReg::XMM22 => "d22",
+        XmmReg::XMM23 => "d23",
+        XmmReg::XMM24 => "d24",
+        XmmReg::XMM25 => "d25",
+        XmmReg::XMM26 => "d26",
+        XmmReg::XMM27 => "d27",
+        XmmReg::XMM28 => "d28",
+        XmmReg::XMM29 => "d29",
+        XmmReg::XMM30 => "d30",
+        XmmReg::XMM31 => "d31",
     }
 }
 
@@ -221,6 +270,22 @@ fn fp_vector_name(reg: XmmReg) -> &'static str {
         XmmReg::XMM13 => "v13",
         XmmReg::XMM14 => "v14",
         XmmReg::XMM15 => "v15",
+        XmmReg::XMM16 => "v16",
+        XmmReg::XMM17 => "v17",
+        XmmReg::XMM18 => "v18",
+        XmmReg::XMM19 => "v19",
+        XmmReg::XMM20 => "v20",
+        XmmReg::XMM21 => "v21",
+        XmmReg::XMM22 => "v22",
+        XmmReg::XMM23 => "v23",
+        XmmReg::XMM24 => "v24",
+        XmmReg::XMM25 => "v25",
+        XmmReg::XMM26 => "v26",
+        XmmReg::XMM27 => "v27",
+        XmmReg::XMM28 => "v28",
+        XmmReg::XMM29 => "v29",
+        XmmReg::XMM30 => "v30",
+        XmmReg::XMM31 => "v31",
     }
 }
 
@@ -254,6 +319,22 @@ fn fp_name_typed(reg: XmmReg, ty: AsmType) -> io::Result<&'static str> {
             XmmReg::XMM13 => "s13",
             XmmReg::XMM14 => "s14",
             XmmReg::XMM15 => "s15",
+            XmmReg::XMM16 => "s16",
+            XmmReg::XMM17 => "s17",
+            XmmReg::XMM18 => "s18",
+            XmmReg::XMM19 => "s19",
+            XmmReg::XMM20 => "s20",
+            XmmReg::XMM21 => "s21",
+            XmmReg::XMM22 => "s22",
+            XmmReg::XMM23 => "s23",
+            XmmReg::XMM24 => "s24",
+            XmmReg::XMM25 => "s25",
+            XmmReg::XMM26 => "s26",
+            XmmReg::XMM27 => "s27",
+            XmmReg::XMM28 => "s28",
+            XmmReg::XMM29 => "s29",
+            XmmReg::XMM30 => "s30",
+            XmmReg::XMM31 => "s31",
         }),
         AsmType::LongDouble => Ok(match reg {
             XmmReg::XMM0 => "q0",
@@ -272,6 +353,22 @@ fn fp_name_typed(reg: XmmReg, ty: AsmType) -> io::Result<&'static str> {
             XmmReg::XMM13 => "q13",
             XmmReg::XMM14 => "q14",
             XmmReg::XMM15 => "q15",
+            XmmReg::XMM16 => "q16",
+            XmmReg::XMM17 => "q17",
+            XmmReg::XMM18 => "q18",
+            XmmReg::XMM19 => "q19",
+            XmmReg::XMM20 => "q20",
+            XmmReg::XMM21 => "q21",
+            XmmReg::XMM22 => "q22",
+            XmmReg::XMM23 => "q23",
+            XmmReg::XMM24 => "q24",
+            XmmReg::XMM25 => "q25",
+            XmmReg::XMM26 => "q26",
+            XmmReg::XMM27 => "q27",
+            XmmReg::XMM28 => "q28",
+            XmmReg::XMM29 => "q29",
+            XmmReg::XMM30 => "q30",
+            XmmReg::XMM31 => "q31",
         }),
         _ => Ok(fp_name(reg)),
     }
@@ -318,7 +415,7 @@ fn load_mnemonic(ty: AsmType) -> &'static str {
         AsmType::Word => "ldrh",
         AsmType::Longword => "ldr",
         AsmType::Quadword => "ldr",
-        AsmType::Octword | AsmType::LongDouble => "ldr",
+        AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => "ldr",
         AsmType::Float => "ldr",
         AsmType::Double => "ldr",
     }
@@ -330,7 +427,7 @@ fn store_mnemonic(ty: AsmType) -> &'static str {
         AsmType::Word => "strh",
         AsmType::Longword => "str",
         AsmType::Quadword => "str",
-        AsmType::Octword | AsmType::LongDouble => "str",
+        AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => "str",
         AsmType::Float => "str",
         AsmType::Double => "str",
     }
@@ -385,6 +482,25 @@ fn inverse_condition_name(cc: &CondCode) -> &'static str {
     }
 }
 
+fn inverse_condition(cc: &CondCode) -> CondCode {
+    match cc {
+        CondCode::E => CondCode::NE,
+        CondCode::NE => CondCode::E,
+        CondCode::L => CondCode::GE,
+        CondCode::LE => CondCode::G,
+        CondCode::G => CondCode::LE,
+        CondCode::GE => CondCode::L,
+        CondCode::A => CondCode::BE,
+        CondCode::AE => CondCode::B,
+        CondCode::B => CondCode::AE,
+        CondCode::BE => CondCode::A,
+        CondCode::P => CondCode::NP,
+        CondCode::NP => CondCode::P,
+        CondCode::S => CondCode::NS,
+        CondCode::NS => CondCode::S,
+    }
+}
+
 fn stack_addr(offset: i32) -> String {
     if offset == 0 {
         "[sp]".to_string()
@@ -400,6 +516,7 @@ fn access_width(ty: AsmType) -> i32 {
         AsmType::Longword | AsmType::Float => 4,
         AsmType::Quadword | AsmType::Double => 8,
         AsmType::Octword | AsmType::LongDouble => 16,
+        AsmType::Vector256 => 32,
     }
 }
 
@@ -575,6 +692,21 @@ fn stack_offset_i32(offset: i64) -> std::io::Result<i32> {
     })
 }
 
+/// Add a constant to `reg`, building offsets wider than 24 bits in x11. The
+/// stack and frame helpers use [`emit_add_immediate`], which needs no scratch.
+fn emit_add_constant(w: &mut dyn Write, reg: &'static str, offset: i32) -> std::io::Result<()> {
+    if offset.unsigned_abs() < 1 << 24 || matches!(reg, "sp" | "x11" | "w11") {
+        return emit_add_immediate(w, reg, offset);
+    }
+    let (ty, scratch) = if reg.starts_with('w') {
+        (AsmType::Longword, "w11")
+    } else {
+        (AsmType::Quadword, "x11")
+    };
+    emit_load_immediate(w, ty, scratch, i64::from(offset))?;
+    writeln!(w, "\tadd {reg}, {reg}, {scratch}")
+}
+
 fn emit_add_immediate(w: &mut dyn Write, reg: &'static str, offset: i32) -> std::io::Result<()> {
     let offset = i64::from(offset);
     let (op, mut remaining) = if offset < 0 {
@@ -652,8 +784,14 @@ fn emit_local_address(
     }
 }
 
-fn emit_got_address(w: &mut dyn Write, name: &str, reg: &'static str) -> io::Result<()> {
+fn emit_got_address(
+    w: &mut dyn Write,
+    target: &Target,
+    name: &str,
+    reg: &'static str,
+) -> io::Result<()> {
     let (base, offset) = split_data_offset(name).map_or((name, 0), |s| (s.base, s.offset));
+    let base = data_label(target, base);
     writeln!(w, "\tadrp {reg}, :got:{base}")?;
     writeln!(w, "\tldr {reg}, [{reg}, :got_lo12:{base}]")?;
     if offset != 0 {
@@ -662,13 +800,19 @@ fn emit_got_address(w: &mut dyn Write, name: &str, reg: &'static str) -> io::Res
     Ok(())
 }
 
-fn emit_got_access(w: &mut dyn Write, mnemonic: &str, name: &str, reg: &str) -> io::Result<()> {
+fn emit_got_access(
+    w: &mut dyn Write,
+    target: &Target,
+    mnemonic: &str,
+    name: &str,
+    reg: &str,
+) -> io::Result<()> {
     let addr = if matches!(reg, "x16" | "w16") {
         "x17"
     } else {
         "x16"
     };
-    emit_got_address(w, name, addr)?;
+    emit_got_address(w, target, name, addr)?;
     writeln!(w, "\t{mnemonic} {reg}, [{addr}]")
 }
 
@@ -986,7 +1130,7 @@ fn emit_store_tls_data(
             AsmType::Double => "d16",
             AsmType::Byte | AsmType::Word | AsmType::Longword => "w17",
             AsmType::Quadword => "x17",
-            AsmType::Octword | AsmType::LongDouble => {
+            AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => {
                 return invalid_input("AArch64 emitter needs 128-bit TLS lowering")
             }
         };
@@ -1084,7 +1228,7 @@ fn emit_load_immediate(
     let width = match ty {
         AsmType::Byte | AsmType::Word | AsmType::Longword => 32,
         AsmType::Quadword => 64,
-        AsmType::Octword | AsmType::LongDouble => {
+        AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => {
             return invalid_input("AArch64 emitter needs 128-bit immediates")
         }
         AsmType::Float => 32,
@@ -1160,7 +1304,7 @@ fn zero_register_for_type(ty: AsmType) -> std::io::Result<&'static str> {
     match ty {
         AsmType::Byte | AsmType::Word | AsmType::Longword | AsmType::Float => Ok("wzr"),
         AsmType::Quadword | AsmType::Double => Ok("xzr"),
-        AsmType::Octword | AsmType::LongDouble => {
+        AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => {
             invalid_input("AArch64 emitter needs 128-bit zero register handling")
         }
     }
@@ -1257,7 +1401,7 @@ fn load_operand(
         AsmOperand::Stack(offset) => {
             emit_load_stack(w, ty, reg, stack_offset_i32(*offset)?)?;
         }
-        AsmOperand::ExternData(name) => emit_got_access(w, load_mnemonic(ty), name, reg)?,
+        AsmOperand::ExternData(name) => emit_got_access(w, target, load_mnemonic(ty), name, reg)?,
         AsmOperand::Data(name) => emit_load_data(w, target, ty, name, reg)?,
         AsmOperand::TlsData(name, offset, model) => {
             emit_load_tls_data(w, target, ty, name, *offset, *model, reg)?
@@ -1313,7 +1457,9 @@ fn store_operand(
             writeln!(w, "\t{} {}, [x16]", store_mnemonic(ty), src_reg)
         }
         AsmOperand::Stack(offset) => emit_store_stack(w, ty, src_reg, stack_offset_i32(*offset)?),
-        AsmOperand::ExternData(name) => emit_got_access(w, store_mnemonic(ty), name, src_reg),
+        AsmOperand::ExternData(name) => {
+            emit_got_access(w, target, store_mnemonic(ty), name, src_reg)
+        }
         AsmOperand::Data(name) => emit_store_data(w, target, ty, src_reg, name),
         AsmOperand::TlsData(name, offset, model) => {
             emit_store_tls_data(w, target, ty, src_reg, name, *offset, *model)
@@ -1517,8 +1663,19 @@ fn emit_movsx(
         let src_low = offset_operand(src, 0)?;
         return emit_mov(w, target, dst_ty, &src_low, dst);
     }
-    let dst_reg = reg_name(Reg::R10, dst_ty)?;
+    let dst_reg = match dst {
+        AsmOperand::Reg(reg) => reg_name(*reg, dst_ty)?,
+        _ => reg_name(Reg::R10, dst_ty)?,
+    };
     match src {
+        AsmOperand::Indirect(Reg::R11, 0) => {
+            writeln!(
+                w,
+                "\t{} {}, [x10]",
+                signed_load_mnemonic(src_ty, dst_ty)?,
+                dst_reg
+            )?;
+        }
         AsmOperand::Indirect(Reg::BP, offset) => {
             frame_address(w, "x16", *offset)?;
             writeln!(
@@ -1539,7 +1696,13 @@ fn emit_movsx(
             }
         }
         AsmOperand::ExternData(name) => {
-            emit_got_access(w, signed_load_mnemonic(src_ty, dst_ty)?, name, dst_reg)?;
+            emit_got_access(
+                w,
+                target,
+                signed_load_mnemonic(src_ty, dst_ty)?,
+                name,
+                dst_reg,
+            )?;
         }
         AsmOperand::Data(name) => {
             emit_load_data_extended(w, target, src_ty, dst_ty, name, dst_reg)?;
@@ -1583,6 +1746,27 @@ fn emit_movsx(
     store_operand(w, target, dst_ty, dst_reg, dst)
 }
 
+/// Copy a byte or halfword and clear the rest of its register, the value a
+/// load from its stack slot would have produced.
+fn emit_narrow_normalize(
+    w: &mut dyn Write,
+    target: &Target,
+    ty: AsmType,
+    src: &AsmOperand,
+    dst: &AsmOperand,
+) -> io::Result<()> {
+    let (AsmOperand::Reg(from), AsmOperand::Reg(to)) = (src, dst) else {
+        return emit_mov(w, target, ty, src, dst);
+    };
+    let mask = if ty == AsmType::Byte { 0xff } else { 0xffff };
+    writeln!(
+        w,
+        "\tand {}, {}, #{mask}",
+        reg_name(*to, AsmType::Longword)?,
+        reg_name(*from, AsmType::Longword)?
+    )
+}
+
 fn emit_mov_zero_extend(
     w: &mut dyn Write,
     target: &Target,
@@ -1597,11 +1781,14 @@ fn emit_mov_zero_extend(
             AsmType::Word => Some(2),
             AsmType::Longword => Some(4),
             AsmType::Quadword => Some(8),
-            AsmType::Octword | AsmType::LongDouble => Some(16),
+            AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => Some(16),
             AsmType::Float | AsmType::Double => None,
         }
     }
 
+    if matches!(dst_ty, AsmType::Byte | AsmType::Word) && int_size(src_ty) >= int_size(dst_ty) {
+        return emit_narrow_normalize(w, target, dst_ty, src, dst);
+    }
     if int_size(src_ty)
         .zip(int_size(dst_ty))
         .is_some_and(|(src, dst)| src >= dst)
@@ -1628,7 +1815,7 @@ fn emit_mov_zero_extend(
                     writeln!(w, "\tmov x9, {}", src_reg)?;
                 }
             }
-            AsmType::Octword | AsmType::LongDouble => {
+            AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => {
                 return invalid_input("AArch64 emitter does not support 128-bit zero extension")
             }
             AsmType::Float | AsmType::Double => {
@@ -1667,6 +1854,15 @@ fn emit_mov_zero_extend(
 
     if let AsmOperand::Reg(reg) = src {
         let src_reg = reg_name(*reg, src_ty)?;
+        let direct = match dst {
+            AsmOperand::Reg(reg) => Some(reg_name(*reg, AsmType::Longword)?),
+            _ => None,
+        };
+        match (src_ty, direct) {
+            (AsmType::Byte, Some(to)) => return writeln!(w, "\tand {to}, {src_reg}, #255"),
+            (AsmType::Word, Some(to)) => return writeln!(w, "\tand {to}, {src_reg}, #65535"),
+            _ => {}
+        }
         match src_ty {
             AsmType::Byte => {
                 writeln!(w, "\tand w9, {}, #255", src_reg)?;
@@ -1688,7 +1884,7 @@ fn emit_mov_zero_extend(
     let store_reg = match dst_ty {
         AsmType::Byte | AsmType::Word | AsmType::Longword => reg_name(Reg::R10, AsmType::Longword)?,
         AsmType::Quadword => reg_name(Reg::R10, AsmType::Quadword)?,
-        AsmType::Octword | AsmType::LongDouble => {
+        AsmType::Octword | AsmType::LongDouble | AsmType::Vector256 => {
             return invalid_input("AArch64 emitter does not support 128-bit zero extension")
         }
         AsmType::Float | AsmType::Double => {
@@ -1775,13 +1971,19 @@ fn emit_binary(
     if binary_logical_all_ones_result(ty, op, src) {
         return emit_mov(w, target, ty, &AsmOperand::Imm(-1), dst);
     }
-    let dst_reg = load_operand(w, target, ty, dst, Reg::R10)?;
+    // A destination in memory must not be loaded over the other operand.
+    let dst_scratch = if matches!(src, AsmOperand::Reg(Reg::R10)) {
+        Reg::R13
+    } else {
+        Reg::R10
+    };
+    let dst_reg = load_operand(w, target, ty, dst, dst_scratch)?;
     if let Some(offset) = binary_add_sub_immediate_offset(op, src) {
         if matches!(op, AsmBinaryOp::AddSetFlags | AsmBinaryOp::SubSetFlags) {
             emit_add_set_flags_immediate(w, dst_reg, offset)?;
             return store_operand(w, target, ty, dst_reg, dst);
         }
-        emit_add_immediate(w, dst_reg, offset)?;
+        emit_add_constant(w, dst_reg, offset)?;
         return store_operand(w, target, ty, dst_reg, dst);
     }
     let mnemonic = match op {
@@ -1860,6 +2062,10 @@ fn binary_add_sub_immediate_offset(op: &AsmBinaryOp, src: &AsmOperand) -> Option
     let AsmOperand::Imm(value) = src else {
         return None;
     };
+    // Subtracting zero sets the carry flag (no borrow). Adding it does not.
+    if matches!((op, value), (AsmBinaryOp::SubSetFlags, 0)) {
+        return None;
+    }
     let offset = match op {
         AsmBinaryOp::Add | AsmBinaryOp::AddSetFlags => *value,
         AsmBinaryOp::Sub | AsmBinaryOp::SubSetFlags => value.checked_neg()?,
@@ -2302,7 +2508,7 @@ fn emit_lea(
             store_operand(w, target, AsmType::Quadword, addr_reg, dst)
         }
         AsmOperand::ExternData(name) => {
-            emit_got_address(w, name, addr_reg)?;
+            emit_got_address(w, target, name, addr_reg)?;
             store_operand(w, target, AsmType::Quadword, addr_reg, dst)
         }
         AsmOperand::Data(name) => {
@@ -2331,7 +2537,7 @@ fn emit_operand_address_into(
         AsmOperand::Stack(offset) => {
             emit_stack_address_into(w, dst_reg, stack_offset_i32(*offset)?)
         }
-        AsmOperand::ExternData(name) => emit_got_address(w, name, dst_reg),
+        AsmOperand::ExternData(name) => emit_got_address(w, target, name, dst_reg),
         AsmOperand::Data(name) => emit_load_data_address(w, target, name, dst_reg),
         AsmOperand::TlsData(name, offset, model) => {
             emit_load_tls_address(w, target, name, *offset, *model, dst_reg)
@@ -2546,7 +2752,7 @@ fn emit_add_ptr(
                     if work != ptr_src {
                         writeln!(w, "\tmov {}, {}", work, ptr_src)?;
                     }
-                    emit_add_immediate(w, work, offset)?;
+                    emit_add_constant(w, work, offset)?;
                 }
                 return finish(w);
             }
@@ -2988,9 +3194,18 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
             writeln!(w, "\tmov sp, x11")?;
             writeln!(w, "\tbr x12")
         }
-        AsmInstr::Call(name, _, _, false, _) if name == "__builtin_alloca" => {
+        AsmInstr::Call(name, _, _, false, _) if name == "__builtin_stack_save" => {
+            writeln!(w, "\tmov x0, sp")
+        }
+        AsmInstr::Call(name, args, _, false, _) if name == "__builtin_alloca" => {
             writeln!(w, "\tadd x0, x0, #15")?;
             writeln!(w, "\tand x0, x0, #-16")?;
+            if *args == 2 {
+                // Allocate below the given address instead, dropping
+                // everything that was allocated after it.
+                writeln!(w, "\tsub x0, x1, x0")?;
+                return writeln!(w, "\tmov sp, x0");
+            }
             writeln!(w, "\tsub sp, sp, x0")?;
             writeln!(w, "\tmov x0, sp")
         }
@@ -3019,7 +3234,9 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
         AsmInstr::X86SetVarargsXmmCount(_) => {
             invalid_input("x86-64 varargs instruction reached AArch64 emitter")
         }
-        AsmInstr::AArch64SaveLink(offset) => emit_store_stack(w, AsmType::Quadword, "x30", *offset),
+        AsmInstr::AArch64SaveLink { offset, .. } => {
+            emit_store_stack(w, AsmType::Quadword, "x30", *offset)
+        }
         AsmInstr::AArch64RestoreLink(offset) => {
             emit_load_stack(w, AsmType::Quadword, "x30", *offset)
         }
@@ -3035,12 +3252,15 @@ fn emit_instruction(w: &mut dyn Write, instr: &AsmInstr, target: &Target) -> std
         } => emit_store_large_local_base(w, *base_offset, *dst_offset),
         AsmInstr::AtomicFence => writeln!(w, "\tdmb ish"),
         AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm),
+        AsmInstr::Vector(vector) => emit_vector(w, vector, target),
         AsmInstr::AllocateStack(bytes) if *bytes > 0 => emit_stack_pointer_adjust(w, "sub", *bytes),
         AsmInstr::DeallocateStack(bytes) if *bytes > 0 => {
             emit_stack_pointer_adjust(w, "add", *bytes)
         }
         AsmInstr::AllocateStack(_) | AsmInstr::DeallocateStack(_) => Ok(()),
         AsmInstr::Unreachable => writeln!(w, "\tbrk #0"),
+        AsmInstr::TailCall(_, true, _) => writeln!(w, "\tbr x9"),
+        AsmInstr::TailCall(name, false, _) => writeln!(w, "\tb {}", target.show_symbol(name)),
         AsmInstr::Ret => writeln!(w, "\tret"),
         other => invalid_input(format!(
             "AArch64 backend cannot emit instruction yet: {:?}",
@@ -3067,7 +3287,10 @@ fn emit_frame_pair(w: &mut dyn Write, code: &[AsmInstr]) -> io::Result<usize> {
             Mov(Quadword, Stack(k), R(Reg::ArmSaved(n))) => (false, 'x', *n, *k),
             Mov(Double, Xmm(n), Stack(k)) if *n as u8 >= 8 => (true, 'd', *n as u8, *k),
             Mov(Double, Stack(k), Xmm(n)) if *n as u8 >= 8 => (false, 'd', *n as u8, *k),
-            AArch64SaveLink(k) => (true, 'x', 30, (*k).into()),
+            AArch64SaveLink {
+                offset: k,
+                frame_pointer: false,
+            } => (true, 'x', 30, (*k).into()),
             AArch64RestoreLink(k) => (false, 'x', 30, (*k).into()),
             _ => return None,
         })
@@ -3140,6 +3363,71 @@ fn emit_register_binary(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bo
             return Ok(true);
         }
     }
+    // Immediate arithmetic and shifts can also read a separate input
+    // register. Keep it live for any later use, including the next iteration.
+    if let [AsmInstr::Mov(
+        ty @ (AsmType::Longword | AsmType::Quadword),
+        AsmOperand::Reg(lhs),
+        AsmOperand::Reg(tmp),
+    ), AsmInstr::Binary(other, op, imm @ AsmOperand::Imm(value), AsmOperand::Reg(dst)), ..] =
+        instrs
+    {
+        if ty != other || tmp != dst {
+            return Ok(false);
+        }
+        let (mnemonic, amount) = match op {
+            AsmBinaryOp::Add | AsmBinaryOp::Sub if (-4095..=4095).contains(value) => {
+                let adds = matches!(op, AsmBinaryOp::Add) == (*value >= 0);
+                (if adds { "add" } else { "sub" }, value.abs())
+            }
+            _ => {
+                let Some(amount) = binary_shift_immediate_amount(*ty, op, imm) else {
+                    return Ok(false);
+                };
+                let mnemonic = match op {
+                    AsmBinaryOp::Sal => "lsl",
+                    AsmBinaryOp::Sar => "asr",
+                    AsmBinaryOp::Shr => "lsr",
+                    _ => unreachable!(),
+                };
+                (mnemonic, amount)
+            }
+        };
+        writeln!(
+            w,
+            "\t{} {}, {}, #{}",
+            mnemonic,
+            reg_name(*dst, *ty)?,
+            reg_name(*lhs, *ty)?,
+            amount
+        )?;
+        return Ok(true);
+    }
+    if let [AsmInstr::Mov(
+        ty @ (AsmType::Float | AsmType::Double),
+        AsmOperand::Xmm(lhs),
+        AsmOperand::Xmm(tmp),
+    ), AsmInstr::Binary(other, op, AsmOperand::Xmm(rhs), AsmOperand::Xmm(dst)), ..] = instrs
+    {
+        let mnemonic = match op {
+            AsmBinaryOp::Add => "fadd",
+            AsmBinaryOp::Sub => "fsub",
+            AsmBinaryOp::Mul => "fmul",
+            AsmBinaryOp::DivDouble => "fdiv",
+            _ => return Ok(false),
+        };
+        if ty != other || tmp != dst || rhs == tmp {
+            return Ok(false);
+        }
+        writeln!(
+            w,
+            "\t{mnemonic} {}, {}, {}",
+            fp_name_typed(*dst, *ty)?,
+            fp_name_typed(*lhs, *ty)?,
+            fp_name_typed(*rhs, *ty)?
+        )?;
+        return Ok(true);
+    }
     let [AsmInstr::Mov(ty, AsmOperand::Reg(lhs), AsmOperand::Reg(tmp)), AsmInstr::Binary(other, op, AsmOperand::Reg(rhs), AsmOperand::Reg(dst)), ..] =
         instrs
     else {
@@ -3175,18 +3463,254 @@ fn emit_register_binary(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bo
     Ok(true)
 }
 
+/// Conditional branches reach 1 MiB. Leave room for literal estimates by
+/// using them directly only in functions below this size.
+const SHORT_BRANCH_BYTES: usize = 900_000;
+
+/// Assembly directives can expand to any amount of code or switch sections.
+fn asm_size_is_known(instr: &AsmInstr) -> bool {
+    let AsmInstr::InlineAsm(asm) = instr else {
+        return true;
+    };
+    asm.template
+        .split(['\n', ';'])
+        .all(|line| !line.contains(".macro") && !line.trim_start().starts_with('.'))
+}
+
+fn is_identity_move(instr: &AsmInstr) -> bool {
+    matches!(instr, AsmInstr::Mov(_, src @ (AsmOperand::Reg(_) | AsmOperand::Xmm(_)), dst) if src == dst)
+}
+
+/// Turn `b.cc a; b b; a:` into one branch on the opposite condition. Coalesced
+/// moves leave this shape behind once their registers are known.
+fn simplify_branches(instructions: &[AsmInstr]) -> Vec<AsmInstr> {
+    let mut result: Vec<AsmInstr> = Vec::with_capacity(instructions.len());
+    // Without these, only branches in this function can name its labels.
+    let labels_are_private = !instructions.iter().any(|instr| {
+        matches!(
+            instr,
+            AsmInstr::InlineAsm(_)
+                | AsmInstr::JmpIndirect(_)
+                | AsmInstr::NonlocalJmp(_)
+                | AsmInstr::LoadLabelAddress(..)
+        )
+    });
+    let mut references: HashMap<&str, usize> = HashMap::new();
+    for instr in instructions {
+        if let AsmInstr::Jmp(label) | AsmInstr::JmpCC(_, label) = instr {
+            *references.entry(label).or_default() += 1;
+        }
+    }
+    for instr in instructions.iter().filter(|instr| !is_identity_move(instr)) {
+        if let (AsmInstr::Label(label), [.., AsmInstr::JmpCC(cc, over), AsmInstr::Jmp(target)]) =
+            (instr, result.as_slice())
+        {
+            if over == label {
+                let inverted = AsmInstr::JmpCC(inverse_condition(cc), target.clone());
+                result.truncate(result.len() - 2);
+                result.push(inverted);
+                if labels_are_private && references.get(label.as_str()) == Some(&1) {
+                    continue;
+                }
+            }
+        }
+        // A jump over nothing but labels falls through to its target.
+        if let AsmInstr::Label(label) = instr {
+            let labels = result
+                .iter()
+                .rev()
+                .take_while(|previous| matches!(previous, AsmInstr::Label(_)))
+                .count();
+            if let Some(jump) = result.len().checked_sub(labels + 1) {
+                if matches!(&result[jump], AsmInstr::Jmp(target) if target == label) {
+                    result.remove(jump);
+                }
+            }
+        }
+        result.push(instr.clone());
+    }
+    result
+}
+
+fn is_select_register(ty: AsmType, operand: &AsmOperand) -> bool {
+    match operand {
+        AsmOperand::Reg(_) => !matches!(
+            ty,
+            AsmType::Float | AsmType::Double | AsmType::LongDouble | AsmType::Octword
+        ),
+        AsmOperand::Xmm(_) => matches!(ty, AsmType::Float | AsmType::Double),
+        _ => false,
+    }
+}
+
+/// A branch around a single register move or increment, to be done without a
+/// branch: `(condition to keep the old value, instructions covered)`.
+fn conditional_update(instrs: &[AsmInstr]) -> Option<(&CondCode, &AsmInstr)> {
+    let [AsmInstr::JmpCC(cc, over), update, AsmInstr::Label(label), ..] = instrs else {
+        return None;
+    };
+    let simple = match update {
+        AsmInstr::Mov(ty, src, dst) => is_select_register(*ty, src) && is_select_register(*ty, dst),
+        AsmInstr::Binary(
+            AsmType::Longword | AsmType::Quadword,
+            AsmBinaryOp::Add,
+            AsmOperand::Imm(1),
+            AsmOperand::Reg(_),
+        ) => true,
+        _ => false,
+    };
+    (over == label && simple).then_some((cc, update))
+}
+
+fn emit_conditional_update(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bool> {
+    let Some((cc, update)) = conditional_update(instrs) else {
+        return Ok(false);
+    };
+    let keep = condition_name(cc);
+    match update {
+        AsmInstr::Mov(ty, AsmOperand::Xmm(src), AsmOperand::Xmm(dst)) => {
+            let (src, dst) = (fp_name_typed(*src, *ty)?, fp_name_typed(*dst, *ty)?);
+            writeln!(w, "\tfcsel {dst}, {dst}, {src}, {keep}")?;
+        }
+        AsmInstr::Mov(ty, AsmOperand::Reg(src), AsmOperand::Reg(dst)) => {
+            let (src, dst) = (reg_name(*src, *ty)?, reg_name(*dst, *ty)?);
+            writeln!(w, "\tcsel {dst}, {dst}, {src}, {keep}")?;
+        }
+        AsmInstr::Binary(ty, _, _, AsmOperand::Reg(dst)) => {
+            let dst = reg_name(*dst, *ty)?;
+            writeln!(w, "\tcsinc {dst}, {dst}, {dst}, {keep}")?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Emit with direct conditional branches, and fall back to a branch around an
+/// unconditional jump when a target might be out of range.
 fn emit_function(
     w: &mut dyn Write,
     function: &AsmFunction,
     target: &Target,
     section: Option<&String>,
 ) -> std::io::Result<()> {
+    let function = &AsmFunction {
+        alignment: function.alignment,
+        name: function.name.clone(),
+        global: function.global,
+        instructions: simplify_branches(&function.instructions),
+    };
+    if function.instructions.iter().all(asm_size_is_known) {
+        let mut text = Vec::with_capacity(function.instructions.len() * 24);
+        emit_function_body(&mut text, function, target, section, true)?;
+        // Every line is at most one four-byte instruction.
+        if text.iter().filter(|&&byte| byte == b'\n').count() * 4 < SHORT_BRANCH_BYTES {
+            return w.write_all(&text);
+        }
+    }
+    emit_function_body(w, function, target, section, false)
+}
+
+/// Fold an address that only feeds the next instruction into its operand.
+/// Lowering loads x10 again before each access, so skipping the copy is safe.
+fn emit_addressed_access(w: &mut dyn Write, instrs: &[AsmInstr]) -> io::Result<bool> {
+    let (base, offset, access) = match instrs {
+        [AsmInstr::Mov(AsmType::Quadword, AsmOperand::Reg(base), AsmOperand::Reg(Reg::R11)), access, ..] => {
+            (*base, 0, access)
+        }
+        [AsmInstr::AArch64AddPtr(
+            AsmOperand::Reg(base),
+            AsmOperand::Imm(index),
+            scale,
+            AsmOperand::Reg(Reg::R11),
+        ), access, ..] => match index.checked_mul(*scale) {
+            Some(offset) => (*base, offset, access),
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    let (mnemonic, ty, reg) = match access {
+        AsmInstr::LoadIndirect(ty, Reg::R11, reg) => (load_mnemonic(*ty), *ty, reg),
+        AsmInstr::StoreIndirect(ty, reg, Reg::R11) => (store_mnemonic(*ty), *ty, reg),
+        AsmInstr::Movsx(ty, wide, AsmOperand::Indirect(Reg::R11, 0), reg) => {
+            let AsmOperand::Reg(to) = reg else {
+                return Ok(false);
+            };
+            if !address_offset_fits(*ty, offset) {
+                return Ok(false);
+            }
+            writeln!(
+                w,
+                "\t{} {}, {}",
+                signed_load_mnemonic(*ty, *wide)?,
+                reg_name(*to, *wide)?,
+                offset_address(base, offset)?
+            )?;
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    };
+    if ty == AsmType::Octword || !address_offset_fits(ty, offset) {
+        return Ok(false);
+    }
+    let reg = match reg {
+        AsmOperand::Reg(reg)
+            if !matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) =>
+        {
+            reg_name(*reg, ty)?
+        }
+        AsmOperand::Xmm(reg)
+            if matches!(ty, AsmType::Float | AsmType::Double | AsmType::LongDouble) =>
+        {
+            fp_name_typed(*reg, ty)?
+        }
+        AsmOperand::Imm(0)
+            if matches!(access, AsmInstr::StoreIndirect(..))
+                && matches!(
+                    ty,
+                    AsmType::Byte | AsmType::Word | AsmType::Longword | AsmType::Quadword
+                ) =>
+        {
+            zero_register_for_type(ty)?
+        }
+        _ => return Ok(false),
+    };
+    writeln!(w, "\t{mnemonic} {reg}, {}", offset_address(base, offset)?)?;
+    Ok(true)
+}
+
+fn address_offset_fits(ty: AsmType, offset: i64) -> bool {
+    i32::try_from(offset)
+        .is_ok_and(|offset| stack_offset_fits_unsigned(ty, offset) || (-256..256).contains(&offset))
+}
+
+fn offset_address(base: Reg, offset: i64) -> io::Result<String> {
+    let base = reg_name(base, AsmType::Quadword)?;
+    Ok(if offset == 0 {
+        format!("[{base}]")
+    } else {
+        format!("[{base}, #{offset}]")
+    })
+}
+
+fn emit_function_body(
+    w: &mut dyn Write,
+    function: &AsmFunction,
+    target: &Target,
+    section: Option<&String>,
+    short_branches: bool,
+) -> std::io::Result<()> {
     let name = target.show_symbol(&function.name);
     if let Some(section) = section {
         writeln!(w, "\t.section {section},\"ax\",@progbits")?;
-        writeln!(w, "\t.p2align 2")?;
     } else {
         writeln!(w, "\t.text")?;
+    }
+    if section.is_some() || function.alignment > 1 {
+        writeln!(
+            w,
+            "\t.p2align {}",
+            alignment_log2(function.alignment.max(4))?
+        )?;
     }
     if function.global {
         writeln!(w, "\t.globl {}", name)?;
@@ -3197,12 +3721,22 @@ fn emit_function(
     writeln!(w, "{}:", name)?;
     let instructions = &function.instructions;
     let dynamic_frame = super::uses_dynamic_stack(instructions);
+    let frame_pointer = dynamic_frame
+        || instructions.iter().any(|i| {
+            matches!(
+                i,
+                AsmInstr::AArch64SaveLink {
+                    frame_pointer: true,
+                    ..
+                }
+            )
+        });
     let debug = target.os == TargetOs::Linux
         && instructions
             .iter()
             .any(|i| matches!(i, AsmInstr::SourceLine(_)));
     let pair_saves = !debug
-        && !dynamic_frame
+        && !frame_pointer
         && !instructions
             .iter()
             .any(|i| matches!(i, AsmInstr::InlineAsm(asm) if !asm.precise_clobbers));
@@ -3219,16 +3753,16 @@ fn emit_function(
                 AsmInstr::AllocateStack(n) | AsmInstr::AArch64AllocateLargeStack(n) => {
                     stack_bytes += n
                 }
-                AsmInstr::AArch64SaveLink(off) => link = Some(i64::from(*off)),
+                AsmInstr::AArch64SaveLink { offset: off, .. } => link = Some(i64::from(*off)),
                 AsmInstr::SourceLine(pos) => {
                     if let Some(lr) = link {
-                        if dynamic_frame {
+                        if frame_pointer {
                             writeln!(w, "\t.cfi_def_cfa 29, {}", stack_bytes - lr + 8)?;
                             writeln!(w, "\t.cfi_offset 29, {}", lr - 8 - stack_bytes)?;
                         }
                         writeln!(w, "\t.cfi_offset 30, {}", lr - stack_bytes)?;
                     }
-                    if !dynamic_frame {
+                    if !frame_pointer {
                         writeln!(w, "\t.cfi_def_cfa_offset {stack_bytes}")?;
                     }
                     writeln!(
@@ -3250,23 +3784,89 @@ fn emit_function(
                 continue;
             }
         }
+        if emit_conditional_update(w, &instructions[index..])? {
+            index += 2;
+            continue;
+        }
         if emit_register_binary(w, &instructions[index..])? {
             index += 2;
             continue;
         }
-        if let [AsmInstr::AArch64AddPtr(
-            AsmOperand::Reg(base),
-            AsmOperand::Reg(offset),
-            scale,
-            AsmOperand::Reg(Reg::R11),
-        ), AsmInstr::LoadIndirect(ty, Reg::R11, AsmOperand::Reg(dst)), ..] =
-            &instructions[index..]
-        {
+        if emit_addressed_access(w, &instructions[index..])? {
+            index += 2;
+            continue;
+        }
+        let indexed = match &instructions[index..] {
+            [AsmInstr::AArch64AddPtr(
+                AsmOperand::Reg(base),
+                AsmOperand::Reg(offset),
+                scale,
+                AsmOperand::Reg(Reg::R11),
+            ), access, ..] => match access {
+                AsmInstr::LoadIndirect(ty, Reg::R11, AsmOperand::Reg(reg)) => Some((
+                    base,
+                    offset,
+                    scale,
+                    *ty,
+                    load_mnemonic(*ty),
+                    reg_name(*reg, *ty)?,
+                )),
+                AsmInstr::StoreIndirect(ty, AsmOperand::Reg(reg), Reg::R11) => Some((
+                    base,
+                    offset,
+                    scale,
+                    *ty,
+                    store_mnemonic(*ty),
+                    reg_name(*reg, *ty)?,
+                )),
+                AsmInstr::LoadIndirect(
+                    ty @ (AsmType::Float | AsmType::Double),
+                    Reg::R11,
+                    AsmOperand::Xmm(reg),
+                ) => Some((
+                    base,
+                    offset,
+                    scale,
+                    *ty,
+                    load_mnemonic(*ty),
+                    fp_name_typed(*reg, *ty)?,
+                )),
+                AsmInstr::StoreIndirect(
+                    ty @ (AsmType::Float | AsmType::Double),
+                    AsmOperand::Xmm(reg),
+                    Reg::R11,
+                ) => Some((
+                    base,
+                    offset,
+                    scale,
+                    *ty,
+                    store_mnemonic(*ty),
+                    fp_name_typed(*reg, *ty)?,
+                )),
+                AsmInstr::Movsx(
+                    ty,
+                    wide,
+                    AsmOperand::Indirect(Reg::R11, 0),
+                    AsmOperand::Reg(reg),
+                ) => Some((
+                    base,
+                    offset,
+                    scale,
+                    *ty,
+                    signed_load_mnemonic(*ty, *wide)?,
+                    reg_name(*reg, *wide)?,
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((base, offset, scale, ty, mnemonic, reg)) = indexed {
             let width = match ty {
                 AsmType::Byte => 1,
                 AsmType::Word => 2,
                 AsmType::Longword => 4,
-                AsmType::Quadword => 8,
+                AsmType::Quadword | AsmType::Double => 8,
+                AsmType::Float => 4,
                 _ => 0,
             };
             if width != 0 && (*scale == 1 || *scale == width) {
@@ -3274,8 +3874,8 @@ fn emit_function(
                 writeln!(
                     w,
                     "\t{} {}, [{}, {}, lsl #{}]",
-                    load_mnemonic(*ty),
-                    reg_name(*dst, *ty)?,
+                    mnemonic,
+                    reg,
                     reg_name(*base, AsmType::Quadword)?,
                     reg_name(*offset, AsmType::Quadword)?,
                     shift
@@ -3285,24 +3885,40 @@ fn emit_function(
             }
         }
         if let (
-            AsmInstr::Cmp(ty @ (AsmType::Longword | AsmType::Quadword), AsmOperand::Imm(0), value),
+            AsmInstr::Cmp(
+                ty @ (AsmType::Byte | AsmType::Word | AsmType::Longword | AsmType::Quadword),
+                AsmOperand::Imm(0),
+                value,
+            ),
             Some(AsmInstr::JmpCC(cc @ (CondCode::E | CondCode::NE), label)),
         ) = (&instructions[index], instructions.get(index + 1))
         {
-            if matches!(
-                value,
-                AsmOperand::Reg(_)
-                    | AsmOperand::Stack(_)
-                    | AsmOperand::Data(_)
-                    | AsmOperand::ExternData(_)
-                    | AsmOperand::TlsData(..)
-            ) {
+            if conditional_update(&instructions[index + 1..]).is_none()
+                && matches!(
+                    value,
+                    AsmOperand::Reg(_)
+                        | AsmOperand::Stack(_)
+                        | AsmOperand::Data(_)
+                        | AsmOperand::ExternData(_)
+                        | AsmOperand::TlsData(..)
+                )
+            {
                 let mnemonic = if matches!(cc, CondCode::E) {
                     "cbnz"
                 } else {
                     "cbz"
                 };
                 let value_reg = load_operand(w, target, *ty, value, Reg::R10)?;
+                if short_branches {
+                    let direct = if matches!(cc, CondCode::E) {
+                        "cbz"
+                    } else {
+                        "cbnz"
+                    };
+                    writeln!(w, "\t{direct} {value_reg}, {}", target.local_label(label))?;
+                    index += 2;
+                    continue;
+                }
                 writeln!(w, "\t{} {}, 1f", mnemonic, value_reg)?;
                 writeln!(w, "\tb {}", target.local_label(label))?;
                 writeln!(w, "1:")?;
@@ -3311,14 +3927,24 @@ fn emit_function(
             }
         }
         match &instructions[index] {
-            AsmInstr::AArch64SaveLink(offset) if dynamic_frame => {
+            AsmInstr::JmpCC(cc, label) if short_branches => {
+                writeln!(
+                    w,
+                    "\tb.{} {}",
+                    condition_name(cc),
+                    target.local_label(label)
+                )?;
+            }
+            AsmInstr::AArch64SaveLink { offset, .. } if frame_pointer => {
                 emit_store_stack(w, AsmType::Quadword, "x29", offset - 8)?;
                 emit_store_stack(w, AsmType::Quadword, "x30", *offset)?;
                 emit_stack_address_into(w, "x29", offset - 8)?;
             }
-            AsmInstr::AArch64RestoreLink(offset) if dynamic_frame => {
-                frame_address(w, "x16", 8 - i64::from(*offset))?;
-                writeln!(w, "\tmov sp, x16")?;
+            AsmInstr::AArch64RestoreLink(offset) if frame_pointer => {
+                if dynamic_frame {
+                    frame_address(w, "x16", 8 - i64::from(*offset))?;
+                    writeln!(w, "\tmov sp, x16")?;
+                }
                 writeln!(w, "\tldp x29, x30, [x29]")?;
             }
             instr => emit_instruction(w, instr, target)?,
@@ -4215,11 +4841,15 @@ mod tests {
     fn large_stack_offsets_use_materialized_address() -> Result<(), String> {
         let mut out = Vec::new();
         let function = AsmFunction {
+            alignment: 1,
             name: "main".to_string(),
             global: true,
             instructions: vec![
                 AsmInstr::AllocateStack(100_048),
-                AsmInstr::AArch64SaveLink(100_040),
+                AsmInstr::AArch64SaveLink {
+                    offset: 100_040,
+                    frame_pointer: false,
+                },
                 AsmInstr::AArch64RestoreLink(100_040),
                 AsmInstr::DeallocateStack(100_048),
                 AsmInstr::Ret,
@@ -4241,8 +4871,45 @@ mod tests {
     }
 
     #[test]
+    fn distant_or_unmeasured_targets_use_an_unconditional_branch() -> Result<(), String> {
+        let emit = |instructions| -> Result<String, String> {
+            let function = AsmFunction {
+                alignment: 1,
+                name: "f".to_string(),
+                global: false,
+                instructions,
+            };
+            let mut out = Vec::new();
+            emit_function(&mut out, &function, &Target::aarch64_linux(), None)
+                .map_err(|err| err.to_string())?;
+            String::from_utf8(out).map_err(|err| err.to_string())
+        };
+        let branch = || AsmInstr::JmpCC(CondCode::L, "end".to_string());
+        assert!(emit(vec![branch()])?.contains("\tb.lt .Lend\n"));
+
+        let mut large = vec![branch()];
+        large.resize(SHORT_BRANCH_BYTES / 4 + 1, AsmInstr::Unreachable);
+        assert!(emit(large)?.contains("\tb.ge 1f\n\tb .Lend\n1:\n"));
+
+        let asm = crate::backend::common::InlineAsmInstr {
+            precise_clobbers: false,
+            template: "nop\n.space 2000000".to_string(),
+            args: Vec::new(),
+            names: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            saved_clobbers: Vec::new(),
+            basic: true,
+        };
+        let asm = emit(vec![branch(), AsmInstr::InlineAsm(Box::new(asm))])?;
+        assert!(asm.contains("\tb.ge 1f\n\tb .Lend\n1:\n"), "{asm}");
+        Ok(())
+    }
+
+    #[test]
     fn zero_compare_branch_uses_cbz_or_cbnz() -> Result<(), String> {
         let function = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![
@@ -4263,11 +4930,22 @@ mod tests {
                 AsmInstr::Ret,
             ],
         };
+        let target = Target::aarch64_linux();
         let mut out = Vec::new();
-        emit_function(&mut out, &function, &Target::aarch64_linux(), None)
+        emit_function(&mut out, &function, &target, None).map_err(|err| err.to_string())?;
+        let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
+        assert!(asm.contains("\tcbz w0, .Lzero\n"), "{asm}");
+        assert!(asm.contains("\tcbnz x1, .Lnonzero\n"), "{asm}");
+        assert!(
+            asm.contains("\tldr w9, [sp, #16]\n\tcbz w9, .Lstack_zero\n"),
+            "{asm}"
+        );
+
+        // A target may be out of range in a large function.
+        let mut out = Vec::new();
+        emit_function_body(&mut out, &function, &target, None, false)
             .map_err(|err| err.to_string())?;
         let asm = String::from_utf8(out).map_err(|err| err.to_string())?;
-
         assert!(asm.contains("\tcbnz w0, 1f\n\tb .Lzero\n"), "{asm}");
         assert!(asm.contains("\tcbz x1, 1f\n\tb .Lnonzero\n"), "{asm}");
         assert!(

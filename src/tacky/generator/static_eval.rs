@@ -67,12 +67,40 @@ impl TackyGen {
     }
 }
 
+/// The truth of an address can be known even when its numeric value needs a
+/// relocation. Reading a pointer variable is different from taking its address.
+fn nonnull_address(exp: &Exp, full_types: &IndexMap<String, FullType>) -> bool {
+    let name = match exp {
+        Exp::Cast(CType::Pointer, _, inner) => return nonnull_address(inner, full_types),
+        Exp::Unary(UnaryOp::AddrOf, inner) => match inner.as_ref() {
+            Exp::Var(name) => name,
+            other => return crate::initializer::is_string(other),
+        },
+        Exp::Var(name)
+            if matches!(
+                full_types.get(name),
+                Some(FullType::Array { .. } | FullType::Function { .. })
+            ) =>
+        {
+            name
+        }
+        _ => return crate::initializer::is_string(exp),
+    };
+    // An unresolved weak definition or weak reference may have address zero.
+    full_types.contains_key(name)
+        && !full_types.contains_key(&SymbolAttribute::Weak.marker_name(name))
+        && !full_types.contains_key(&format!("__rnqcc_toplevel_asm_weakref_{name}"))
+}
+
 pub(super) fn eval_static_condition(
     cond: &Exp,
     struct_defs: &IndexMap<String, StructDef>,
     full_types: &IndexMap<String, FullType>,
     static_const_values: &IndexMap<String, StaticScalarValue>,
 ) -> Option<bool> {
+    if nonnull_address(cond, full_types) {
+        return Some(true);
+    }
     Some(
         if matches!(
             eval_static_integer_expr_ctype(cond, full_types),
@@ -166,7 +194,7 @@ pub(super) fn convert_init_value(init_value: StaticScalarValue, target: CType) -
         CType::Int => val as i32 as i64,
         CType::UInt => val as u32 as i64,
         CType::Long | CType::ULong | CType::Double | CType::LongDouble | CType::Pointer => val,
-        CType::Int128 | CType::UInt128 => val,
+        CType::Int128 | CType::UInt128 | CType::Vector128 | CType::Vector256 => val,
         CType::Float => (val as f32).to_bits() as i64,
         CType::Void | CType::Struct => val,
     }
@@ -224,7 +252,9 @@ pub(super) fn make_static_init(val: i64, t: CType) -> StaticInit {
             CType::Float => StaticInit::FloatInit(f32::from_bits(val as u32)),
             CType::Double => StaticInit::DoubleInit(f64::from_bits(val as u64)),
             CType::LongDouble => StaticInit::LongDoubleInit(f64::from_bits(val as u64).into()),
-            CType::Void | CType::Struct => StaticInit::ZeroInit(0),
+            CType::Void | CType::Struct | CType::Vector128 | CType::Vector256 => {
+                StaticInit::ZeroInit(0)
+            }
         }
     }
 }
@@ -254,11 +284,11 @@ pub(super) fn eval_static_expr_full_type(
             .call_result()
             .cloned(),
         Exp::StringLiteral(s) => Some(FullType::Array {
-            elem: Box::new(FullType::Scalar(CType::Char)),
+            elem: Box::new(FullType::Scalar(CType::plain_char_for(layout_target()))),
             size: c_string_byte_len(s) + 1,
         }),
         Exp::WideStringLiteral(s) => Some(FullType::Array {
-            elem: Box::new(FullType::Scalar(CType::Int)),
+            elem: Box::new(FullType::Scalar(CType::wchar_for(layout_target()))),
             size: s.chars().count() + 1,
         }),
         Exp::Utf16StringLiteral(s) => Some(FullType::Array {
@@ -308,6 +338,7 @@ pub(super) fn eval_static_expr_full_type_with_structs(
     let recurse =
         |inner: &Exp| eval_static_expr_full_type_with_structs(inner, full_types, struct_defs);
     match exp {
+        Exp::Comma(_, right) => Some(recurse(right)?.decay()),
         Exp::IndirectCall(callee, _) => recurse(callee)?.call_result().cloned(),
         Exp::Dot(base, member) => member_type(recurse(base)?, member),
         Exp::Arrow(base, member) => match recurse(base)? {
@@ -501,6 +532,20 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
         }
         Exp::Int128Constant(c) => Some(static_integer_constant(*c as i64, false, false)),
         Exp::UInt128Constant(c) => Some(static_integer_constant(*c as i64, false, true)),
+        Exp::Subscript(..) => {
+            let element = eval_static_wide_integer_constant_exp_with_context_and_values(
+                exp,
+                struct_defs,
+                full_types,
+                static_const_values,
+                &IndexMap::new(),
+            )?;
+            Some(static_integer_constant(
+                element.value as i64,
+                false,
+                element.is_unsigned,
+            ))
+        }
         Exp::LongDoubleConstant(d) => Some(static_integer_constant(
             d.to_f64().to_bits() as i64,
             true,
@@ -1118,6 +1163,32 @@ pub(super) fn eval_static_wide_integer_constant_exp_with_context_and_values(
         }
         Exp::Int128Constant(c) => Some(StaticWideIntegerConstant::new(*c, false)),
         Exp::UInt128Constant(c) => Some(StaticWideIntegerConstant::new(*c as i128, true)),
+        // GNU C permits a constant index into a literal in a static initializer.
+        // Index execution code units, including exactly one trailing null.
+        Exp::Subscript(base, index) => {
+            let index = eval_static_wide_integer_constant_exp_with_context_and_values(
+                index,
+                struct_defs,
+                full_types,
+                static_const_values,
+                static_wide_const_values,
+            )?;
+            let i = usize::try_from(index.value).ok()?;
+            let unit = match base.as_ref() {
+                Exp::StringLiteral(s) => {
+                    u32::from(c_string_bytes(s).into_iter().chain([0]).nth(i)?)
+                }
+                Exp::Utf16StringLiteral(s) => u32::from(s.encode_utf16().chain([0]).nth(i)?),
+                Exp::WideStringLiteral(s) | Exp::Utf32StringLiteral(s) => {
+                    s.chars().map(u32::from).chain([0]).nth(i)?
+                }
+                _ => return None,
+            };
+            Some(cast_static_wide_integer(
+                StaticWideIntegerConstant::new(i128::from(unit), true),
+                eval_static_integer_expr_ctype(exp, full_types)?,
+            ))
+        }
         Exp::Var(name) => static_wide_const_values.get(name).copied().or_else(|| {
             static_const_values.get(name).and_then(|value| {
                 if value.source_is_double {
@@ -1398,6 +1469,7 @@ mod tests {
                 size: 0,
                 alignment: i64::MAX as usize + 1,
                 is_union: false,
+                anonymous: Vec::new(),
             },
         );
         let expression = Exp::AlignOfType(FullType::Struct("HugeAlign".to_string()));

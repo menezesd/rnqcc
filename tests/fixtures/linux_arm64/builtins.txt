@@ -21,3 +21,6 @@ floatuntitf
 fixtfti
 fixunstfti
 clzti2
+mulsc3
+muldc3
+multc3

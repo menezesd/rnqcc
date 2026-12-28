@@ -247,6 +247,12 @@ enum CseExprKey {
         src_name: String,
         dst_type: CType,
     },
+    Vector {
+        template: String,
+        args: Vec<CseValKey>,
+        arg_types: Vec<CType>,
+        dst_type: CType,
+    },
     LabelAddress {
         label: String,
         dst_type: CType,
@@ -634,6 +640,16 @@ fn cse_expr_key(
             scale: *scale,
             dst_type,
         },
+        TackyInstr::Vector(vector) => CseExprKey::Vector {
+            template: vector.template.clone(),
+            args: vector.args.iter().map(cse_val_key).collect::<Option<_>>()?,
+            arg_types: vector
+                .args
+                .iter()
+                .map(|arg| cse_val_type(arg, types))
+                .collect(),
+            dst_type,
+        },
         TackyInstr::GetAddress {
             src: TackyVal::Var(src_name),
             ..
@@ -781,6 +797,10 @@ fn cse_candidate_dst(instr: &TackyInstr) -> Option<&str> {
             dst: TackyVal::Var(name),
             ..
         } => Some(name),
+        TackyInstr::Vector(vector) => match &vector.dst {
+            TackyVal::Var(name) => Some(name),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -816,6 +836,7 @@ fn cse_expr_uses_var(key: &CseExprKey, name: &str) -> bool {
         CseExprKey::AddPtr { ptr, index, .. } => {
             cse_val_uses_name(ptr, name) || cse_val_uses_name(index, name)
         }
+        CseExprKey::Vector { args, .. } => args.iter().any(|arg| cse_val_uses_name(arg, name)),
         CseExprKey::GetAddress { .. } | CseExprKey::LabelAddress { .. } => false,
         CseExprKey::FrameAddress { .. } => false,
         CseExprKey::Load { src_ptr, .. } => cse_val_uses_name(src_ptr, name),
@@ -847,6 +868,9 @@ fn cse_expr_uses_reserved_var(
             cse_val_is_reserved(ptr, aliased_vars, static_vars)
                 || cse_val_is_reserved(index, aliased_vars, static_vars)
         }
+        CseExprKey::Vector { args, .. } => args
+            .iter()
+            .any(|arg| cse_val_is_reserved(arg, aliased_vars, static_vars)),
         CseExprKey::GetAddress { .. } | CseExprKey::LabelAddress { .. } => false,
         CseExprKey::FrameAddress { .. } => false,
         CseExprKey::Load { src_ptr, .. } => cse_val_is_reserved(src_ptr, aliased_vars, static_vars),

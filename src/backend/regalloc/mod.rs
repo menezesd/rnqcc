@@ -17,7 +17,7 @@ mod graph;
 mod liveness;
 
 pub(crate) use effects::for_each_operand_mut;
-use effects::{reg_effects_of, RegRef};
+pub(crate) use effects::{reg_effects_of, RegRef};
 use graph::{Graph, Move};
 
 // ============================================================
@@ -100,6 +100,36 @@ const ALL_XMM: [XmmReg; 16] = [
     XmmReg::XMM14,
     XmmReg::XMM15,
 ];
+
+/// v20-v31. The emitter keeps v16-v19 for itself.
+pub(crate) const AARCH64_VECTOR: [XmmReg; 12] = [
+    XmmReg::XMM20,
+    XmmReg::XMM21,
+    XmmReg::XMM22,
+    XmmReg::XMM23,
+    XmmReg::XMM24,
+    XmmReg::XMM25,
+    XmmReg::XMM26,
+    XmmReg::XMM27,
+    XmmReg::XMM28,
+    XmmReg::XMM29,
+    XmmReg::XMM30,
+    XmmReg::XMM31,
+];
+
+const AARCH64_XMM: [XmmReg; 20] = {
+    let mut regs = [XmmReg::XMM0; 20];
+    let mut i = 0;
+    while i < 20 {
+        regs[i] = if i < 8 {
+            ARG_SSE_REGS[i]
+        } else {
+            AARCH64_VECTOR[i - 8]
+        };
+        i += 1;
+    }
+    regs
+};
 
 const AARCH64_GP_COLOR_ORDER: [Reg; 7] = [
     Reg::AX,
@@ -196,13 +226,13 @@ pub(crate) fn arm_profile(leaf: bool, use_saved: bool, fixed_spill_slots: bool) 
 pub const AARCH64_REG_ALLOC_PROFILE: RegAllocProfile = RegAllocProfile {
     fixed_spill_slots: true,
     gp_color_order: &AARCH64_GP_COLOR_ORDER,
-    xmm_color_order: &ARG_SSE_REGS,
+    xmm_color_order: &AARCH64_XMM,
     gp_callee_saved: &[],
     xmm_callee_saved: &[],
     arg_int_regs: &AARCH64_ARG_INT_REGS,
     arg_sse_regs: &ARG_SSE_REGS,
     caller_saved_gp: &AARCH64_CALLER_SAVED_GP,
-    caller_saved_xmm: &ARG_SSE_REGS,
+    caller_saved_xmm: &AARCH64_XMM,
 };
 
 /// Scalar leaf functions do not need the implicit atomic and aggregate
@@ -305,7 +335,7 @@ pub fn allocate_registers(
                 continue;
             }
             match types.get(name).copied().unwrap_or(CType::Int) {
-                CType::Float | CType::Double => {
+                CType::Float | CType::Double | CType::Vector128 | CType::Vector256 => {
                     xmm_candidates.insert(name.to_string());
                 }
                 // These values occupy more than one general-purpose register.
@@ -406,7 +436,7 @@ impl RegClass {
         let blocks = liveness::build_asm_cfg(instrs);
         let weights = liveness::execution_weights(&blocks);
         let mut effects = NodeEffects::new(self, instrs, profile);
-        let mut moves = self.moves(instrs);
+        let mut moves = self.moves(instrs, types);
         let mut label_dsts = self.label_address_dsts(instrs);
         let mut exit_live = BitSet::with_capacity(node_count);
         for (node, reg) in self.hard.iter().enumerate() {
@@ -417,6 +447,32 @@ impl RegClass {
 
         let coalesce = !no_coalescing
             && !coalescing_would_be_too_expensive(instrs.len(), moves.len(), COALESCING_MOVE_LIMIT);
+        let early: Vec<bool> = instrs
+            .iter()
+            .map(|i| matches!(i, AsmInstr::Vector(vector) if vector.early_clobber()))
+            .collect();
+        // Vectors do not survive a call in a register that is only half
+        // saved by the callee.
+        let clobbers: Vec<bool> = instrs
+            .iter()
+            .map(|i| match i {
+                AsmInstr::Call(..) => true,
+                AsmInstr::InlineAsm(asm) => !asm.precise_clobbers,
+                _ => false,
+            })
+            .collect();
+        let half_saved: Vec<u32> = profile
+            .xmm_callee_saved
+            .iter()
+            .filter_map(|&reg| self.node(RegRef::Xmm(reg)))
+            .collect();
+        let vectors: Vec<u32> = (hard..)
+            .zip(&self.candidates)
+            .filter(|(_, name)| {
+                matches!(types.get(*name), Some(CType::Vector128 | CType::Vector256))
+            })
+            .map(|(node, _)| node)
+            .collect();
         // The node each original node has been merged into so far.
         let mut roots: Vec<u32> = (0..node_count as u32).collect();
         let mut removed = vec![false; instrs.len()];
@@ -424,20 +480,39 @@ impl RegClass {
             let live_out = liveness::block_live_out(&blocks, &effects, &exit_live, node_count);
             let costs = self.spill_costs(&effects, &label_dsts, &weights);
             let mut graph = Graph::new(hard, costs);
-            // A move whose operands can share a register need not make them
-            // interfere, but only if it copies the *whole* value. A longword
-            // move out of a source that is still live truncates: sharing a
-            // register would turn it into `movl %r, %r` and clobber the
-            // source's upper half (see the `(int)` cast of a live `long`). If
-            // the source is dead there is no edge to exempt in the first
-            // place, so longword moves never get the exemption.
-            let mut move_src = vec![None; instrs.len()];
-            for mov in moves.iter().filter(|mov| !mov.longword) {
-                move_src[mov.index] = Some(mov.src);
+            // A whole-value copy can share its source register while the
+            // source is live. A narrowing copy of a live long cannot, since
+            // a 32-bit write would destroy its upper half.
+            let wide: BitSet = vectors.iter().map(|&n| roots[n as usize]).collect();
+            let mut copy_at = vec![None; instrs.len()];
+            for (id, mov) in moves.iter().enumerate() {
+                if !mov.clears_upper {
+                    copy_at[mov.index] = Some(id);
+                }
             }
             liveness::for_each_live_after(&blocks, &effects, &live_out, |i, live| {
+                let source = copy_at[i].map(|id| {
+                    let mov = &mut moves[id];
+                    mov.live_source = live.contains(mov.src);
+                    mov.src
+                });
                 for &node in effects.updated(i) {
-                    graph.add_edges(node, live, move_src[i]);
+                    graph.add_edges(node, live, source);
+                }
+                if early[i] {
+                    let read: BitSet = effects.used(i).iter().copied().collect();
+                    for &node in effects.updated(i) {
+                        graph.add_edges(node, &read, None);
+                    }
+                }
+                // A call keeps only the low half of the callee-saved vector
+                // registers.
+                if clobbers[i] && !vectors.is_empty() {
+                    let mut across = live.clone();
+                    across.intersect_with(&wide);
+                    for &node in &half_saved {
+                        graph.add_edges(node, &across, None);
+                    }
                 }
             });
             if !coalesce {
@@ -454,9 +529,8 @@ impl RegClass {
             moves.retain_mut(|mov| {
                 mov.src = merged[mov.src as usize];
                 mov.dst = merged[mov.dst as usize];
-                // A longword move onto its own hard register still zeroes the
-                // upper half, so it has to stay.
-                let redundant = mov.src == mov.dst && !(mov.longword && mov.src < hard);
+                // Keep a required zero extension even on a hard self-move.
+                let redundant = mov.src == mov.dst && !(mov.clears_upper && mov.src < hard);
                 if redundant {
                     removed[mov.index] = true;
                     effects.clear(mov.index);
@@ -483,19 +557,27 @@ impl RegClass {
         self.rewrite(instrs, &removed, &roots, &colors);
     }
 
-    fn moves(&self, instrs: &[AsmInstr]) -> Vec<Move> {
+    fn moves(&self, instrs: &[AsmInstr], types: &IndexMap<String, CType>) -> Vec<Move> {
+        // Check the original types before any renaming. Only between two
+        // 32-bit integer pseudos is a longword move a known whole-value copy.
+        // Hard registers and untyped temporaries may carry wider values.
+        let int32 = |op: &AsmOperand| {
+            matches!(op, AsmOperand::Pseudo(name)
+                if matches!(types.get(name), Some(CType::Int | CType::UInt)))
+        };
         let mut moves = Vec::new();
         for (index, instr) in instrs.iter().enumerate() {
             let AsmInstr::Mov(ty, src, dst) = instr else {
                 continue;
             };
             let node = |op| RegRef::of_operand(op).and_then(|reg| self.node(reg));
-            if let (Some(src), Some(dst)) = (node(src), node(dst)) {
+            if let (Some(from), Some(to)) = (node(src), node(dst)) {
                 moves.push(Move {
                     index,
-                    src,
-                    dst,
-                    longword: matches!(ty, AsmType::Longword),
+                    src: from,
+                    dst: to,
+                    clears_upper: matches!(ty, AsmType::Longword) && !(int32(src) && int32(dst)),
+                    live_source: false,
                 });
             }
         }
@@ -786,6 +868,38 @@ mod tests {
     }
 
     #[test]
+    fn longword_copy_can_share_a_live_int_but_not_a_live_long() {
+        use AsmInstr::{Cmp, Mov, Ret};
+        use AsmOperand::{Imm, Pseudo, Reg as Hard};
+        use AsmType::{Longword, Quadword};
+
+        let src = Pseudo("source".into());
+        let dst = Pseudo("copy".into());
+        let class = RegClass {
+            hard: vec![RegId::Gp(Reg::AX), RegId::Gp(Reg::CX)],
+            candidates: IndexSet::from(["source".into(), "copy".into()]),
+        };
+        for (ty, width) in [(CType::UInt, Longword), (CType::ULong, Quadword)] {
+            let types = IndexMap::from([("source".into(), ty), ("copy".into(), CType::Int)]);
+            let mut code = vec![
+                Mov(width, Imm(7), src.clone()),
+                Mov(Longword, src.clone(), dst.clone()),
+                Cmp(width, Imm(0), src.clone()),
+                Cmp(Longword, Imm(0), dst.clone()),
+                Ret,
+            ];
+            class.allocate(&mut code, &[], &X86_64_REG_ALLOC_PROFILE, false, &types);
+            if width == Longword {
+                assert!(
+                    matches!(&code[..], [_, Cmp(_, _, Hard(a)), Cmp(_, _, Hard(b)), Ret] if a == b)
+                );
+            } else {
+                assert!(matches!(code[1], Mov(Longword, Hard(a), Hard(b)) if a != b));
+            }
+        }
+    }
+
+    #[test]
     fn coalescing_is_skipped_only_for_huge_functions() {
         let limit = COALESCING_MOVE_LIMIT;
         assert!(!coalescing_would_be_too_expensive(1, 1, limit));
@@ -819,6 +933,7 @@ mod tests {
 
         let allocate = || {
             let mut func = AsmFunction {
+                alignment: 1,
                 name: "f".to_string(),
                 global: true,
                 instructions: instructions.clone(),

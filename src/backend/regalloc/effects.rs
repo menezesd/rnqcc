@@ -5,7 +5,7 @@ use crate::types::*;
 
 /// A register operand borrowed from an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum RegRef<'a> {
+pub(crate) enum RegRef<'a> {
     Gp(Reg),
     Xmm(XmmReg),
     Pseudo(&'a str),
@@ -32,6 +32,7 @@ fn push_operand_reads<'a>(out: &mut Vec<RegRef<'a>>, op: &'a AsmOperand) {
             out.push(RegRef::Gp(*base));
             out.push(RegRef::Gp(*idx));
         }
+        AsmOperand::Indirect(base, _) => out.push(RegRef::Gp(*base)),
         _ => {}
     }
 }
@@ -46,16 +47,16 @@ fn push_operand_writes<'a>(out: &mut Vec<RegRef<'a>>, op: &'a AsmOperand) {
 }
 
 /// Registers an instruction reads and writes, in operand order.
-pub(super) struct RegEffects<'a> {
-    pub(super) used: Vec<RegRef<'a>>,
-    pub(super) updated: Vec<RegRef<'a>>,
+pub(crate) struct RegEffects<'a> {
+    pub(crate) used: Vec<RegRef<'a>>,
+    pub(crate) updated: Vec<RegRef<'a>>,
 }
 
 fn reg_effects<'a>(used: Vec<RegRef<'a>>, updated: Vec<RegRef<'a>>) -> RegEffects<'a> {
     RegEffects { used, updated }
 }
 
-pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile) -> RegEffects<'a> {
+pub(crate) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile) -> RegEffects<'a> {
     match instr {
         // User templates may make calls. Compiler-selected sequences have
         // complete effects and keep other register values alive.
@@ -76,13 +77,24 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
             }
             reg_effects(used, updated)
         }
+        AsmInstr::Vector(vector) => {
+            let mut used = Vec::with_capacity(vector.args.len() + 1);
+            for (_, arg) in &vector.args {
+                push_operand_reads(&mut used, arg);
+            }
+            if vector.tied {
+                push_operand_reads(&mut used, &vector.dst.1);
+            }
+            let mut updated = Vec::with_capacity(1);
+            push_operand_writes(&mut updated, &vector.dst.1);
+            reg_effects(used, updated)
+        }
         AsmInstr::Mov(_, src, dst) => {
             let mut used = Vec::with_capacity(3);
             push_operand_reads(&mut used, src);
-            // If dst is Indexed, base/idx are used for addressing
-            if let AsmOperand::Indexed(base, idx, _) = dst {
-                used.push(RegRef::Gp(*base));
-                used.push(RegRef::Gp(*idx));
+            // Registers that address a destination in memory are read.
+            if matches!(dst, AsmOperand::Indexed(..) | AsmOperand::Indirect(..)) {
+                push_operand_reads(&mut used, dst);
             }
             let mut updated = Vec::with_capacity(2);
             push_operand_writes(&mut updated, dst);
@@ -380,6 +392,7 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
         }
         // Terminators and others: no register effects for liveness
         AsmInstr::Ret
+        | AsmInstr::TailCall(..)
         | AsmInstr::Unreachable
         | AsmInstr::Jmp(_)
         | AsmInstr::NonlocalJmp(_)
@@ -388,7 +401,7 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
         | AsmInstr::Label(_)
         | AsmInstr::AllocateStack(_)
         | AsmInstr::DeallocateStack(_)
-        | AsmInstr::AArch64SaveLink(..)
+        | AsmInstr::AArch64SaveLink { .. }
         | AsmInstr::AArch64RestoreLink(..)
         | AsmInstr::AArch64AllocateLargeStack(..)
         | AsmInstr::AArch64DeallocateLargeStack(..)
@@ -411,6 +424,12 @@ pub(super) fn reg_effects_of<'a>(instr: &'a AsmInstr, profile: &RegAllocProfile)
 /// registers are reported by [`reg_effects_of`] must also be covered here.
 pub(crate) fn for_each_operand_mut(instr: &mut AsmInstr, mut f: impl FnMut(&mut AsmOperand)) {
     match instr {
+        AsmInstr::Vector(vector) => {
+            for (_, arg) in &mut vector.args {
+                f(arg);
+            }
+            f(&mut vector.dst.1);
+        }
         AsmInstr::Mov(_, src, dst) | AsmInstr::Cmp(_, src, dst) => {
             f(src);
             f(dst);

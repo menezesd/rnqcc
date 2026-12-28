@@ -1,6 +1,7 @@
 use crate::backend;
 use crate::diagnostic::Diagnostic;
 use crate::lex;
+use crate::lto;
 use crate::optimize;
 use crate::parse;
 use crate::resolve;
@@ -48,6 +49,12 @@ pub struct CompatibilityOptions {
     pub pic: bool,
     pub no_jump_tables: bool,
     pub no_unwind_tables: bool,
+    pub vectorizer: optimize::vectorize::Options,
+    pub no_sibling_calls: bool,
+    pub frame_pointer: bool,
+    /// 256-bit x86 vector registers may be used.
+    pub avx: bool,
+    pub no_vector_registers: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +293,12 @@ fn asm_instr_has_pseudo(instr: &AsmInstr) -> bool {
     match instr {
         // Inline asm operands are always assigned hard registers.
         AsmInstr::InlineAsm(_) => false,
+        AsmInstr::Vector(vector) => {
+            let operands = vector.args.iter().chain([&vector.dst]);
+            operands
+                .into_iter()
+                .any(|(_, op)| asm_operand_has_pseudo(op))
+        }
         AsmInstr::Mov(_, src, dst)
         | AsmInstr::Movsx(_, _, src, dst)
         | AsmInstr::MovZeroExtend(_, _, src, dst)
@@ -363,9 +376,10 @@ fn asm_instr_has_pseudo(instr: &AsmInstr) -> bool {
         | AsmInstr::Cdq(_)
         | AsmInstr::Unreachable
         | AsmInstr::Ret
+        | AsmInstr::TailCall(..)
         | AsmInstr::AllocateStack(_)
         | AsmInstr::DeallocateStack(_)
-        | AsmInstr::AArch64SaveLink(_)
+        | AsmInstr::AArch64SaveLink { .. }
         | AsmInstr::AArch64RestoreLink(_)
         | AsmInstr::AArch64AllocateLargeStack(_)
         | AsmInstr::AArch64DeallocateLargeStack(_)
@@ -579,24 +593,90 @@ pub fn compile_source(
     object: Option<&str>,
     assembler_arch: Option<&str>,
 ) -> Result<(), String> {
+    compile_sources(
+        stage,
+        &[(src_file.to_string(), origin.to_string())],
+        false,
+        options,
+        object,
+        assembler_arch,
+    )
+}
+
+/// Compiles several preprocessed files, given with their original names, as
+/// one. The output is named after the first. `whole_program` says that no
+/// other object refers to what they define.
+pub fn compile_sources(
+    stage: &Stage,
+    sources: &[(String, String)],
+    whole_program: bool,
+    options: CompileOptions<'_>,
+    object: Option<&str>,
+    assembler_arch: Option<&str>,
+) -> Result<(), String> {
     options
         .target
         .with_char_layout(options.compatibility.unsigned_char, || {
-            compile_for_target(stage, object, src_file, origin, options, assembler_arch)
+            if options.compatibility.avx && options.target.arch == Arch::X86_64 {
+                let current = crate::target::max_vector_alignment();
+                crate::target::set_max_vector_alignment(current.max(32));
+            }
+            let [(src_file, origin), ..] = sources else {
+                return Err("no input files".to_string());
+            };
+            let unit = if sources.len() == 1 && !whole_program {
+                front_end(stage, src_file, origin, options, 0)?
+            } else {
+                let mut units = Vec::with_capacity(sources.len());
+                for (index, (src_file, origin)) in sources.iter().enumerate() {
+                    let first_id = index
+                        .checked_mul(lto::UNIT_IDS)
+                        .ok_or("too many input files")?;
+                    let Some(unit) = front_end(stage, src_file, origin, options, first_id)? else {
+                        return Err("cannot stop before the files are joined".to_string());
+                    };
+                    units.push((unit, crate::target::take_asm_labels()));
+                }
+                let (unit, labels) = lto::merge(units, whole_program)?;
+                for (name, label) in labels {
+                    crate::target::set_asm_label(name, label);
+                }
+                Some(unit)
+            };
+            match unit {
+                Some(unit) => back_end(
+                    stage,
+                    object,
+                    src_file,
+                    origin,
+                    unit,
+                    options,
+                    assembler_arch,
+                ),
+                None => Ok(()),
+            }
         })
 }
 
-fn compile_for_target(
+fn vectorizes(options: &CompileOptions<'_>) -> bool {
+    let compatibility = &options.compatibility;
+    options.opt_flags.vectorize
+        && !compatibility.kernel_code_model
+        && !compatibility.general_regs_only
+        && !compatibility.freestanding
+        && !compatibility.native_elf
+}
+
+/// Lowers a source file to TACKY. Returns nothing if `stage` ends earlier.
+fn front_end(
     stage: &Stage,
-    object: Option<&str>,
     src_file: &str,
     origin: &str,
     options: CompileOptions<'_>,
-    assembler_arch: Option<&str>,
-) -> Result<(), String> {
+    first_id: usize,
+) -> Result<Option<lto::Unit>, String> {
     let target = options.target;
     let opt_flags = options.opt_flags;
-    let no_coalescing = options.no_coalescing;
     let instrument_functions = options.instrument_functions;
     let compatibility = options.compatibility;
     let dumps = options.dumps;
@@ -632,7 +712,7 @@ fn compile_for_target(
         .collect();
     if *stage == Stage::Lex {
         println!("{:#?}", tokens);
-        return Ok(());
+        return Ok(None);
     }
 
     // Parse
@@ -645,23 +725,27 @@ fn compile_for_target(
         debug_files.insert(origin.to_string());
     }
     let optimize_source = opt_flags.fold_constants && !instrument_functions;
-    let (ast, facts) = parse::parse_for_compilation(
+    let (ast, mut facts) = parse::parse_for_compilation(
         spanned_tokens.clone(),
         *target,
-        compatibility.gnu_inline_mode,
-        optimize_source,
+        parse::ParseOptions {
+            gnu_inline_mode: compatibility.gnu_inline_mode,
+            no_builtin: compatibility.no_builtin || compatibility.freestanding,
+            optimize: optimize_source,
+        },
         source_locations.then_some(&mut debug_files),
     )?;
     if *stage == Stage::Parse {
         println!("{:#?}", ast);
-        return Ok(());
+        return Ok(None);
     }
     if dumps.ast {
         eprintln!("{:#?}", ast);
     }
 
     // Validate (resolve variables, label loops)
-    let resolved = resolve::resolve(ast).map_err(|diagnostic| diagnostic.render())?;
+    let resolved =
+        resolve::resolve_from(ast, first_id).map_err(|diagnostic| diagnostic.render())?;
     let active_warnings: Vec<_> = resolved
         .warnings
         .iter()
@@ -676,7 +760,7 @@ fn compile_for_target(
     let mut resolved_ast = resolved.program;
     if *stage == Stage::Validate && !check_init {
         println!("{:#?}", resolved_ast);
-        return Ok(());
+        return Ok(None);
     }
     let validation_dump = (*stage == Stage::Validate).then(|| format!("{resolved_ast:#?}"));
 
@@ -685,20 +769,28 @@ fn compile_for_target(
     }
 
     // Generate TACKY IR
-    let vectorize = opt_flags.vectorize
-        && !compatibility.kernel_code_model
-        && !compatibility.general_regs_only
-        && !compatibility.freestanding
-        && !compatibility.native_elf;
     let mut tacky_output = tacky::generator::generate_for_codegen(
         resolved_ast,
         *target,
         instrument_functions,
         compatibility.permissive,
-        vectorize,
-        opt_flags.fold_constants && !compatibility.native_elf,
+        tacky::generator::LoweringOptions {
+            arithmetic: vectorizes(&options),
+            registers: matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+                && !compatibility.general_regs_only
+                && !compatibility.no_vector_registers
+                && !compatibility.native_elf,
+            wide: compatibility.avx,
+            kernel_code_model: compatibility.kernel_code_model,
+            defer_intrinsics: opt_flags.fold_constants && !compatibility.native_elf,
+        },
+        first_id,
     )
     .map_err(|err| Diagnostic::tacky(err).render())?;
+    tacky_output
+        .program
+        .symbol_alignments
+        .extend(std::mem::take(&mut facts.function_alignments));
     if check_init {
         tacky_output
             .warnings
@@ -728,20 +820,50 @@ fn compile_for_target(
     }
     if let Some(dump) = validation_dump {
         println!("{dump}");
-        return Ok(());
+        return Ok(None);
     }
-    let mut tacky_program = tacky_output.program;
+    let tacky_program = tacky_output.program;
     validate_tacky_program(&tacky_program).map_err(|err| Diagnostic::tacky(err).render())?;
     if dumps.tacky_pre_opt {
         eprintln!("{:#?}", tacky_program);
     }
     if *stage == Stage::Tacky {
         println!("{:#?}", tacky_program);
-        return Ok(());
+        return Ok(None);
     }
 
+    Ok(Some(lto::Unit {
+        program: tacky_program,
+        inline: tacky_output.inline,
+        facts,
+        debug_files,
+    }))
+}
+
+fn back_end(
+    stage: &Stage,
+    object: Option<&str>,
+    src_file: &str,
+    origin: &str,
+    unit: lto::Unit,
+    options: CompileOptions<'_>,
+    assembler_arch: Option<&str>,
+) -> Result<(), String> {
+    let target = options.target;
+    let opt_flags = options.opt_flags;
+    let no_coalescing = options.no_coalescing;
+    let compatibility = options.compatibility;
+    let dumps = options.dumps;
+    let optimize_source = opt_flags.fold_constants && !options.instrument_functions;
+    let vectorize = vectorizes(&options);
+    let lto::Unit {
+        program: mut tacky_program,
+        mut inline,
+        facts,
+        debug_files,
+    } = unit;
+
     // Optimize TACKY IR
-    let mut inline = tacky_output.inline;
     if opt_flags.interprocedural_constant_propagation {
         inline.specialize_switches(&mut tacky_program);
         if opt_flags.eliminate_unreachable_code {
@@ -753,10 +875,17 @@ fn compile_for_target(
         &mut tacky_program,
         opt_flags,
         compatibility.freestanding,
+        !compatibility.freestanding
+            && !compatibility.kernel_code_model
+            && !(compatibility.pic
+                && target.os == TargetOs::Linux
+                && compatibility.visibility == ElfVisibility::Default),
         &inline.owners,
         Some(&facts.constant_arrays),
     );
-    if opt_flags.eliminate_unreachable_code || opt_flags.inline_functions {
+    let pruned_calls = !(opt_flags.fold_constants && opt_flags.eliminate_unreachable_code)
+        && optimize::discard_dead_calls(&mut tacky_program);
+    if pruned_calls || opt_flags.eliminate_unreachable_code || opt_flags.inline_functions {
         inline.prune(&mut tacky_program);
     }
     backend::bit_count::lower(&mut tacky_program, target.arch);
@@ -765,7 +894,14 @@ fn compile_for_target(
             &mut tacky_program,
             target.arch,
             optimize_source.then_some(&facts.volatile_functions),
+            compatibility.vectorizer,
         );
+    }
+    if opt_flags.licm && !compatibility.freestanding && !dumps.debug_info {
+        optimize::control::rotate_loops(&mut tacky_program);
+    }
+    if target.arch == Arch::X86_64 && target.os == TargetOs::MacOs {
+        backend::thread_local::lower(&mut tacky_program);
     }
     validate_tacky_program(&tacky_program).map_err(|err| Diagnostic::tacky(err).render())?;
     if dumps.tacky {
@@ -838,10 +974,13 @@ fn compile_for_target(
         backend::aarch64::codegen::gen_with_options(
             &tacky_program,
             target,
-            no_coalescing,
-            compatibility.general_regs_only,
-            compatibility.pic,
-            opt_flags.any_enabled(),
+            backend::aarch64::codegen::CodegenOptions {
+                no_coalescing,
+                general_regs_only: compatibility.general_regs_only,
+                pic: compatibility.pic,
+                optimize: opt_flags.any_enabled(),
+                frame_pointer: compatibility.frame_pointer,
+            },
         )?
     } else if (compatibility.general_regs_only || compatibility.kernel_code_model)
         && *target == Target::x86_64_linux()
@@ -852,6 +991,16 @@ fn compile_for_target(
     };
     if opt_flags.schedule && !dumps.debug_info {
         backend::schedule::run(&mut asm_program, target.arch);
+    }
+    if opt_flags.any_enabled()
+        && !dumps.debug_info
+        && !compatibility.freestanding
+        && !compatibility.no_sibling_calls
+    {
+        backend::tail_call::run(&mut asm_program, &tacky_program);
+    }
+    if opt_flags.any_enabled() && target.arch == Arch::X86_64 && !dumps.debug_info {
+        backend::x86_64::codegen::optimize(&mut asm_program);
     }
     validate_asm_program(&asm_program)?;
     if *stage == Stage::Codegen {
@@ -1573,6 +1722,7 @@ mod tests {
                     memory_arg_blocks: Vec::new(),
                     struct_arg_groups: vec![(usize::MAX, 1, vec![false])],
                     hfa_arg_groups: Vec::new(),
+                    aligned_arg_groups: Vec::new(),
                     variadic: false,
                     fixed_flat_arg_count: 0,
                     hidden_return: false,
@@ -1705,6 +1855,7 @@ mod tests {
             let program = AsmProgram {
                 debug_frames: Default::default(),
                 top_level: vec![AsmTopLevel::Function(AsmFunction {
+                    alignment: 1,
                     name: "main".to_string(),
                     global: true,
                     instructions: vec![instruction],
@@ -1730,6 +1881,7 @@ mod tests {
             let program = AsmProgram {
                 debug_frames: Default::default(),
                 top_level: vec![AsmTopLevel::Function(AsmFunction {
+                    alignment: 1,
                     name: "main".to_string(),
                     global: true,
                     instructions: vec![instruction],
@@ -1749,6 +1901,7 @@ mod tests {
         let program = AsmProgram {
             debug_frames: Default::default(),
             top_level: vec![AsmTopLevel::Function(AsmFunction {
+                alignment: 1,
                 name: "main".to_string(),
                 global: true,
                 instructions: vec![
@@ -1770,6 +1923,7 @@ mod tests {
     fn asm_validator_rejects_duplicate_labels_across_functions() -> Result<(), String> {
         let function = |name: &str| {
             AsmTopLevel::Function(AsmFunction {
+                alignment: 1,
                 name: name.to_string(),
                 global: true,
                 instructions: vec![AsmInstr::Label("shared".to_string())],

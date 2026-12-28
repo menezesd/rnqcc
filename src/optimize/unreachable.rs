@@ -1,5 +1,46 @@
-use crate::types::TackyInstr;
+use crate::types::{TackyInstr, TackyVal};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Return whether we found a reason to run reachability analysis. Each
+/// successive pass either resolves more branches or finishes immediately.
+pub(super) fn resolve_literal_branches(body: &mut [TackyInstr]) -> bool {
+    use TackyInstr::*;
+    let mut dead = false;
+    let mut terminated = false;
+    let mut boolean = None;
+    for i in body {
+        if matches!(i, SourceLine(_) | Nop) {
+            continue;
+        }
+        if terminated && !matches!(i, Label(_) | Return(_)) {
+            dead = true;
+        }
+        if let JumpIfZero(val, label) | JumpIfNotZero(val, label) = &*i {
+            let zero = match val {
+                TackyVal::Constant(value) => Some(*value == 0),
+                _ => boolean
+                    .take()
+                    .and_then(|(dst, zero)| (dst == val).then_some(zero)),
+            };
+            if let Some(zero) = zero {
+                let taken = zero == matches!(i, JumpIfZero(..));
+                *i = if taken { Jump(label.clone()) } else { Nop };
+                dead = true;
+            }
+        }
+        // After one arm of && or || is removed, the result may be
+        // a literal copy immediately followed by the next test.
+        boolean = match &*i {
+            Copy {
+                src: TackyVal::Constant(value @ (0 | 1)),
+                dst: dst @ TackyVal::Var(n),
+            } if n.starts_with("__rnqcc_tmp.") => Some((dst, *value == 0)),
+            _ => None,
+        };
+        terminated = matches!(i, Jump(_) | Return(_) | Unreachable);
+    }
+    dead
+}
 
 pub(super) fn unreachable_code_elimination(
     instructions: Vec<TackyInstr>,
@@ -104,7 +145,18 @@ fn remove_redundant_fallthrough_jumps(instructions: Vec<TackyInstr>) -> (Vec<Tac
     let mut cleaned = Vec::with_capacity(instructions.len());
     let mut changed = false;
     let mut iter = instructions.into_iter().peekable();
-    while let Some(instr) = iter.next() {
+    while let Some(mut instr) = iter.next() {
+        // `if (!c) goto a; goto b; a:` needs only the opposite test.
+        if let Some(TackyInstr::Label(label)) = iter.peek() {
+            if let Some(inverted) = cleaned
+                .last()
+                .and_then(|last| branch_over_jump(last, &instr, label))
+            {
+                cleaned.pop();
+                instr = inverted;
+                changed = true;
+            }
+        }
         if jump_target(&instr).is_some_and(
             |target| matches!(iter.peek(), Some(TackyInstr::Label(label)) if label == target),
         ) {
@@ -114,6 +166,25 @@ fn remove_redundant_fallthrough_jumps(instructions: Vec<TackyInstr>) -> (Vec<Tac
         cleaned.push(instr);
     }
     (cleaned, changed)
+}
+
+fn branch_over_jump(
+    branch: &TackyInstr,
+    jump: &TackyInstr,
+    next_label: &str,
+) -> Option<TackyInstr> {
+    let TackyInstr::Jump(target) = jump else {
+        return None;
+    };
+    match branch {
+        TackyInstr::JumpIfZero(condition, label) if label == next_label => {
+            Some(TackyInstr::JumpIfNotZero(condition.clone(), target.clone()))
+        }
+        TackyInstr::JumpIfNotZero(condition, label) if label == next_label => {
+            Some(TackyInstr::JumpIfZero(condition.clone(), target.clone()))
+        }
+        _ => None,
+    }
 }
 
 fn thread_jump_chains(instructions: Vec<TackyInstr>) -> (Vec<TackyInstr>, bool) {

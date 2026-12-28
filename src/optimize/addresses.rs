@@ -9,7 +9,7 @@ use crate::types::{
     TackyInstr as I, TackyProgram, TackyTopLevel as Item, TackyVal as V,
 };
 use indexmap::IndexMap;
-pub(super) use memory::forward;
+pub(super) use memory::{access_directly, forward};
 use std::collections::{HashMap, HashSet};
 pub(super) use tables::fold_tables;
 

@@ -2,6 +2,8 @@
 // Target & Compiler Stage
 // ============================================================
 
+use std::collections::BTreeMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
@@ -39,18 +41,50 @@ impl Arch {
 
 // The front end has layout queries deep inside the AST and constant evaluator.
 // Scope the data model to one translation unit. Nested invocations and parallel
-// builds must never change each other's pointer widths.
+// builds must never change each other's pointer widths or character types.
 thread_local! {
-    static ILP32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAYOUT_TARGET: std::cell::Cell<Target> = const { std::cell::Cell::new(Target::x86_64_linux()) };
     static UNSIGNED_CHAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static MAX_VECTOR_ALIGNMENT: std::cell::Cell<usize> = const { std::cell::Cell::new(16) };
+    /// Assembler names given by GNU `asm("name")` labels, keyed by C name.
+    static ASM_LABELS: std::cell::RefCell<BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Give a function or global variable the exact assembler name `label` in the
+/// current translation unit. It gets no platform prefix.
+pub(crate) fn set_asm_label(name: String, label: String) {
+    ASM_LABELS.with_borrow_mut(|labels| labels.insert(name, label));
+}
+
+/// Moves the labels out, to handle one translation unit at a time.
+pub(crate) fn take_asm_labels() -> BTreeMap<String, String> {
+    ASM_LABELS.take()
+}
+
+pub(crate) fn asm_label(name: &str) -> Option<String> {
+    ASM_LABELS.with_borrow(|labels| labels.get(name).cloned())
+}
+
+pub(crate) fn layout_target() -> Target {
+    LAYOUT_TARGET.get()
 }
 
 pub(crate) fn pointer_size() -> usize {
-    if ILP32.get() {
+    if layout_target().arch.is_ilp32() {
         4
     } else {
         8
     }
+}
+
+/// The largest alignment a vector type has by itself.
+pub(crate) fn max_vector_alignment() -> usize {
+    MAX_VECTOR_ALIGNMENT.get()
+}
+
+pub(crate) fn set_max_vector_alignment(alignment: usize) {
+    MAX_VECTOR_ALIGNMENT.set(alignment);
 }
 
 impl Target {
@@ -69,16 +103,26 @@ impl Target {
         unsigned_char: Option<bool>,
         f: impl FnOnce() -> T,
     ) -> T {
-        struct Restore(bool, Option<bool>);
+        struct Restore(Target, Option<bool>, BTreeMap<String, String>, usize);
         impl Drop for Restore {
             fn drop(&mut self) {
-                ILP32.set(self.0);
+                LAYOUT_TARGET.set(self.0);
                 UNSIGNED_CHAR.set(self.1);
+                ASM_LABELS.set(std::mem::take(&mut self.2));
+                MAX_VECTOR_ALIGNMENT.set(self.3);
             }
         }
         let _restore = Restore(
-            ILP32.replace(self.arch.is_ilp32()),
+            LAYOUT_TARGET.replace(*self),
             UNSIGNED_CHAR.replace(unsigned_char),
+            ASM_LABELS.take(),
+            MAX_VECTOR_ALIGNMENT.replace(
+                if self.arch == Arch::AArch64 || self.os != TargetOs::Linux {
+                    16
+                } else {
+                    usize::MAX
+                },
+            ),
         );
         f()
     }
@@ -165,6 +209,13 @@ impl Target {
     }
 
     pub fn show_symbol(&self, name: &str) -> String {
+        if let Some(label) = asm_label(name) {
+            return if label.chars().all(is_assembly_label_char) {
+                label
+            } else {
+                format!("\"{label}\"")
+            };
+        }
         let name = mangle_assembly_label(name);
         match self.os {
             TargetOs::MacOs => format!("_{}", name),

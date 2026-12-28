@@ -7,6 +7,7 @@ mod bits;
 mod specialize;
 pub(crate) use specialize::{needs_asm_constant, specialize_inline};
 mod constant_folding;
+pub(crate) mod control;
 mod cse;
 mod inline;
 pub(crate) mod instr_utils;
@@ -14,9 +15,11 @@ mod ipcp;
 mod licm;
 mod ranges;
 pub(crate) mod source;
+mod sroa;
 mod ssa;
 mod unreachable;
-pub(crate) mod vectorize;
+mod vector_objects;
+pub mod vectorize;
 use self::constant_folding::constant_folding;
 use self::cse::{common_subexpression_elimination, cse_copy_from_offset};
 use self::inline::inline_functions;
@@ -98,14 +101,95 @@ impl OptimizationFlags {
     }
 }
 
+/// Longest private function simplified before deciding whether to inline it.
+const MAX_SIMPLIFIED_BEFORE_INLINING: usize = 96;
+
 pub fn optimize_program(program: &mut TackyProgram, flags: &OptimizationFlags) {
-    optimize_with_linkage(program, flags, false, &Default::default(), None);
+    optimize_with_linkage(program, flags, false, false, &Default::default(), None);
 }
 
+fn referenced_labels(program: &TackyProgram) -> HashSet<String> {
+    let mut external_labels = HashSet::new();
+    for top in &program.top_level {
+        let inits: &[StaticInit] = match top {
+            TackyTopLevel::StaticVar(var) => &var.init_values,
+            TackyTopLevel::StaticConstant(constant) => std::slice::from_ref(&constant.init),
+            _ => continue,
+        };
+        for init in inits {
+            match init {
+                StaticInit::PointerInit(label) | StaticInit::PointerInitOffset(label, _) => {
+                    external_labels.insert(label.clone());
+                }
+                StaticInit::LabelDiffInit(left, right, _) => {
+                    external_labels.insert(left.clone());
+                    external_labels.insert(right.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    if !external_labels.is_empty() {
+        let referenced_labels: HashSet<String> = program
+            .top_level
+            .iter()
+            .filter_map(|top| match top {
+                TackyTopLevel::Function(func) => Some(&func.body),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|instr| match instr {
+                TackyInstr::Label(label) if external_labels.contains(label) => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        external_labels = referenced_labels;
+    }
+    external_labels
+}
+
+/// A call in an unreachable block still creates a relocation, even at -O0.
+/// Resolve literal branches and short-circuit results for linkage, without
+/// folding ordinary computations or propagating user variables.
+pub(crate) fn discard_dead_calls(program: &mut TackyProgram) -> bool {
+    use TackyInstr::*;
+    let external = &referenced_labels(program);
+    let mut changed = false;
+    for top in &mut program.top_level {
+        let TackyTopLevel::Function(f) = top else {
+            continue;
+        };
+        if !f.body.iter().any(|i| {
+            matches!(
+                i,
+                FunCall {
+                    indirect: false,
+                    ..
+                }
+            )
+        }) {
+            continue;
+        }
+        while unreachable::resolve_literal_branches(&mut f.body) {
+            changed = true;
+            let (body, removed) =
+                unreachable_code_elimination(std::mem::take(&mut f.body), external);
+            f.body = body;
+            if !removed {
+                break;
+            }
+        }
+    }
+    changed
+}
+
+/// `inline_public` says that calls to public functions reach the definitions
+/// in `program`.
 pub(crate) fn optimize_with_linkage(
     program: &mut TackyProgram,
     flags: &OptimizationFlags,
     freestanding: bool,
+    inline_public: bool,
     owners: &std::collections::HashMap<String, String>,
     constant_arrays: Option<&HashSet<String>>,
 ) {
@@ -120,51 +204,52 @@ pub(crate) fn optimize_with_linkage(
             static_var_names.insert(sv.name.clone());
         }
     }
+    if flags.eliminate_unreachable_code && flags.fold_constants && flags.propagate_copies {
+        let mut temporaries = Vec::new();
+        for top in &mut program.top_level {
+            if let TackyTopLevel::Function(func) = top {
+                temporaries.extend(control::eliminate_tail_recursion(
+                    func,
+                    &program.symbol_types,
+                    &static_var_names,
+                ));
+            }
+        }
+        program.symbol_types.extend(temporaries);
+    }
+    if flags.propagate_copies && flags.eliminate_dead_stores {
+        vector_objects::promote(program, &static_var_names);
+    }
+    let external_labels = if flags.eliminate_unreachable_code {
+        referenced_labels(program)
+    } else {
+        HashSet::new()
+    };
     if flags.inline_functions {
-        inline_functions(program, &static_var_names);
+        // The size limit is about what a body does, not how it was generated.
+        for top in &mut program.top_level {
+            if let TackyTopLevel::Function(func) = top {
+                if (inline_public || !func.global)
+                    && (17..=MAX_SIMPLIFIED_BEFORE_INLINING).contains(&func.body.len())
+                {
+                    optimize_function(
+                        func,
+                        flags,
+                        &program.symbol_types,
+                        &static_var_names,
+                        &external_labels,
+                    );
+                }
+            }
+        }
+        inline_functions(program, &static_var_names, inline_public);
     }
     if flags.interprocedural_constant_propagation {
         interprocedural_constant_propagation(program);
     }
-    let mut external_labels = HashSet::new();
-    if flags.eliminate_unreachable_code {
-        for top in &program.top_level {
-            let inits: &[StaticInit] = match top {
-                TackyTopLevel::StaticVar(var) => &var.init_values,
-                TackyTopLevel::StaticConstant(constant) => std::slice::from_ref(&constant.init),
-                _ => continue,
-            };
-            for init in inits {
-                match init {
-                    StaticInit::PointerInit(label) | StaticInit::PointerInitOffset(label, _) => {
-                        external_labels.insert(label.clone());
-                    }
-                    StaticInit::LabelDiffInit(left, right, _) => {
-                        external_labels.insert(left.clone());
-                        external_labels.insert(right.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !external_labels.is_empty() {
-            let referenced_labels: HashSet<String> = program
-                .top_level
-                .iter()
-                .filter_map(|top| match top {
-                    TackyTopLevel::Function(func) => Some(&func.body),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|instr| match instr {
-                    TackyInstr::Label(label) if external_labels.contains(label) => {
-                        Some(label.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            external_labels = referenced_labels;
-        }
+    let split_aggregates = flags.propagate_copies && flags.eliminate_dead_stores;
+    if split_aggregates {
+        sroa::replace_aggregates(program, &static_var_names);
     }
     let types = &program.symbol_types;
     for top in &mut program.top_level {
@@ -178,6 +263,25 @@ pub(crate) fn optimize_with_linkage(
             }
         }
     }
+
+    // Members reached through a known address are now direct accesses.
+    if split_aggregates {
+        let changed = sroa::replace_aggregates(program, &static_var_names);
+        for top in &mut program.top_level {
+            if let TackyTopLevel::Function(func) = top {
+                if changed.contains(&func.name) {
+                    optimize_function(
+                        func,
+                        flags,
+                        &program.symbol_types,
+                        &static_var_names,
+                        &external_labels,
+                    );
+                }
+            }
+        }
+    }
+    let types = &program.symbol_types;
 
     // Local folding can turn a feature query into a single return. Revisit
     // just its callers, including chains of queries made constant in turn.
@@ -287,6 +391,13 @@ fn optimize_function(
     let static_vars = referenced_static_vars(&func.body, static_var_names);
 
     run_post_transform_cleanup(func, flags, types, external_labels);
+    if flags.fold_constants && flags.eliminate_unreachable_code {
+        let mut changed = external_labels.is_empty() && control::thread_constant_branches(func);
+        changed |= control::invert_negated_branches(func, types);
+        if changed {
+            run_post_transform_cleanup(func, flags, types, external_labels);
+        }
+    }
 
     if flags.propagate_copies && !func.body.is_empty() {
         let aliased_vars = function_aliased_vars(func, &static_vars);

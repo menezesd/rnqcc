@@ -225,6 +225,7 @@ impl Parser {
             let member_attrs = self.consume_member_attributes()?;
             let spec_start = self.pos;
             let base_type = self.parse_type()?;
+            let typedef_alignment = self.take_typedef_alignment();
             let type_attrs = self.consume_member_attributes()?;
             let member_attrs = Self::merge_member_attributes(member_attrs, type_attrs);
             let base_struct_tag = if base_type == CType::Struct {
@@ -292,6 +293,12 @@ impl Parser {
                 member_full_type =
                     Self::apply_declarator_mode(member_full_type, member_attrs.mode.as_deref());
                 let member_type = member_full_type.to_ctype();
+                let type_alignment = typedef_alignment.filter(|_| {
+                    Self::keeps_typedef_alignment(
+                        &member_full_type,
+                        base_typedef_full_type.as_ref(),
+                    )
+                });
                 // An aligned array member affects the enclosing layout only.
                 // The element type retains its original alignment and stride.
                 members.push(MemberDeclaration {
@@ -301,6 +308,7 @@ impl Parser {
                     bit_width,
                     flexible_array,
                     alignment: member_attrs.alignment,
+                    type_alignment,
                     packed: member_attrs.packed,
                 });
                 if self.eat(&Token::Comma) {
@@ -583,6 +591,11 @@ impl Parser {
         sc = self.consume_post_type_storage_class(sc)?;
         let spec_inline = std::mem::take(&mut self.pending_inline);
         let decl_alignment = self.pending_alignment.take();
+        let inherited_alignment = self
+            .typedef_alignment
+            .take()
+            .map(|(_, alignment)| alignment);
+        let own_alignment = decl_alignment.filter(|_| decl_alignment != inherited_alignment);
         if self.last_type_was_enum {
             // Availability annotations may follow a standalone enum body.
             // Leave attributes on declarations with a declarator for the
@@ -688,7 +701,14 @@ impl Parser {
                     full_type: full_type.clone(),
                     struct_tag: saved_struct_tag.clone(),
                     is_enum: self.last_type_was_enum,
-                    alignment: first_alignment,
+                    alignment: if Self::keeps_typedef_alignment(&full_type, td_ft.as_ref()) {
+                        first_alignment
+                    } else {
+                        [own_alignment, pre_attrs.alignment, post_attrs.alignment]
+                            .into_iter()
+                            .flatten()
+                            .max()
+                    },
                 },
             )?;
             while self.eat(&Token::Comma) {
@@ -792,8 +812,7 @@ impl Parser {
                                 Self::function_full_type(full_type2.clone(), &func_info2),
                             )?;
                             if let Some(alignment) = first_alignment {
-                                self.function_alignments
-                                    .insert(name2.clone(), alignment.get());
+                                self.remember_function_alignment(&name2, alignment.get());
                             }
                             extra.push(Declaration::FunDecl(FunctionDeclaration {
                                 name: name2,
@@ -843,8 +862,7 @@ impl Parser {
                 None
             };
             if let Some(alignment) = first_alignment {
-                self.function_alignments
-                    .insert(name.clone(), alignment.get());
+                self.remember_function_alignment(&name, alignment.get());
             }
             if let Some(target) = self.pending_alias.take() {
                 if body.is_some() {
@@ -1043,8 +1061,7 @@ impl Parser {
                 None
             };
             if let Some(alignment) = first_alignment {
-                self.function_alignments
-                    .insert(name.clone(), alignment.get());
+                self.remember_function_alignment(&name, alignment.get());
             }
             return Ok(Declaration::FunDecl(FunctionDeclaration {
                 name,
@@ -1956,6 +1973,11 @@ impl Parser {
             let spec_no_instrument = std::mem::take(&mut self.pending_no_instrument_function);
             let spec_inline = std::mem::take(&mut self.pending_inline);
             let decl_alignment = self.pending_alignment.take();
+            let inherited_alignment = self
+                .typedef_alignment
+                .take()
+                .map(|(_, alignment)| alignment);
+            let own_alignment = decl_alignment.filter(|_| decl_alignment != inherited_alignment);
             let saved_struct_tag = if base_type == CType::Struct {
                 self.last_struct_tag.clone()
             } else {
@@ -2038,7 +2060,14 @@ impl Parser {
                         full_type: full_type.clone(),
                         struct_tag: saved_struct_tag.clone(),
                         is_enum: self.last_type_was_enum,
-                        alignment: decl_alignment,
+                        alignment: if Self::keeps_typedef_alignment(&full_type, td_ft.as_ref()) {
+                            decl_alignment
+                        } else {
+                            [own_alignment, pre_attrs.alignment, post_attrs.alignment]
+                                .into_iter()
+                                .flatten()
+                                .max()
+                        },
                     },
                 )?;
                 while self.eat(&Token::Comma) {
@@ -2916,7 +2945,14 @@ impl Parser {
         match self.peek().cloned() {
             Some(Token::Plus) => {
                 self.advance()?;
-                self.parse_unary()
+                let operand = self.parse_unary()?;
+                // Unary + performs integer promotion even inside sizeof.
+                if matches!(self.typeof_expression(&operand), Ok(FullType::Scalar(t)) if t.is_small_integer())
+                {
+                    Ok(Exp::Cast(CType::Int, None, Box::new(operand)))
+                } else {
+                    Ok(operand)
+                }
             }
             Some(Token::Minus) => {
                 self.advance()?;
@@ -3018,14 +3054,20 @@ impl Parser {
                     && self.is_type_keyword(&self.tokens[self.pos + 1])
                 {
                     self.advance()?;
-                    let (full_type, _) = self.parse_expression_type_name()?;
+                    let enclosing = std::mem::take(&mut self.pending_pre_block_items);
+                    let parsed = self.parse_aligned_type_name();
+                    self.pending_pre_block_items = enclosing;
+                    let (full_type, alignment) = parsed?;
                     self.expect_token(Token::CloseParen)?;
-                    Ok(Exp::AlignOfType(full_type))
+                    Ok(match alignment {
+                        Some(alignment) => Exp::ULongConstant(alignment.get() as i64),
+                        None => Exp::AlignOfType(full_type),
+                    })
                 } else {
                     let operand = self.parse_unary()?;
                     if let Exp::Var(name) = &operand {
-                        if let Some(alignment) = self.function_alignments.get(name) {
-                            let alignment = i64::try_from(*alignment).map_err(|_| {
+                        if let Some(alignment) = self.declared_alignment(name) {
+                            let alignment = i64::try_from(alignment).map_err(|_| {
                                 self.format_error("function alignment exceeds i64 range")
                             })?;
                             return Ok(Exp::Constant(alignment));
@@ -3125,20 +3167,13 @@ impl Parser {
     }
 
     pub(super) fn generic_types_match(control: &FullType, association: &FullType) -> bool {
-        let control = Self::generic_decay_type(control);
-        let association = Self::generic_decay_type(association);
+        let control = control.decay();
+        let association = association.decay();
         control == association
             || matches!(
                 (&control, &association),
                 (FullType::Scalar(left), FullType::Scalar(right)) if left == right
             )
-    }
-
-    pub(super) fn generic_decay_type(full_type: &FullType) -> FullType {
-        match full_type {
-            FullType::Function { .. } => FullType::Pointer(Box::new(full_type.clone())),
-            _ => full_type.decay(),
-        }
     }
 
     pub(super) fn parse_generic_selection(&mut self) -> ParseResult<Exp> {
@@ -3179,6 +3214,19 @@ impl Parser {
         selected
             .or(default)
             .ok_or_else(|| self.format_error("no matching generic association"))
+    }
+
+    fn floating_constant(&self, literal: Token) -> ParseResult<Exp> {
+        Ok(match literal {
+            Token::FloatLiteral(value) => {
+                Exp::Cast(CType::Float, None, Box::new(Exp::DoubleConstant(value)))
+            }
+            Token::LongDoubleLiteral(spelling) => {
+                Exp::LongDoubleConstant(LongDouble::parse(&spelling, self.target)?)
+            }
+            Token::DoubleLiteral(value) => Exp::DoubleConstant(value),
+            _ => return Err("expected a floating constant".to_string()),
+        })
     }
 
     pub(super) fn parse_primary(&mut self) -> ParseResult<Exp> {
@@ -3265,9 +3313,11 @@ impl Parser {
                 self.advance()?;
                 Ok(Exp::ImaginaryIntConstant(val))
             }
-            Some(Token::ImaginaryDoubleLiteral(val)) => {
+            Some(Token::ImaginaryLiteral(literal)) => {
                 self.advance()?;
-                Ok(Exp::ImaginaryDoubleConstant(val))
+                Ok(Exp::ImaginaryConstant(Box::new(
+                    self.floating_constant(*literal)?,
+                )))
             }
             Some(
                 token @ (Token::CharLiteral(_)
@@ -3504,7 +3554,7 @@ impl Parser {
                                 self.format_error("__builtin_constant_p requires an argument")
                             );
                         };
-                        let is_constant = self.eval_integer_constant_exp_with_layout(arg).is_some()
+                        let is_constant = self.builtin_known_integer(arg).is_some()
                             || matches!(
                                 arg,
                                 Exp::DoubleConstant(_)
@@ -3939,6 +3989,8 @@ impl Parser {
                     }
                     if self.lookup_value_type(&name).is_some() || name.starts_with("__builtin_") {
                         Ok(Exp::FunctionCall(name, args))
+                    } else if !self.options.no_builtin && memory_builtin(&name).is_some() {
+                        Ok(Exp::FunctionCall(format!("__builtin_{name}"), args))
                     } else {
                         Ok(Exp::ImplicitFunctionCall(name, args))
                     }
@@ -4014,7 +4066,9 @@ impl Parser {
                 Exp::LongDoubleConstant(LongDouble::parse(&val, self.target)?)
             }
             Token::ImaginaryIntLiteral(val) => Exp::ImaginaryIntConstant(val),
-            Token::ImaginaryDoubleLiteral(val) => Exp::ImaginaryDoubleConstant(val),
+            Token::ImaginaryLiteral(literal) => {
+                Exp::ImaginaryConstant(Box::new(self.floating_constant(*literal)?))
+            }
             token @ (Token::CharLiteral(_)
             | Token::HighByteCharLiteral(_)
             | Token::WideCharLiteral(_)

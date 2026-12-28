@@ -101,7 +101,15 @@ pub(super) fn finish_frame(
     if !matches!(code.next(), Some(I::AllocateStack(n)) if n == i64::from(original)) {
         return Err("missing fixed AArch64 prologue".into());
     }
-    if link && !matches!(code.next(), Some(I::AArch64SaveLink(_))) {
+    if link
+        && !matches!(
+            code.next(),
+            Some(I::AArch64SaveLink {
+                frame_pointer: false,
+                ..
+            })
+        )
+    {
         return Err("missing AArch64 link register save".into());
     }
     let offset = |index: usize| locals + index as i32 * 8;
@@ -121,7 +129,10 @@ pub(super) fn finish_frame(
         result.push(I::Mov(ty, reg, slot));
     }
     if link {
-        result.push(I::AArch64SaveLink(offset(count)));
+        result.push(I::AArch64SaveLink {
+            offset: offset(count),
+            frame_pointer: false,
+        });
     }
     for instruction in code {
         if matches!(instruction, I::Ret) {

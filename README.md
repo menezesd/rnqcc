@@ -4,6 +4,8 @@ A not-quite-C compiler targeting x86-64 and AArch64 assembly.
 
 See the [compatibility roadmap](docs/roadmap.md) for the ARM64 Linux,
 musl and BusyBox build, the QEMU shell, and experimental direct ELF output.
+The [libc-test instructions](docs/roadmap.md#static-and-shared-libc-test)
+cover static and shared musl programs and comparison with Clang.
 
 ## Targets
 
@@ -43,15 +45,16 @@ sources with existing `.o`, `.a`, `.so`, and `.dylib` artifacts.
 
 Known simplifications:
 
-- `long double` arithmetic is lowered for the target ABI but still uses `f64`
-  literal/static-initializer values internally today. `_Float*` names are accepted
-  as compatibility aliases over the existing `float`/`double` representation.
+- `long double` constants use the target precision. The separate `_Float*`
+  names are compatibility aliases. See the [C subset](docs/c-subset.md)
+  for the supported floating-point and variadic calling conventions.
 - The external C driver handles preprocessing, assembly, and linking.
 - Direct calls to variadic prototypes and indirect calls through variadic
   function pointers are supported.
-- AArch64 code generation allocates 32/64-bit integer and pointer values to the
-  caller-saved registers x0-x6 (values live across calls, floating-point values,
-  and byte/halfword values stay in stack slots). Set
+- AArch64 code generation allocates integer, pointer, `float` and `double`
+  values to registers. With optimization, values live across calls can use the
+  callee-saved registers x19-x28 and d8-d15. 128-bit values, `long double` and
+  aggregates that cannot be split into members stay in stack slots. Set
   `RNQCC_AARCH64_REGALLOC=0` to keep every value in memory, or `temps` to
   allocate compiler temporaries only.
 
@@ -155,17 +158,20 @@ drifting.
 
 ### Native code generation benchmark
 
-Build with `cargo build --release`, then run the same integer loop with rnqcc
-(default and `--optimize`), Clang and GCC (`-O0`, `-O1`, `-O2`).
+Build with `cargo build --release --locked`. The first command times the
+original integer loop. The second uses a common driver to compare four
+workloads, including a scalar rnqcc build with vectorization disabled.
 
 ```sh
 python3 scripts/codegen_bench.py --repeat 5 --rounds 25000
+python3 scripts/codegen_bench.py --suite --scalar --repeat 5 --rounds 25000 --json target/suite.json
 ```
 
 Use `--gcc PATH` to select GNU GCC and `--baseline PATH` to include an older
 rnqcc binary. The script checks output against Clang and reports median build
 and execution times (wall and CPU, including startup), executable size, and static
-assembly counts for `kernel`. The frame estimate counts explicit stack
-subtractions only. Run on an idle machine for timing comparisons.
+assembly counts for each measured function. Frame estimates include explicit
+stack subtractions, pre-indexed Arm stack stores and x86-64 pushes.
+Run on an idle machine for timing comparisons.
 
 See the [sample measurements and project checks](docs/codegen-checks.md) for build options and limitations.

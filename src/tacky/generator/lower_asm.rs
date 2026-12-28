@@ -142,6 +142,73 @@ fn goto_template(
     Ok(result)
 }
 
+/// Whether the operands and clobbers describe everything the template changes,
+/// so that other values may stay in registers across it. Calls and accesses to
+/// the frame keep the conservative treatment of a call, and so do statements
+/// that need registers the compiler has to save around them.
+fn has_complete_effects(template: &str, clobbers: &[String], operands: &[TackyAsmOperand]) -> bool {
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let touches_frame = |name: &str| {
+        matches!(
+            name.trim_start_matches('%').to_ascii_lowercase().as_str(),
+            "call"
+                | "callq"
+                | "lcall"
+                | "ret"
+                | "retq"
+                | "push"
+                | "pushq"
+                | "pushf"
+                | "pushfq"
+                | "pop"
+                | "popq"
+                | "popf"
+                | "popfq"
+                | "bl"
+                | "blr"
+                | "br"
+                | "eret"
+                | "leave"
+                | "sp"
+                | "wsp"
+                | "fp"
+                | "lr"
+                | "x29"
+                | "x30"
+                | "w29"
+                | "w30"
+                | "rsp"
+                | "esp"
+                | "rbp"
+                | "ebp"
+                | "rbx"
+                | "ebx"
+        ) || name.starts_with("blra")
+    };
+    // Registers named here have to be preserved for the caller.
+    let saved = |name: &str| {
+        let name = name.trim().trim_start_matches('%');
+        let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let number = digits.trim_end_matches(['d', 'w', 'b']).parse::<u32>();
+        touches_frame(name)
+            || matches!(name, "bx" | "bl" | "bh" | "bp")
+            || match (name.chars().next(), number) {
+                (Some('r'), Ok(n)) => n >= 12,
+                (Some('x' | 'w'), Ok(n)) if !name.starts_with("xmm") => n >= 19,
+                (Some('v' | 'q' | 'd'), Ok(n)) => (8..16).contains(&n),
+                _ => false,
+            }
+    };
+    operands.len() + clobbers.len() <= 10
+        && !operands.iter().any(|operand| match operand.kind {
+            TackyAsmOperandKind::StackPointer | TackyAsmOperandKind::Symbol(_) => true,
+            TackyAsmOperandKind::Reg { specific } => specific == Some('b'),
+            _ => false,
+        })
+        && !template.split(word).any(touches_frame)
+        && !clobbers.iter().any(|name| saved(name))
+}
+
 impl TackyGen {
     // A general register holds the object representation of a small struct
     // or union. Use exactly the object's width, including for an unaligned
@@ -303,7 +370,9 @@ impl TackyGen {
                         && ft.is_vector()
                         && !ft.is_complex()
                         && matches!(ft.byte_size_with(&self.struct_defs), 8 | 16);
-                    let repr = self.asm_register_storage(&ft, kind);
+                    let repr = self
+                        .asm_vector_register(&ft, kind)?
+                        .or_else(|| self.asm_register_storage(&ft, kind));
                     if !(ft.is_scalar() || ft.is_pointer() || vector || repr.is_some()) {
                         return Err("asm output operand must have scalar type".to_string());
                     }
@@ -387,7 +456,12 @@ impl TackyGen {
                     };
                     let kind = output.kind;
                     let ft = self.typeof_exp(&input.expr);
-                    let val = self.asm_register_input(input.expr, &ft, kind)?;
+                    let val = if self.asm_vector_register(&ft, kind)?.is_some() {
+                        let (value, _) = self.emit_exp(input.expr)?;
+                        self.read_vector(&value)?
+                    } else {
+                        self.asm_register_input(input.expr, &ft, kind)?
+                    };
                     TackyAsmOperand {
                         name: input.name,
                         kind,
@@ -434,11 +508,13 @@ impl TackyGen {
                 class => {
                     let kind = match class {
                         ConstraintClass::Fp => TackyAsmOperandKind::Fp,
-                        // A "p" input supplies the effective address itself.
-                        // Unlike "m", it is already a pointer, so no lvalue
-                        // address calculation is needed before formatting it.
+                        // A "p" input supplies an address, so a register
+                        // normally holds the pointer itself. Kernel per-CPU
+                        // templates use the memory spelling of that address.
                         ConstraintClass::Reg(None)
-                            if arch == Arch::X86_64 && input.constraint == "p" =>
+                            if arch == Arch::X86_64
+                                && self.kernel_code_model
+                                && input.constraint == "p" =>
                         {
                             TackyAsmOperandKind::Mem
                         }
@@ -456,6 +532,18 @@ impl TackyGen {
                         && ft.is_vector()
                         && !ft.is_complex()
                         && matches!(ft.byte_size_with(&self.struct_defs), 8 | 16);
+                    if self.asm_vector_register(&ft, kind)?.is_some() {
+                        let (value, _) = self.emit_exp(input.expr)?;
+                        let val = self.read_vector(&value)?;
+                        operands.push(TackyAsmOperand {
+                            name: input.name,
+                            kind,
+                            val,
+                            tied_to: None,
+                            early_clobber: false,
+                        });
+                        continue;
+                    }
                     if !(ft.is_scalar()
                         || ft.is_pointer()
                         || vector
@@ -497,8 +585,10 @@ impl TackyGen {
             num_outputs += 1;
             Some(dst)
         };
+        let precise_clobbers =
+            !asm.basic && has_complete_effects(&template, &asm.clobbers, &operands);
         self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
-            precise_clobbers: false,
+            precise_clobbers,
             template,
             operands,
             num_outputs,
@@ -532,6 +622,24 @@ impl TackyGen {
             }
         }
         Ok(())
+    }
+
+    /// The register type of a vector operand on x86-64.
+    fn asm_vector_register(
+        &mut self,
+        ft: &FullType,
+        kind: TackyAsmOperandKind,
+    ) -> TackyResult<Option<CType>> {
+        if self.target.arch != Arch::X86_64 || kind != TackyAsmOperandKind::Fp {
+            return Ok(None);
+        }
+        if ft.to_ctype() == CType::LongDouble {
+            return Err("an asm SSE operand cannot hold a long double".to_string());
+        }
+        if ft.is_vector() && ft.byte_size_with(&self.struct_defs) == 32 {
+            self.wide_registers = self.registers;
+        }
+        Ok(self.vector_register(ft))
     }
 
     /// Address of an asm memory operand (or of a non-variable output). A

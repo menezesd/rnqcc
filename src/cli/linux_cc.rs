@@ -478,6 +478,8 @@ pub(super) fn run(args: Vec<OsString>, target: &str) -> Result<(), String> {
         }
     }
     for (on, off) in [
+        ("-fomit-frame-pointer", "-fno-omit-frame-pointer"),
+        ("-foptimize-sibling-calls", "-fno-optimize-sibling-calls"),
         ("-funwind-tables", "-fno-unwind-tables"),
         ("-fschedule-insns2", "-fno-schedule-insns2"),
         (

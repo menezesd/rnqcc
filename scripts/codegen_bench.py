@@ -38,17 +38,19 @@ def measure(cmd, repeat):
 
 def metrics(source, name="kernel"):
     """Static assembly counts. SP adjustments include paired pre-index stores."""
-    match = re.search(rf"^_?{name}:.*$", source, flags=re.M)
+    match = re.search(rf"^_?{name}:.*$", source, flags=re.MULTILINE)
     if not match:
         raise ValueError(f"function {name} missing from assembly")
     lines = re.split(r"^\s*\.(?:cfi_endproc|size|globl|global|section|text)\b|^_?main:",
-                     source[match.end():], flags=re.M)[0]
+                     source[match.end():], flags=re.MULTILINE)[0]
     insns = [s for s in lines.splitlines() if re.match(r"^\s+[a-zA-Z]", s)]
     stack = [s for s in insns if re.search(
         r"\[(?:sp|x29)\b|\(%[er](?:sp|bp)\)|\b(?:pushq|popq)\b", s)]
-    frame = sum(map(int, re.findall(
-        r"(?:sub\s+sp,\s*sp,\s*#|subq\s+\$)([0-9]+)", lines)))
-    frame += sum(map(int, re.findall(r"\[sp,\s*#-([0-9]+)\]!", lines)))
+    # GCC can omit the optional '#' on AArch64. On x86 only count a
+    # subtraction from the stack pointer, not arithmetic on other registers.
+    frame = sum(map(int, re.findall(r"\bsub\s+sp,\s*sp,\s*#?(\d+)", lines)))
+    frame += sum(map(int, re.findall(r"\[sp,\s*#?-(\d+)\]!", lines)))
+    frame += sum(map(int, re.findall(r"\bsubq\s+\$(\d+),\s*%rsp\b", lines)))
     frame += 8 * len(re.findall(r"\bpushq\b", lines))
     return len(insns), len(stack), frame
 
@@ -95,11 +97,13 @@ def compare(args, tmp):
                 raise SystemExit(f"checksum mismatch for {name} {cmd[1:]} {work}: "
                                  f"{result!r} vs {reference[work]!r}")
             insns, refs, stack = metrics(assembly, work)
-            yield dict(workload=work, compiler=name, flags=",".join(cmd[1:]),
-                       compile_ms=elapsed[0], compile_cpu_ms=elapsed[1],
-                       run_ms=runtime[0], run_cpu_ms=runtime[1], bytes=exe.stat().st_size,
-                       instructions=insns, stack_refs=refs, stack_allocated=stack,
-                       checksum=result.decode().strip())
+            yield {
+                "workload": work, "compiler": name, "flags": ",".join(cmd[1:]),
+                "compile_ms": elapsed[0], "compile_cpu_ms": elapsed[1],
+                "run_ms": runtime[0], "run_cpu_ms": runtime[1], "bytes": exe.stat().st_size,
+                "instructions": insns, "stack_refs": refs, "stack_allocated": stack,
+                "checksum": result.decode().strip(),
+            }
 
 
 def main():
@@ -129,8 +133,8 @@ def main():
             print(*row.values(), flush=True)
             rows.append(row)
     if args.json:
-        report = dict(system=platform.platform(), architecture=platform.machine(),
-                      rounds=args.rounds, repeat=args.repeat, suite=args.suite, rows=rows)
+        report = {"system": platform.platform(), "architecture": platform.machine(),
+                  "rounds": args.rounds, "repeat": args.repeat, "suite": args.suite, "rows": rows}
         args.json.write_text(json.dumps(report, indent=2) + "\n")
 
 

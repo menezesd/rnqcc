@@ -3,6 +3,10 @@
 
 This intentionally avoids external fuzzing tools. It generates small valid C
 programs from a seed and invokes the rnqcc CLI through its public stages.
+
+The programs must not have undefined behavior, or a difference between two
+compilers would mean nothing. Arithmetic is therefore unsigned, and signed
+operands appear only in comparisons, which cannot overflow.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ except ModuleNotFoundError as err:
     from scripts.smoke_utils import env_timeout, is_positive_finite, run_with_timeout
 
 
+COMPARISONS = ("<", "<=", ">", ">=", "==", "!=")
 STAGES = ("lex", "parse", "validate", "tacky", "codegen")
 
 
@@ -35,15 +40,18 @@ class ProgramGenerator:
         self.rng = random.Random((seed << 32) ^ case)
 
     def const(self) -> str:
-        return str(self.rng.randint(-20, 20))
+        value = self.rng.randint(-20, 20)
+        return f"(-{-value}u)" if value < 0 else f"{value}u"
 
     def expr(self, vars: list[str], depth: int) -> str:
         if depth <= 0 or self.rng.random() < 0.35:
             return self.rng.choice(vars + [self.const()])
 
-        op = self.rng.choice(["+", "-", "*", "&", "|", "^", "<", "<=", ">", ">=", "==", "!="])
+        op = self.rng.choice(["+", "-", "*", "&", "|", "^", *COMPARISONS])
         left = self.expr(vars, depth - 1)
         right = self.expr(vars, depth - 1)
+        if op in COMPARISONS and self.rng.random() < 0.5:
+            return f"((int){left} {op} (int){right})"
         return f"({left} {op} {right})"
 
     def assignment(self, vars: list[str], depth: int) -> str:
@@ -53,8 +61,8 @@ class ProgramGenerator:
     def function(self) -> str:
         vars = ["x", "y", "z"]
         lines = [
-            "int helper(int x, int y) {",
-            f"    int z = {self.expr(['x', 'y'], 2)};",
+            "unsigned helper(unsigned x, unsigned y) {",
+            f"    unsigned z = {self.expr(['x', 'y'], 2)};",
         ]
         for _ in range(self.rng.randint(1, 3)):
             lines.append(f"    {self.assignment(vars, 2)}")
@@ -76,22 +84,23 @@ class ProgramGenerator:
         loop_limit = self.rng.randint(1, 5)
         lines = [
             "int main(void) {",
-            f"    int a = {self.const()};",
-            f"    int b = {self.const()};",
-            "    int c = helper(a, b);",
-            "    int i = 0;",
-            f"    while (i < {loop_limit}) {{",
+            f"    unsigned a = {self.const()};",
+            f"    unsigned b = {self.const()};",
+            "    unsigned c = helper(a, b);",
+            "    unsigned i = 0u;",
+            f"    while (i < {loop_limit}u) {{",
             # Keep the loop-control variable monotonic so runtime differential
             # tests cannot accidentally generate an unbounded loop.
             f"        {self.assignment(['a', 'b', 'c'], 2)}",
-            "        i = i + 1;",
+            "        i = i + 1u;",
             "    }",
             f"    if ({self.expr(vars, 2)}) {{",
             f"        {self.assignment(vars, 2)}",
             "    } else {",
             f"        {self.assignment(vars, 2)}",
             "    }",
-            f"    return {self.expr(vars, 3)};",
+            f'    printf("%u %u %u %u %u\\n", a, b, c, i, (unsigned){self.expr(vars, 3)});',
+            "    return 0;",
             "}",
         ]
         return "\n".join(lines)
@@ -100,6 +109,7 @@ class ProgramGenerator:
         return "\n\n".join(
             [
                 f"/* rnqcc fuzz smoke seed={self.seed} case={self.case} */",
+                "int printf(const char *, ...);",
                 self.function(),
                 self.main(),
                 "",
@@ -154,7 +164,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--compare-runtime",
         action="store_true",
-        help="compile each generated case with rnqcc and cc, run both, and compare exit status.",
+        help="compile each generated case with rnqcc and cc, run both, and compare their output.",
     )
     parser.add_argument(
         "--timeout",
@@ -229,10 +239,17 @@ def compare_runtime(
 
     host = run([str(host_exe)], cwd, timeout)
     rnqcc_result = run([str(rnqcc_exe)], cwd, timeout)
-    if host.returncode != rnqcc_result.returncode:
+    if host.returncode != 0:
+        raise RuntimeError(f"reference program failed: cc exited {host.returncode}")
+    if rnqcc_result.returncode != 0:
         raise RuntimeError(
             "runtime mismatch: "
             f"cc exited {host.returncode}, rnqcc exited {rnqcc_result.returncode}"
+        )
+    if host.stdout != rnqcc_result.stdout:
+        raise RuntimeError(
+            "runtime mismatch: "
+            f"cc printed {host.stdout!r}, rnqcc printed {rnqcc_result.stdout!r}"
         )
 
 

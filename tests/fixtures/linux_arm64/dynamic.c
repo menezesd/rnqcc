@@ -1,4 +1,5 @@
 // This binary uses ld-musl and the shared libc built in the same work tree.
+#include <complex.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,5 +23,8 @@ int main(void) {
     char text[64];
     int n = snprintf(text, sizeof(text), "PASS shared musl %ld\n", (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(text)) return 6;
+    long double complex z = cpowl(1.0L + 2.0Li, 2.0L);
+    if (!(fabsl(creall(z) + 3.0L) < 1e-12L && fabsl(cimagl(z) - 4.0L) < 1e-12L))
+        return 7;
     return write(1, text, n) != n;
 }

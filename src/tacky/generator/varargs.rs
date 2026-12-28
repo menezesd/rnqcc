@@ -94,8 +94,8 @@ impl TackyGen {
         let bytes = if indirect {
             8
         } else {
+            // An empty structure occupies no argument slot.
             size.div_ceil(slot)
-                .max(1)
                 .checked_mul(slot)
                 .ok_or("__builtin_va_arg slot overflow")?
         };
@@ -135,7 +135,7 @@ impl TackyGen {
             FullType::Vector { complex: false, .. } if matches!(size, 8 | 16) => vec![Sse],
             FullType::Vector { .. } if size > 16 => vec![Memory],
             _ if ty == CType::LongDouble => vec![Memory],
-            _ if ty.is_floating() => vec![Sse],
+            _ if ty.is_floating() => vec![Sse; size.div_ceil(8)],
             _ => vec![Integer; size.div_ceil(8)],
         };
         let dst = self.fresh_tmp_full(&ft);
@@ -174,7 +174,7 @@ impl TackyGen {
                     scale: 1,
                     dst: slot.clone(),
                 });
-                if ty == CType::Struct {
+                if ty == CType::Struct || ft.is_complex() {
                     let result = self.fresh_tmp(CType::Pointer);
                     self.emit(TackyInstr::GetAddress {
                         src: dst.clone(),
@@ -242,14 +242,19 @@ impl TackyGen {
         let ap = self.va_address(ap)?;
         let ty = ft.to_ctype();
         let size = ft.byte_size_with(&self.struct_defs);
-        let hfa = if let FullType::Struct(tag) = &ft {
-            self.struct_defs
+        let hfa = match &ft {
+            FullType::Struct(tag) => self
+                .struct_defs
                 .get(tag)
-                .and_then(|d| d.hfa_layout_with(&self.struct_defs))
-        } else {
-            None
+                .and_then(|d| d.hfa_layout_with(&self.struct_defs)),
+            // A complex argument is passed like a pair of its real components,
+            // each in its own SIMD register. Short vectors use one register.
+            _ if ft.is_complex() && ty.is_floating() => Some(HfaLayout { elem: ty, count: 2 }),
+            _ => None,
         };
-        let fp = ty.is_floating() || hfa.is_some() || (ft.is_vector() && matches!(size, 8 | 16));
+        let fp = ty.is_floating()
+            || hfa.is_some()
+            || (ft.is_vector() && !ft.is_complex() && matches!(size, 8 | 16));
         let indirect = !fp && size > 16;
         let align = if indirect {
             8

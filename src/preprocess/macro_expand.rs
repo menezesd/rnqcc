@@ -26,6 +26,12 @@ pub trait MacroExpansionHooks {
         Ok(None)
     }
 
+    /// Whether this is the condition of an `#if`, where the operand of
+    /// `defined` is not expanded, not even if a macro produced it.
+    fn is_condition(&self) -> bool {
+        false
+    }
+
     /// Evaluate a feature-probe operator (`__has_attribute(x)`, ...) that
     /// appears outside `#if`; Clang expands these wherever they occur.
     /// Returns the replacement and the index just past the operator's `)`.
@@ -256,6 +262,15 @@ fn expand_macros_inner(
             continue;
         }
         let Some((name, definition)) = macros.get_key_value(name) else {
+            if name == "defined" && hooks.is_condition() {
+                if let Ok(Some(parsed)) =
+                    super::predicate::parse_predicate_operand(&frame.tokens, index)
+                {
+                    out.extend(frame.tokens[index..parsed.next_index].iter().cloned());
+                    frame.pos = parsed.next_index;
+                    continue;
+                }
+            }
             if is_expression_probe_operator(name) {
                 if let Some((replacement, next)) =
                     hooks.expand_probe_operator(&frame.tokens, index)?

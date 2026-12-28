@@ -10,18 +10,6 @@ impl TackyGen {
             .ok_or_else(|| format!("{context} offset overflows"))
     }
 
-    fn checked_indexed_offset(
-        base: i64,
-        index: usize,
-        element_size: usize,
-        context: &str,
-    ) -> TackyResult<i64> {
-        let delta = index
-            .checked_mul(element_size)
-            .ok_or_else(|| format!("{context} offset is too large"))?;
-        Self::checked_offset(base, delta, context)
-    }
-
     fn checked_usize_indexed_offset(
         base: usize,
         index: usize,
@@ -33,675 +21,6 @@ impl TackyGen {
             .ok_or_else(|| format!("{context} offset is too large"))?;
         base.checked_add(delta)
             .ok_or_else(|| format!("{context} offset overflows"))
-    }
-
-    /// Flatten array initializer and emit CopyToOffset for each scalar value.
-    /// `base_offset` is the byte offset from the start of the array.
-    /// `elem_sizes`: byte size of each sub-array level.
-    /// For `int[4][2][6]`: elem_sizes = [48, 24, 4] (size of [2][6], [6], int)
-    pub(super) fn emit_initializer_list_at(
-        &mut self,
-        arr_name: &str,
-        target_ft: &FullType,
-        elems: &[Exp],
-        index: &mut usize,
-        base_offset: i64,
-    ) -> TackyResult<()> {
-        if *index >= elems.len() {
-            return Ok(());
-        }
-
-        match target_ft {
-            FullType::Array { elem, size } => {
-                self.reject_flexible_array_struct_array_initializer(target_ft)?;
-                if *index < elems.len()
-                    && matches!(elems[*index], Exp::StringLiteral(_))
-                    && Self::is_one_dimensional_char_array(target_ft)
-                {
-                    self.emit_initializer_value_at(
-                        arr_name,
-                        target_ft,
-                        &elems[*index],
-                        base_offset,
-                    )?;
-                    *index += 1;
-                    return Ok(());
-                }
-                while *index < elems.len() && matches!(elems[*index], Exp::DesignatedInit(_, _)) {
-                    self.emit_initializer_value_at(
-                        arr_name,
-                        target_ft,
-                        &elems[*index],
-                        base_offset,
-                    )?;
-                    *index += 1;
-                }
-                if *index >= elems.len() {
-                    return Ok(());
-                }
-                let elem_size = elem
-                    .checked_byte_size_with(&self.struct_defs)
-                    .ok_or_else(|| "static initializer element size is too large".to_string())?;
-                let array_len = if *size == 0 {
-                    elems.len().saturating_sub(*index)
-                } else {
-                    *size
-                };
-                for i in 0..array_len {
-                    if *index >= elems.len() {
-                        break;
-                    }
-                    let elem_init = &elems[*index];
-                    if elem.is_struct() && self.typeof_exp(elem_init) == elem.as_ref().clone() {
-                        let elem_offset = Self::checked_indexed_offset(
-                            base_offset,
-                            i,
-                            elem_size,
-                            "array initializer",
-                        )?;
-                        self.emit_initializer_value_at(arr_name, elem, elem_init, elem_offset)?;
-                        *index += 1;
-                        continue;
-                    }
-                    let string_literal = matches!(
-                        elem_init,
-                        Exp::StringLiteral(_)
-                            | Exp::WideStringLiteral(_)
-                            | Exp::Utf16StringLiteral(_)
-                            | Exp::Utf32StringLiteral(_)
-                    );
-                    if (elem.is_array()
-                        && (Self::static_aggregate_initializer(elem_init).is_some()
-                            || string_literal))
-                        || (elem.is_struct()
-                            && !string_literal
-                            && Self::static_aggregate_initializer(elem_init).is_some())
-                    {
-                        let elem_offset = Self::checked_indexed_offset(
-                            base_offset,
-                            i,
-                            elem_size,
-                            "array initializer",
-                        )?;
-                        self.emit_initializer_value_at(arr_name, elem, elem_init, elem_offset)?;
-                        *index += 1;
-                    } else {
-                        let elem_offset = Self::checked_indexed_offset(
-                            base_offset,
-                            i,
-                            elem_size,
-                            "array initializer",
-                        )?;
-                        self.emit_initializer_list_at(arr_name, elem, elems, index, elem_offset)?;
-                    }
-                }
-            }
-            FullType::Struct(tag) => {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .cloned()
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                let max_members = if def.is_union { 1 } else { def.members.len() };
-                let mut member_index = 0usize;
-                while member_index < max_members.min(def.members.len()) {
-                    if *index >= elems.len() {
-                        break;
-                    }
-                    let mem = &def.members[member_index];
-                    member_index += 1;
-                    let elem_init = &elems[*index];
-                    if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
-                        (elem_init, self.anonymous_member_at(tag, member_index - 1))
-                    {
-                        // A braced initializer for an anonymous struct/union member.
-                        let offset = base_offset
-                            .checked_add(anon_offset)
-                            .ok_or_else(|| "anonymous member offset is too large".to_string())?;
-                        self.emit_initializer_value_at(
-                            arr_name,
-                            &FullType::Struct(anon_tag),
-                            elem_init,
-                            offset,
-                        )?;
-                        *index += 1;
-                        member_index += count - 1;
-                        continue;
-                    }
-                    if mem.bit_width.is_some() {
-                        let (val, val_type) = self.emit_exp(elem_init.clone())?;
-                        let val_conv = self.convert_to(val, val_type, mem.member_type);
-                        self.store_bit_field_to_absolute_offset(
-                            arr_name.to_string(),
-                            mem,
-                            Self::checked_offset(base_offset, mem.offset, "struct initializer")?,
-                            val_conv,
-                        )?;
-                        *index += 1;
-                        continue;
-                    }
-                    let string_literal = matches!(
-                        elem_init,
-                        Exp::StringLiteral(_)
-                            | Exp::WideStringLiteral(_)
-                            | Exp::Utf16StringLiteral(_)
-                            | Exp::Utf32StringLiteral(_)
-                    );
-                    if (mem.member_full_type.is_struct()
-                        && (self.typeof_exp(elem_init) == mem.member_full_type
-                            || (!string_literal
-                                && Self::static_aggregate_initializer(elem_init).is_some())))
-                        || (mem.member_full_type.is_array()
-                            && (string_literal
-                                || Self::static_aggregate_initializer(elem_init).is_some()))
-                    {
-                        let member_offset =
-                            Self::checked_offset(base_offset, mem.offset, "struct initializer")?;
-                        self.emit_initializer_value_at(
-                            arr_name,
-                            &mem.member_full_type,
-                            elem_init,
-                            member_offset,
-                        )?;
-                        *index += 1;
-                    } else {
-                        let member_offset =
-                            Self::checked_offset(base_offset, mem.offset, "struct initializer")?;
-                        self.emit_initializer_list_at(
-                            arr_name,
-                            &mem.member_full_type,
-                            elems,
-                            index,
-                            member_offset,
-                        )?;
-                    }
-                }
-            }
-            FullType::Scalar(_) | FullType::Pointer(_) | FullType::Vector { .. } => {
-                self.emit_initializer_value_at(arr_name, target_ft, &elems[*index], base_offset)?;
-                *index += 1;
-            }
-            FullType::Function { .. } => {
-                return Err("function type is not an initializer target".to_string());
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn emit_struct_init_at(
-        &mut self,
-        arr_name: &str,
-        init: &Exp,
-        tag: &str,
-        base_offset: i64,
-    ) -> TackyResult<()> {
-        if let Exp::ArrayInit(elems) = init {
-            let def = self
-                .struct_defs
-                .get(tag)
-                .cloned()
-                .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-            let has_designators = elems
-                .iter()
-                .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)));
-            if !has_designators {
-                let mut index = 0usize;
-                return self.emit_initializer_list_at(
-                    arr_name,
-                    &FullType::Struct(tag.to_string()),
-                    elems,
-                    &mut index,
-                    base_offset,
-                );
-            }
-            // For unions, the compound init initializes the first member only.
-            // If the first member is an array/struct, treat the whole init as its initializer.
-            if def.is_union && !def.members.is_empty() && !has_designators {
-                let mem = &def.members[0];
-                let mem_offset =
-                    Self::checked_offset(base_offset, mem.offset, "union initializer")?;
-                if mem.member_full_type.is_array() {
-                    // For union with array first member, check for string literal init
-                    if elems.len() == 1 {
-                        if let Exp::StringLiteral(ref s) = elems[0] {
-                            let bytes = c_string_bytes(s);
-                            let chars_to_copy = std::cmp::min(bytes.len(), mem.size);
-                            for (j, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                                let src = self.fresh_tmp(CType::Char);
-                                self.emit(TackyInstr::Copy {
-                                    src: TackyVal::Constant(byte as i64),
-                                    dst: src.clone(),
-                                });
-                                self.emit(TackyInstr::CopyToOffset {
-                                    src,
-                                    dst_name: arr_name.to_string(),
-                                    offset: Self::checked_offset(
-                                        mem_offset,
-                                        j,
-                                        "union initializer",
-                                    )?,
-                                });
-                            }
-                            return Ok(());
-                        }
-                    }
-                    // For compound array init, pass the elements
-                    let mem_elem_sizes =
-                        Self::compute_elem_sizes(&mem.member_full_type, &self.struct_defs)?;
-                    let inner_scalar = {
-                        let mut t = &mem.member_full_type;
-                        while let FullType::Array { elem: e, .. } = t {
-                            t = e;
-                        }
-                        t.to_ctype()
-                    };
-                    self.emit_array_init_flat(
-                        arr_name,
-                        init,
-                        inner_scalar,
-                        mem_offset,
-                        &mem_elem_sizes,
-                    )?;
-                    return Ok(());
-                } else if mem.member_full_type.is_struct() {
-                    if let FullType::Struct(ref inner_tag) = mem.member_full_type {
-                        let member_init = if elems.len() == 1 { &elems[0] } else { init };
-                        self.emit_struct_init_at(arr_name, member_init, inner_tag, mem_offset)?;
-                        return Ok(());
-                    }
-                }
-                // For scalar first member, just use the first element
-            }
-            let max_members = if def.is_union { 1 } else { def.members.len() };
-            let mut positional_index = 0usize;
-            for elem in elems {
-                if let Exp::DesignatedInit(designators, value) = elem {
-                    self.emit_designated_init_at(
-                        arr_name,
-                        &FullType::Struct(tag.to_string()),
-                        designators,
-                        value,
-                        base_offset,
-                    )?;
-                    // C11 6.7.9p17: a following positional initializer continues
-                    // with the member after the designated one.
-                    if let Some(Designator::Field(field)) = designators.first() {
-                        if let Some(index) = self.member_index_for_field(&def, field) {
-                            positional_index = index + 1;
-                        }
-                    }
-                    continue;
-                }
-                if positional_index >= max_members {
-                    break;
-                }
-                if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
-                    (elem, self.anonymous_member_at(tag, positional_index))
-                {
-                    let offset = base_offset
-                        .checked_add(anon_offset)
-                        .ok_or_else(|| "anonymous member offset is too large".to_string())?;
-                    self.emit_initializer_value_at(
-                        arr_name,
-                        &FullType::Struct(anon_tag),
-                        elem,
-                        offset,
-                    )?;
-                    positional_index += count;
-                    continue;
-                }
-                let mem = &def.members[positional_index];
-                positional_index += 1;
-                let mem_offset =
-                    Self::checked_offset(base_offset, mem.offset, "struct initializer")?;
-                match elem {
-                    Exp::ArrayInit(_) if mem.member_full_type.is_array() => {
-                        let mem_elem_sizes =
-                            Self::compute_elem_sizes(&mem.member_full_type, &self.struct_defs)?;
-                        let inner_scalar = {
-                            let mut t = &mem.member_full_type;
-                            while let FullType::Array { elem: e, .. } = t {
-                                t = e;
-                            }
-                            t.to_ctype()
-                        };
-                        self.emit_array_init_flat(
-                            arr_name,
-                            elem,
-                            inner_scalar,
-                            mem_offset,
-                            &mem_elem_sizes,
-                        )?;
-                    }
-                    Exp::ArrayInit(_) if mem.member_full_type.is_struct() => {
-                        if let FullType::Struct(ref inner_tag) = mem.member_full_type {
-                            self.emit_struct_init_at(arr_name, elem, inner_tag, mem_offset)?;
-                        }
-                    }
-                    Exp::StringLiteral(s) if mem.member_full_type.is_array() => {
-                        let bytes = c_string_bytes(s);
-                        let chars_to_copy = std::cmp::min(bytes.len(), mem.size);
-                        for (j, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                            let src = self.fresh_tmp(CType::Char);
-                            self.emit(TackyInstr::Copy {
-                                src: TackyVal::Constant(byte as i64),
-                                dst: src.clone(),
-                            });
-                            self.emit(TackyInstr::CopyToOffset {
-                                src,
-                                dst_name: arr_name.to_string(),
-                                offset: Self::checked_offset(mem_offset, j, "struct initializer")?,
-                            });
-                        }
-                    }
-                    _ if mem.member_full_type.is_struct() && !self.typeof_exp(elem).is_struct() => {
-                        // Brace elision: a scalar initializes the aggregate
-                        // member's first scalar (`struct { union u; int t; } k = {0}`).
-                        if let FullType::Struct(ref inner_tag) = mem.member_full_type {
-                            let braced = Exp::ArrayInit(vec![elem.clone()]);
-                            self.emit_struct_init_at(arr_name, &braced, inner_tag, mem_offset)?;
-                        }
-                    }
-                    _ if mem.member_full_type.is_struct() => {
-                        // Struct member initialized from a struct-valued expression
-                        let struct_size = mem.member_full_type.byte_size_with(&self.struct_defs);
-                        let (val, val_type) = self.emit_exp(elem.clone())?;
-                        let src_addr = if val_type == CType::Pointer {
-                            val
-                        } else {
-                            self.get_struct_addr(val)
-                        };
-                        let dst_addr = self.fresh_tmp(CType::Pointer);
-                        self.emit(TackyInstr::GetAddress {
-                            src: TackyVal::Var(arr_name.to_string()),
-                            dst: dst_addr.clone(),
-                        });
-                        let member_addr = self.fresh_tmp(CType::Pointer);
-                        if mem_offset > 0 {
-                            self.emit(TackyInstr::Binary {
-                                op: TackyBinaryOp::Add,
-                                left: dst_addr,
-                                right: TackyVal::Constant(mem_offset),
-                                dst: member_addr.clone(),
-                            });
-                        } else {
-                            self.emit(TackyInstr::Copy {
-                                src: dst_addr,
-                                dst: member_addr.clone(),
-                            });
-                        }
-                        self.emit_struct_copy_ptr_to_ptr(src_addr, member_addr, struct_size);
-                    }
-                    _ => {
-                        let (val, val_type) = self.emit_exp(elem.clone())?;
-                        let val_conv = self.convert_to(val, val_type, mem.member_type);
-                        if mem.bit_width.is_some() {
-                            self.store_bit_field_to_offset(arr_name.to_string(), mem, val_conv)?;
-                        } else {
-                            self.emit(TackyInstr::CopyToOffset {
-                                src: val_conv,
-                                dst_name: arr_name.to_string(),
-                                offset: mem_offset,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn emit_array_init_flat(
-        &mut self,
-        arr_name: &str,
-        init: &Exp,
-        scalar_type: CType,
-        base_offset: i64,
-        elem_sizes: &[i64],
-    ) -> TackyResult<()> {
-        match init {
-            Exp::ArrayInit(elems) => {
-                let this_elem_size = if !elem_sizes.is_empty() {
-                    elem_sizes[0]
-                } else {
-                    scalar_type.size() as i64
-                };
-                let inner_sizes = if elem_sizes.len() > 1 {
-                    &elem_sizes[1..]
-                } else {
-                    &[]
-                };
-                let array_ft = FullType::Array {
-                    elem: Box::new(if inner_sizes.is_empty() {
-                        FullType::Scalar(scalar_type)
-                    } else {
-                        FullType::Array {
-                            elem: Box::new(FullType::Scalar(scalar_type)),
-                            size: (this_elem_size / inner_sizes[0]) as usize,
-                        }
-                    }),
-                    size: elems.len(),
-                };
-                let mut positional_index = 0usize;
-                for elem in elems {
-                    if let Exp::DesignatedInit(designators, value) = elem {
-                        self.emit_designated_init_at(
-                            arr_name,
-                            &array_ft,
-                            designators,
-                            value,
-                            base_offset,
-                        )?;
-                        continue;
-                    }
-                    let index = i64::try_from(positional_index)
-                        .map_err(|_| "array element index is too large".to_string())?;
-                    let elem_offset = base_offset
-                        .checked_add(
-                            index
-                                .checked_mul(this_elem_size)
-                                .ok_or_else(|| "array element offset is too large".to_string())?,
-                        )
-                        .ok_or_else(|| "array element offset overflows".to_string())?;
-                    positional_index += 1;
-                    match elem {
-                        Exp::ArrayInit(_)
-                            if inner_sizes.is_empty() && scalar_type == CType::Struct =>
-                        {
-                            // Compound initializer for struct/union element in array
-                            // Find the struct tag for the array element type
-                            let struct_tag =
-                                self.array_struct_element_tag_at_offset(arr_name, base_offset)?;
-                            self.emit_struct_init_at(arr_name, elem, &struct_tag, elem_offset)?;
-                        }
-                        _ if inner_sizes.is_empty()
-                            && scalar_type == CType::Struct
-                            && self.typeof_exp(elem).is_struct() =>
-                        {
-                            // Struct-valued expression in struct/union array
-                            let arr_ft = self.get_full_type(arr_name);
-                            let struct_tag = {
-                                let mut t = &arr_ft;
-                                while let FullType::Array { elem: e, .. } = t {
-                                    t = e;
-                                }
-                                match t {
-                                    FullType::Struct(tag) => tag.clone(),
-                                    _ => return Err("Expected struct in array".to_string()),
-                                }
-                            };
-                            let struct_size = self
-                                .struct_defs
-                                .get(&struct_tag)
-                                .map(|d| d.size)
-                                .ok_or_else(|| {
-                                    format!("missing struct definition `{struct_tag}`")
-                                })?;
-                            let (val, val_type) = self.emit_exp(elem.clone())?;
-                            let src_addr = if val_type == CType::Pointer {
-                                val
-                            } else {
-                                self.get_struct_addr(val)
-                            };
-                            let dst_addr = self.fresh_tmp(CType::Pointer);
-                            self.emit(TackyInstr::GetAddress {
-                                src: TackyVal::Var(arr_name.to_string()),
-                                dst: dst_addr.clone(),
-                            });
-                            let elem_addr = self.fresh_tmp(CType::Pointer);
-                            if elem_offset > 0 {
-                                self.emit(TackyInstr::Binary {
-                                    op: TackyBinaryOp::Add,
-                                    left: dst_addr,
-                                    right: TackyVal::Constant(elem_offset),
-                                    dst: elem_addr.clone(),
-                                });
-                            } else {
-                                self.emit(TackyInstr::Copy {
-                                    src: dst_addr,
-                                    dst: elem_addr.clone(),
-                                });
-                            }
-                            self.emit_struct_copy_ptr_to_ptr(src_addr, elem_addr, struct_size);
-                        }
-                        Exp::ArrayInit(_) => {
-                            self.emit_array_init_flat(
-                                arr_name,
-                                elem,
-                                scalar_type,
-                                elem_offset,
-                                inner_sizes,
-                            )?;
-                        }
-                        Exp::StringLiteral(_) if scalar_type == CType::Pointer => {
-                            // String literal in array of pointers context: decay to pointer
-                            let (val, val_type) = self.emit_exp(elem.clone())?;
-                            let val_conv = self.convert_to(val, val_type, scalar_type);
-                            self.emit(TackyInstr::CopyToOffset {
-                                src: val_conv,
-                                dst_name: arr_name.to_string(),
-                                offset: elem_offset,
-                            });
-                        }
-                        Exp::StringLiteral(s) => {
-                            // String literal as sub-element of char array compound init
-                            let bytes = c_string_bytes(s);
-                            let chars_to_copy = std::cmp::min(bytes.len(), this_elem_size as usize);
-                            let char_type = if scalar_type == CType::UChar {
-                                CType::UChar
-                            } else {
-                                CType::Char
-                            };
-                            for (j, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                                let src = self.fresh_tmp(char_type);
-                                self.emit(TackyInstr::Copy {
-                                    src: TackyVal::Constant(byte as i64),
-                                    dst: src.clone(),
-                                });
-                                self.emit(TackyInstr::CopyToOffset {
-                                    src,
-                                    dst_name: arr_name.to_string(),
-                                    offset: Self::checked_offset(
-                                        elem_offset,
-                                        j,
-                                        "array initializer",
-                                    )?,
-                                });
-                            }
-                        }
-                        Exp::WideStringLiteral(_)
-                        | Exp::Utf16StringLiteral(_)
-                        | Exp::Utf32StringLiteral(_) => {
-                            self.emit_prefixed_string_to_local_array(
-                                arr_name,
-                                elem,
-                                scalar_type,
-                                elem_offset,
-                                this_elem_size as usize,
-                            )?;
-                        }
-                        // A whole vector value for a vector element.
-                        _ if inner_sizes.is_empty() && {
-                            let ft = self.typeof_exp(elem);
-                            ft.is_vector()
-                                && i64::try_from(ft.byte_size_with(&self.struct_defs))
-                                    .is_ok_and(|size| size == this_elem_size && size > 1)
-                        } =>
-                        {
-                            let (val, _) = self.emit_exp(elem.clone())?;
-                            let src_addr = self.get_struct_addr(val);
-                            let base = self.fresh_tmp(CType::Pointer);
-                            self.emit(TackyInstr::GetAddress {
-                                src: TackyVal::Var(arr_name.to_string()),
-                                dst: base.clone(),
-                            });
-                            let dst_addr = self.fresh_tmp(CType::Pointer);
-                            self.emit(TackyInstr::AddPtr {
-                                ptr: base,
-                                index: TackyVal::Constant(elem_offset),
-                                scale: 1,
-                                dst: dst_addr.clone(),
-                            });
-                            self.emit_struct_copy_ptr_to_ptr(
-                                src_addr,
-                                dst_addr,
-                                this_elem_size as usize,
-                            );
-                        }
-                        _ => {
-                            let (val, val_type) = self.emit_exp(elem.clone())?;
-                            let val_conv = self.convert_to(val, val_type, scalar_type);
-                            self.emit(TackyInstr::CopyToOffset {
-                                src: val_conv,
-                                dst_name: arr_name.to_string(),
-                                offset: elem_offset,
-                            });
-                        }
-                    }
-                }
-            }
-            Exp::StringLiteral(s) => {
-                // String literal fills the array; use its own length, not per-element size
-                let bytes = c_string_bytes(s);
-                let chars_to_copy = bytes.len();
-                let char_type = if scalar_type == CType::UChar {
-                    CType::UChar
-                } else {
-                    CType::Char
-                };
-                for (i, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                    let src = self.fresh_tmp(char_type);
-                    self.emit(TackyInstr::Copy {
-                        src: TackyVal::Constant(byte as i64),
-                        dst: src.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src,
-                        dst_name: arr_name.to_string(),
-                        offset: Self::checked_offset(base_offset, i, "array initializer")?,
-                    });
-                }
-            }
-            Exp::WideStringLiteral(_) | Exp::Utf16StringLiteral(_) | Exp::Utf32StringLiteral(_) => {
-                self.emit_prefixed_string_to_local_array(
-                    arr_name,
-                    init,
-                    scalar_type,
-                    base_offset,
-                    self.local_array_remaining_bytes(arr_name, base_offset),
-                )?;
-            }
-            _ => {
-                let (val, val_type) = self.emit_exp(init.clone())?;
-                let val_conv = self.convert_to(val, val_type, scalar_type);
-                self.emit(TackyInstr::CopyToOffset {
-                    src: val_conv,
-                    dst_name: arr_name.to_string(),
-                    offset: base_offset,
-                });
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn emit_string_units_to_local_array(
@@ -769,29 +88,6 @@ impl TackyGen {
         Ok(())
     }
 
-    pub(super) fn local_array_remaining_bytes(&self, arr_name: &str, base_offset: i64) -> usize {
-        let total = self
-            .array_sizes
-            .get(arr_name)
-            .copied()
-            .unwrap_or(usize::MAX);
-        let offset = usize::try_from(base_offset).unwrap_or(usize::MAX);
-        total.saturating_sub(offset)
-    }
-
-    pub(super) fn direct_array_struct_elem(ft: &FullType) -> Option<DirectArrayStructElem<'_>> {
-        match ft {
-            FullType::Array { elem, size } => match elem.as_ref() {
-                FullType::Struct(tag) => Some(DirectArrayStructElem {
-                    tag: tag.as_str(),
-                    array_len: *size,
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     pub(super) fn emit_struct_member_initializer(
         &mut self,
         arr_name: &str,
@@ -807,184 +103,6 @@ impl TackyGen {
         }
 
         self.emit_initializer_value_at(arr_name, &mem.member_full_type, value, offset)
-    }
-
-    pub(super) fn reject_flexible_array_struct_array_initializer(
-        &self,
-        target_ft: &FullType,
-    ) -> TackyResult<()> {
-        let FullType::Array { elem, .. } = target_ft else {
-            return Ok(());
-        };
-        let FullType::Struct(tag) = elem.as_ref() else {
-            return Ok(());
-        };
-        let has_flexible_member = self
-            .struct_defs
-            .get(tag)
-            .is_some_and(|def| def.members.iter().any(|member| member.flexible_array));
-        if has_flexible_member {
-            Err("initialization of flexible array member".to_string())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn emit_struct_array_init_flat(
-        &mut self,
-        arr_name: &str,
-        init: &Exp,
-        tag: &str,
-        array_len: usize,
-        base_offset: i64,
-    ) -> TackyResult<()> {
-        let Exp::ArrayInit(elems) = init else {
-            return self.emit_initializer_value_at(
-                arr_name,
-                &FullType::Array {
-                    elem: Box::new(FullType::Struct(tag.to_string())),
-                    size: array_len,
-                },
-                init,
-                base_offset,
-            );
-        };
-
-        let def = self
-            .struct_defs
-            .get(tag)
-            .cloned()
-            .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-        if def.members.iter().any(|member| member.flexible_array) {
-            return Err("initialization of flexible array member".to_string());
-        }
-        let struct_size = i64::try_from(def.size)
-            .map_err(|_| "struct array element size is too large".to_string())?;
-        let element_offset = |index: usize| -> TackyResult<i64> {
-            let index = i64::try_from(index)
-                .map_err(|_| "struct array element index is too large".to_string())?;
-            let delta = index
-                .checked_mul(struct_size)
-                .ok_or_else(|| "struct array element offset is too large".to_string())?;
-            base_offset
-                .checked_add(delta)
-                .ok_or_else(|| "struct array element offset is too large".to_string())
-        };
-        let max_members = if def.is_union { 1 } else { def.members.len() };
-        let mut elem_index = 0usize;
-        let mut member_index = 0usize;
-
-        for elem in elems {
-            if elem_index >= array_len {
-                break;
-            }
-            let elem_offset = element_offset(elem_index)?;
-            match elem {
-                Exp::DesignatedInit(designators, value) => {
-                    self.emit_designated_init_at(
-                        arr_name,
-                        &FullType::Array {
-                            elem: Box::new(FullType::Struct(tag.to_string())),
-                            size: array_len,
-                        },
-                        designators,
-                        value,
-                        base_offset,
-                    )?;
-                }
-                Exp::ArrayInit(_) => {
-                    self.emit_struct_init_at(arr_name, elem, tag, elem_offset)?;
-                    elem_index += 1;
-                    member_index = 0;
-                }
-                _ => {
-                    let elem_ft = FullType::Struct(tag.to_string());
-                    if self.typeof_exp(elem) == elem_ft {
-                        self.emit_initializer_value_at(arr_name, &elem_ft, elem, elem_offset)?;
-                        elem_index += 1;
-                        member_index = 0;
-                        continue;
-                    }
-                    if member_index >= max_members {
-                        elem_index += 1;
-                        member_index = 0;
-                    }
-                    if elem_index >= array_len || member_index >= max_members {
-                        break;
-                    }
-                    let elem_offset = element_offset(elem_index)?;
-                    let mem = &def.members[member_index];
-                    let member_offset = i64::try_from(mem.offset)
-                        .map_err(|_| "struct member offset is too large".to_string())?;
-                    let member_offset = elem_offset
-                        .checked_add(member_offset)
-                        .ok_or_else(|| "struct member offset is too large".to_string())?;
-                    self.emit_struct_member_initializer(arr_name, mem, elem, member_offset)?;
-                    member_index += 1;
-                    if member_index >= max_members {
-                        elem_index += 1;
-                        member_index = 0;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn array_struct_element_tag_at_offset(
-        &self,
-        arr_name: &str,
-        base_offset: i64,
-    ) -> TackyResult<String> {
-        let arr_ft = self.get_full_type(arr_name);
-        let mut t = &arr_ft;
-        while let FullType::Array { elem: e, .. } = t {
-            t = e;
-        }
-        if let FullType::Struct(tag) = t {
-            if let Some(def) = self.struct_defs.get(tag) {
-                for mem in &def.members {
-                    let start = i64::try_from(mem.offset)
-                        .map_err(|_| "struct member offset is too large".to_string())?;
-                    let member_size = mem
-                        .member_full_type
-                        .checked_byte_size_with(&self.struct_defs)
-                        .ok_or_else(|| "struct member size is too large".to_string())?;
-                    let end = Self::checked_offset(start, member_size, "struct member")?;
-                    if base_offset >= start && base_offset < end {
-                        let mut mt = &mem.member_full_type;
-                        while let FullType::Array { elem, .. } = mt {
-                            mt = elem;
-                        }
-                        if let FullType::Struct(member_tag) = mt {
-                            return Ok(member_tag.clone());
-                        }
-                    }
-                }
-            }
-            return Ok(tag.clone());
-        }
-        Err("Expected struct in array".to_string())
-    }
-
-    /// Compute element sizes for each array dimension.
-    /// For `int[4][2][6]`: returns [48, 24, 4] (sizes of [2][6], [6], int)
-    pub(super) fn compute_elem_sizes(
-        ft: &FullType,
-        struct_defs: &IndexMap<String, StructDef>,
-    ) -> TackyResult<Vec<i64>> {
-        let mut sizes = Vec::new();
-        let mut t = ft;
-        while let FullType::Array { elem, .. } = t {
-            let size = elem
-                .checked_byte_size_with(struct_defs)
-                .ok_or_else(|| "array element size is too large".to_string())?;
-            sizes.push(
-                i64::try_from(size).map_err(|_| "array element size is too large".to_string())?,
-            );
-            t = elem;
-        }
-        Ok(sizes)
     }
 
     pub(super) fn eval_designator_index(exp: &Exp) -> Option<i64> {
@@ -1050,63 +168,6 @@ impl TackyGen {
                 }
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn static_designated_initializer_target(
-        &self,
-        base_ft: &FullType,
-        designators: &[Designator],
-        value: &Exp,
-        base_offset: usize,
-    ) -> TackyResult<(FullType, usize, Exp)> {
-        let Some((designator, rest)) = designators.split_first() else {
-            return Ok((base_ft.clone(), base_offset, value.clone()));
-        };
-
-        match (designator, base_ft) {
-            (Designator::Index(index), FullType::Array { elem, size }) => {
-                let index = Self::eval_designator_index(index)
-                    .ok_or_else(|| "array designator index must be constant".to_string())?;
-                if index < 0 || index as usize >= *size {
-                    return Err(format!("array designator index {} out of bounds", index));
-                }
-                let index = usize::try_from(index)
-                    .map_err(|_| "array designator index is too large".to_string())?;
-                let elem_size = elem
-                    .checked_byte_size_with(&self.struct_defs)
-                    .ok_or_else(|| "static initializer element size is too large".to_string())?;
-                let offset = index
-                    .checked_mul(elem_size)
-                    .and_then(|delta| base_offset.checked_add(delta))
-                    .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                self.static_designated_initializer_target(elem, rest, value, offset)
-            }
-            (Designator::IndexRange(_, _), FullType::Array { .. }) => {
-                Err("array range designator is only valid inside initializer lists".to_string())
-            }
-            (Designator::Field(name), FullType::Struct(tag)) => {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                let mem = def
-                    .find_member(name)
-                    .ok_or_else(|| format!("struct '{}' has no member '{}'", tag, name))?;
-                let offset = base_offset
-                    .checked_add(mem.offset)
-                    .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                self.static_designated_initializer_target(
-                    &mem.member_full_type,
-                    rest,
-                    value,
-                    offset,
-                )
-            }
-            _ => Err(format!(
-                "invalid initializer designator for type {:?}",
-                base_ft
-            )),
         }
     }
 
@@ -1226,60 +287,16 @@ impl TackyGen {
                 }
                 _ => {
                     let (val, val_type) = self.emit_exp(value.clone())?;
-                    let real = self.convert_to(val, val_type, elem_type);
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: arr_name.to_string(),
-                        offset,
-                    });
+                    let val_ft = self.val_full_type(&val);
+                    self.emit_complex_value_to_offset(
+                        arr_name, target_ft, val, val_type, val_ft, offset,
+                    )?;
                 }
             }
             return Ok(());
         }
         match (target_ft, value) {
-            (_, Exp::DesignatedInit(designators, inner)) => {
-                self.emit_designated_init_at(arr_name, target_ft, designators, inner, offset)?;
-            }
-            (FullType::Array { .. }, Exp::ArrayInit(elems)) => {
-                let mut index = 0usize;
-                self.emit_initializer_list_at(arr_name, target_ft, elems, &mut index, offset)?;
-            }
-            (FullType::Array { .. }, Exp::StringLiteral(_)) => {
-                let elem_sizes = Self::compute_elem_sizes(target_ft, &self.struct_defs)?;
-                self.emit_array_init_flat(
-                    arr_name,
-                    value,
-                    Self::array_scalar_type(target_ft),
-                    offset,
-                    &elem_sizes,
-                )?;
-            }
-            (FullType::Struct(tag), Exp::ArrayInit(_)) => {
-                self.emit_struct_init_at(arr_name, value, tag, offset)?;
-            }
-            (FullType::Struct(tag), _) => {
-                let value_ft = self.typeof_exp(value);
-                if !value_ft.is_struct() && !value_ft.is_pointer() {
-                    // Brace elision: a scalar initializes the aggregate's first
-                    // member (`struct { union u; int t; } k = {0}`).
-                    let braced = Exp::ArrayInit(vec![value.clone()]);
-                    return self.emit_struct_init_at(arr_name, &braced, tag, offset);
-                }
-                if let Some(first_member) = self
-                    .struct_defs
-                    .get(tag)
-                    .filter(|def| def.is_union)
-                    .filter(|_| value_ft != *target_ft)
-                    .and_then(|def| def.members.first())
-                    .cloned()
-                {
-                    return self.emit_struct_member_initializer(
-                        arr_name,
-                        &first_member,
-                        value,
-                        Self::checked_offset(offset, first_member.offset, "union initializer")?,
-                    );
-                }
+            (FullType::Struct(_), _) => {
                 let struct_size = target_ft.byte_size_with(&self.struct_defs);
                 let (val, val_type) = self.emit_exp(value.clone())?;
                 let src_addr = if val_type == CType::Pointer {
@@ -1323,92 +340,7 @@ impl TackyGen {
         Ok(())
     }
 
-    pub(super) fn emit_designated_init_at(
-        &mut self,
-        arr_name: &str,
-        base_ft: &FullType,
-        designators: &[Designator],
-        value: &Exp,
-        base_offset: i64,
-    ) -> TackyResult<()> {
-        if designators.is_empty() {
-            return self.emit_initializer_value_at(arr_name, base_ft, value, base_offset);
-        }
-
-        match (&designators[0], base_ft) {
-            (Designator::Index(index), FullType::Array { elem, size: _ }) => {
-                let index = Self::eval_designator_index(index)
-                    .ok_or_else(|| "array designator index must be constant".to_string())?;
-                if index < 0 {
-                    return Err(format!("array designator index {} out of bounds", index));
-                }
-                let elem_size = i64::try_from(elem.byte_size_with(&self.struct_defs))
-                    .map_err(|_| "initializer element size is too large".to_string())?;
-                let offset = index
-                    .checked_mul(elem_size)
-                    .and_then(|delta| base_offset.checked_add(delta))
-                    .ok_or_else(|| "initializer offset is too large".to_string())?;
-                self.emit_designated_init_at(arr_name, elem, &designators[1..], value, offset)?;
-            }
-            (Designator::IndexRange(start, end), FullType::Array { elem, size }) => {
-                let start = Self::eval_designator_index(start)
-                    .ok_or_else(|| "array designator range start must be constant".to_string())?;
-                let end = Self::eval_designator_index(end)
-                    .ok_or_else(|| "array designator range end must be constant".to_string())?;
-                let end_usize = usize::try_from(end).unwrap_or(usize::MAX);
-                if start < 0 || end < start || end_usize >= *size {
-                    return Err(format!(
-                        "array designator range {}...{} out of bounds",
-                        start, end
-                    ));
-                }
-                let elem_size = i64::try_from(elem.byte_size_with(&self.struct_defs))
-                    .map_err(|_| "initializer element size is too large".to_string())?;
-                for index in start..=end {
-                    let offset = index
-                        .checked_mul(elem_size)
-                        .and_then(|delta| base_offset.checked_add(delta))
-                        .ok_or_else(|| "initializer offset is too large".to_string())?;
-                    self.emit_designated_init_at(arr_name, elem, &designators[1..], value, offset)?;
-                }
-            }
-            (Designator::Field(name), FullType::Struct(tag)) => {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                let mem = def
-                    .find_member(name)
-                    .ok_or_else(|| format!("struct '{}' has no member '{}'", tag, name))?
-                    .clone();
-                let member_offset = base_offset
-                    .checked_add(
-                        i64::try_from(mem.offset)
-                            .map_err(|_| "initializer member offset is too large".to_string())?,
-                    )
-                    .ok_or_else(|| "initializer offset is too large".to_string())?;
-                if designators.len() == 1 {
-                    self.emit_struct_member_initializer(arr_name, &mem, value, member_offset)?;
-                } else {
-                    self.emit_designated_init_at(
-                        arr_name,
-                        &mem.member_full_type,
-                        &designators[1..],
-                        value,
-                        member_offset,
-                    )?;
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "invalid initializer designator for type {:?}",
-                    base_ft
-                ))
-            }
-        }
-        Ok(())
-    }
-
+    /// Stores one value matched by `match_initializer`.
     pub(super) fn put_static_initializer(
         &mut self,
         builder: &mut StaticInitBuilder,
@@ -1416,21 +348,6 @@ impl TackyGen {
         init: &Exp,
         base_offset: usize,
     ) -> TackyResult<()> {
-        let size = base_ft
-            .checked_byte_size_with(&self.struct_defs)
-            .ok_or("static initializer object size is too large")?;
-        if (base_ft.is_struct() || base_ft.is_array())
-            && matches!(
-                init,
-                Exp::ArrayInit(_)
-                    | Exp::StringLiteral(_)
-                    | Exp::WideStringLiteral(_)
-                    | Exp::Utf16StringLiteral(_)
-                    | Exp::Utf32StringLiteral(_)
-            )
-        {
-            builder.clear_subobject(base_offset, size)?;
-        }
         if base_ft.is_complex() {
             let (elem_type, elem_size) = match base_ft {
                 FullType::Vector { elem, .. } => {
@@ -1468,72 +385,6 @@ impl TackyGen {
                 }
             }
             return Ok(());
-        }
-        if let Exp::DesignatedInit(designators, value) = init {
-            if let (FullType::Struct(tag), [Designator::Field(name)]) =
-                (base_ft, designators.as_slice())
-            {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                let mem = def
-                    .find_member(name)
-                    .ok_or_else(|| format!("struct '{}' has no member '{}'", tag, name))?;
-                if let Some(width) = mem.bit_width {
-                    let raw = self.eval_static_scalar_init_for_type(
-                        &Some(value.as_ref().clone()),
-                        mem.member_type,
-                    )?;
-                    let converted = convert_init_value(raw, mem.member_type);
-                    let member_offset = base_offset
-                        .checked_add(mem.offset)
-                        .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                    builder.put_bit_field(member_offset, mem, converted, width)?;
-                    return Ok(());
-                }
-            }
-            if let (
-                Some((Designator::IndexRange(start, end), rest)),
-                FullType::Array { elem, size },
-            ) = (designators.split_first(), base_ft)
-            {
-                let start = Self::eval_designator_index(start)
-                    .ok_or_else(|| "array designator range start must be constant".to_string())?;
-                let end = Self::eval_designator_index(end)
-                    .ok_or_else(|| "array designator range end must be constant".to_string())?;
-                if start < 0 || end < start || end as usize >= *size {
-                    return Err(format!(
-                        "array designator range {}...{} out of bounds",
-                        start, end
-                    ));
-                }
-                let value = if rest.is_empty() {
-                    value.as_ref().clone()
-                } else {
-                    Exp::DesignatedInit(rest.to_vec(), value.clone())
-                };
-                let elem_size = elem
-                    .checked_byte_size_with(&self.struct_defs)
-                    .ok_or_else(|| "static initializer element size is too large".to_string())?;
-                for index in start as usize..=end as usize {
-                    self.put_static_initializer(
-                        builder,
-                        elem,
-                        &value,
-                        Self::checked_usize_indexed_offset(
-                            base_offset,
-                            index,
-                            elem_size,
-                            "static initializer",
-                        )?,
-                    )?;
-                }
-                return Ok(());
-            }
-            let (target_ft, target_offset, target_value) = self
-                .static_designated_initializer_target(base_ft, designators, value, base_offset)?;
-            return self.put_static_initializer(builder, &target_ft, &target_value, target_offset);
         }
         if let Exp::Cast(_, cast_ft, inner) = init {
             // A GNU union cast selects the matching member, including
@@ -1573,192 +424,10 @@ impl TackyGen {
             }
         }
         match (base_ft, init) {
-            (FullType::Array { .. }, Exp::ArrayInit(_))
-                if Self::is_one_dimensional_char_array(base_ft)
-                    && Self::string_array_initializer(init).is_some() =>
-            {
-                let s = Self::string_array_initializer(init)
-                    .ok_or_else(|| "expected string array initializer".to_string())?;
-                self.put_static_initializer(
-                    builder,
-                    base_ft,
-                    &Exp::StringLiteral(s.clone()),
-                    base_offset,
-                )?;
-            }
             (FullType::Array { size: 0, .. }, Exp::StringLiteral(s))
                 if Self::is_one_dimensional_char_array(base_ft) =>
             {
-                builder.put(base_offset, StaticInit::StringInit(s.clone(), false))?;
-            }
-            (FullType::Array { elem, size }, Exp::ArrayInit(elems)) => {
-                self.reject_flexible_array_struct_array_initializer(base_ft)?;
-                // A designated initializer may extend a trailing flexible
-                // member. The builder records its actual end including gaps.
-                if *size == 0 && elems.iter().any(|e| matches!(e, Exp::DesignatedInit(..))) {
-                    let mut next = 0usize;
-                    let mut bound = 0usize;
-                    for item in elems {
-                        if let Exp::DesignatedInit(path, _) = item {
-                            if let Some(Designator::Index(i) | Designator::IndexRange(_, i)) =
-                                path.first()
-                            {
-                                next = Self::eval_designator_index(i)
-                                    .and_then(|v| usize::try_from(v).ok())
-                                    .ok_or_else(|| "invalid flexible array index".to_string())?;
-                            }
-                        }
-                        next = next
-                            .checked_add(1)
-                            .ok_or_else(|| "flexible array size overflow".to_string())?;
-                        bound = bound.max(next);
-                    }
-                    let complete = FullType::Array {
-                        elem: elem.clone(),
-                        size: bound,
-                    };
-                    return self.put_static_initializer(builder, &complete, init, base_offset);
-                }
-                // A braced list or compound literal initializes one whole
-                // struct element. The outer braces belong to the array.
-                // Give the list walker the actual bound so it preserves each
-                // element's field designators, including an empty last entry.
-                if *size == 0
-                    && elem.is_struct()
-                    && !elems.is_empty()
-                    && elems.iter().all(|e| {
-                        matches!(
-                            Self::static_aggregate_initializer(e),
-                            Some(Exp::ArrayInit(_))
-                        )
-                    })
-                {
-                    let complete = FullType::Array {
-                        elem: elem.clone(),
-                        size: elems.len(),
-                    };
-                    let end = Self::checked_usize_indexed_offset(
-                        base_offset,
-                        elems.len(),
-                        elem.byte_size_with(&self.struct_defs),
-                        "flexible array",
-                    )?;
-                    self.put_static_initializer_list(
-                        builder,
-                        &complete,
-                        elems,
-                        &mut 0,
-                        base_offset,
-                    )?;
-                    builder.last_end = builder.last_end.max(end);
-                    return Ok(());
-                }
-                if !elems
-                    .iter()
-                    .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
-                {
-                    let mut index = 0usize;
-                    self.put_static_initializer_list(
-                        builder,
-                        base_ft,
-                        elems,
-                        &mut index,
-                        base_offset,
-                    )?;
-                    return Ok(());
-                }
-                let elem_size = elem
-                    .checked_byte_size_with(&self.struct_defs)
-                    .ok_or_else(|| "static initializer element size is too large".to_string())?;
-                let mut positional_index = 0usize;
-                for elem_init in elems {
-                    if let Exp::DesignatedInit(designators, value) = elem_init {
-                        let (designator, rest) = designators
-                            .split_first()
-                            .ok_or_else(|| "empty initializer designator".to_string())?;
-                        let value = if rest.is_empty() {
-                            value.as_ref().clone()
-                        } else {
-                            Exp::DesignatedInit(rest.to_vec(), value.clone())
-                        };
-                        match designator {
-                            Designator::Index(index) => {
-                                let index =
-                                    Self::eval_designator_index(index).ok_or_else(|| {
-                                        "array designator index must be constant".to_string()
-                                    })?;
-                                if index < 0 || index as usize >= *size {
-                                    return Err(format!(
-                                        "array designator index {} out of bounds",
-                                        index
-                                    ));
-                                }
-                                let index = index as usize;
-                                self.put_static_initializer(
-                                    builder,
-                                    elem,
-                                    &value,
-                                    Self::checked_usize_indexed_offset(
-                                        base_offset,
-                                        index,
-                                        elem_size,
-                                        "static initializer",
-                                    )?,
-                                )?;
-                                positional_index = index + 1;
-                            }
-                            Designator::IndexRange(start, end) => {
-                                let start =
-                                    Self::eval_designator_index(start).ok_or_else(|| {
-                                        "array designator range start must be constant".to_string()
-                                    })?;
-                                let end = Self::eval_designator_index(end).ok_or_else(|| {
-                                    "array designator range end must be constant".to_string()
-                                })?;
-                                if start < 0 || end < start || end as usize >= *size {
-                                    return Err(format!(
-                                        "array designator range {}...{} out of bounds",
-                                        start, end
-                                    ));
-                                }
-                                for index in start as usize..=end as usize {
-                                    self.put_static_initializer(
-                                        builder,
-                                        elem,
-                                        &value,
-                                        Self::checked_usize_indexed_offset(
-                                            base_offset,
-                                            index,
-                                            elem_size,
-                                            "static initializer",
-                                        )?,
-                                    )?;
-                                }
-                                positional_index = end as usize + 1;
-                            }
-                            Designator::Field(_) => {
-                                return Err("invalid array initializer designator".to_string());
-                            }
-                        }
-                    } else {
-                        let index = positional_index;
-                        positional_index += 1;
-                        if index >= *size {
-                            break;
-                        }
-                        self.put_static_initializer(
-                            builder,
-                            elem,
-                            elem_init,
-                            Self::checked_usize_indexed_offset(
-                                base_offset,
-                                index,
-                                elem_size,
-                                "static initializer",
-                            )?,
-                        )?;
-                    }
-                }
+                builder.put(base_offset, StaticInit::StringInit(s.clone(), true))?;
             }
             (FullType::Array { elem, size }, Exp::WideStringLiteral(s))
                 if !elem.to_ctype().is_char() =>
@@ -1834,101 +503,6 @@ impl TackyGen {
                     base_offset,
                     StaticInit::StringInit(str_to_write, null_terminated),
                 )?;
-            }
-            (FullType::Struct(tag), Exp::ArrayInit(elems)) => {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .cloned()
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                if !elems
-                    .iter()
-                    .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
-                {
-                    let mut index = 0usize;
-                    self.put_static_initializer_list(
-                        builder,
-                        base_ft,
-                        elems,
-                        &mut index,
-                        base_offset,
-                    )?;
-                    return Ok(());
-                }
-                let max_members = if def.is_union { 1 } else { def.members.len() };
-                let mut positional_index = 0usize;
-                for elem_init in elems {
-                    let (member, value) = if let Exp::DesignatedInit(designators, value) = elem_init
-                    {
-                        let (Designator::Field(name), rest) = designators
-                            .split_first()
-                            .ok_or_else(|| "empty initializer designator".to_string())?
-                        else {
-                            return Err("invalid struct initializer designator".to_string());
-                        };
-                        let member = def
-                            .find_member(name)
-                            .ok_or_else(|| format!("struct '{}' has no member '{}'", tag, name))?
-                            .clone();
-                        // Items after a designator continue with the member that
-                        // follows the designated one (C11 6.7.9p17).
-                        if let Some(position) = def.members.iter().position(|m| m.name == *name) {
-                            positional_index = position + 1;
-                        }
-                        let value = if rest.is_empty() {
-                            value.as_ref().clone()
-                        } else {
-                            Exp::DesignatedInit(rest.to_vec(), value.clone())
-                        };
-                        (member, value)
-                    } else {
-                        if positional_index >= max_members {
-                            break;
-                        }
-                        if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
-                            (elem_init, self.anonymous_member_at(tag, positional_index))
-                        {
-                            let offset = i64::try_from(base_offset)
-                                .ok()
-                                .and_then(|base| base.checked_add(anon_offset))
-                                .and_then(|offset| usize::try_from(offset).ok())
-                                .ok_or_else(|| {
-                                    "static initializer offset is too large".to_string()
-                                })?;
-                            self.put_static_initializer(
-                                builder,
-                                &FullType::Struct(anon_tag),
-                                elem_init,
-                                offset,
-                            )?;
-                            positional_index += count;
-                            continue;
-                        }
-                        let member = def.members[positional_index].clone();
-                        positional_index += 1;
-                        (member, elem_init.clone())
-                    };
-                    if let Some(width) = member.bit_width {
-                        let raw = self.eval_static_scalar_init_for_type(
-                            &Some(value.clone()),
-                            member.member_type,
-                        )?;
-                        let converted = convert_init_value(raw, member.member_type);
-                        let member_offset = base_offset
-                            .checked_add(member.offset)
-                            .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                        builder.put_bit_field(member_offset, &member, converted, width)?;
-                        continue;
-                    }
-                    self.put_static_initializer(
-                        builder,
-                        &member.member_full_type,
-                        &value,
-                        base_offset
-                            .checked_add(member.offset)
-                            .ok_or_else(|| "static initializer offset is too large".to_string())?,
-                    )?;
-                }
             }
             (FullType::Scalar(ctype), Exp::Conditional(cond, yes, no))
                 if ctype.size() == 8
@@ -2096,17 +670,6 @@ impl TackyGen {
         Ok(())
     }
 
-    pub(super) fn build_static_initializer(
-        &mut self,
-        ft: &FullType,
-        init: &Exp,
-    ) -> TackyResult<Vec<StaticInit>> {
-        let mut builder = StaticInitBuilder::new();
-        self.put_static_initializer(&mut builder, ft, init, 0)?;
-        let total_bytes = ft.byte_size_with(&self.struct_defs).max(builder.last_end);
-        builder.finish(total_bytes)
-    }
-
     pub(super) fn eval_static_constant_init(
         &self,
         init: &Option<Exp>,
@@ -2200,9 +763,11 @@ impl TackyGen {
                 real: zero,
                 imag: StaticScalarValue::integer(*value),
             }),
-            Exp::ImaginaryDoubleConstant(value) => Some(StaticComplexValue {
+            Exp::ImaginaryConstant(value) => Some(StaticComplexValue {
                 real: zero,
-                imag: StaticScalarValue::double_bits(*value),
+                imag: self
+                    .eval_static_constant_init(&Some((**value).clone()))
+                    .ok()?,
             }),
             Exp::Unary(UnaryOp::Negate, inner) => {
                 let value = self.eval_static_complex_constant_init(inner)?;
@@ -2251,217 +816,6 @@ impl TackyGen {
                 })
             }
         }
-    }
-
-    pub(super) fn put_static_initializer_list(
-        &mut self,
-        builder: &mut StaticInitBuilder,
-        base_ft: &FullType,
-        elems: &[Exp],
-        index: &mut usize,
-        base_offset: usize,
-    ) -> TackyResult<()> {
-        if *index >= elems.len() {
-            return Ok(());
-        }
-        match base_ft {
-            FullType::Array { elem, size } => {
-                self.reject_flexible_array_struct_array_initializer(base_ft)?;
-                if *index < elems.len()
-                    && matches!(elems[*index], Exp::StringLiteral(_))
-                    && Self::is_one_dimensional_char_array(base_ft)
-                {
-                    self.put_static_initializer(builder, base_ft, &elems[*index], base_offset)?;
-                    *index += 1;
-                    return Ok(());
-                }
-                if *index < elems.len() && matches!(elems[*index], Exp::DesignatedInit(_, _)) {
-                    self.put_static_initializer(builder, base_ft, &elems[*index], base_offset)?;
-                    *index += 1;
-                    return Ok(());
-                }
-                let elem_size = elem.byte_size_with(&self.struct_defs);
-                if *size == 0 {
-                    if *index >= elems.len() {
-                        return Ok(());
-                    }
-                    if let Exp::ArrayInit(inner_elems) = &elems[*index] {
-                        let mut inner_index = 0usize;
-                        let mut elem_index = 0usize;
-                        while inner_index < inner_elems.len() {
-                            self.put_static_initializer_list(
-                                builder,
-                                elem,
-                                inner_elems,
-                                &mut inner_index,
-                                Self::checked_usize_indexed_offset(
-                                    base_offset,
-                                    elem_index,
-                                    elem_size,
-                                    "static initializer",
-                                )?,
-                            )?;
-                            elem_index += 1;
-                        }
-                        *index += 1;
-                    } else {
-                        let mut elem_index = 0usize;
-                        while *index < elems.len() {
-                            self.put_static_initializer_list(
-                                builder,
-                                elem,
-                                elems,
-                                index,
-                                Self::checked_usize_indexed_offset(
-                                    base_offset,
-                                    elem_index,
-                                    elem_size,
-                                    "static initializer",
-                                )?,
-                            )?;
-                            elem_index += 1;
-                        }
-                    }
-                    return Ok(());
-                }
-                for i in 0..*size {
-                    if *index >= elems.len() {
-                        break;
-                    }
-                    let elem_init = &elems[*index];
-                    let string_literal = matches!(
-                        elem_init,
-                        Exp::StringLiteral(_)
-                            | Exp::WideStringLiteral(_)
-                            | Exp::Utf16StringLiteral(_)
-                            | Exp::Utf32StringLiteral(_)
-                    );
-                    if (elem.is_array()
-                        && (Self::static_aggregate_initializer(elem_init).is_some()
-                            || string_literal))
-                        || (elem.is_struct()
-                            && !string_literal
-                            && Self::static_aggregate_initializer(elem_init).is_some())
-                    {
-                        self.put_static_initializer(
-                            builder,
-                            elem,
-                            elem_init,
-                            Self::checked_usize_indexed_offset(
-                                base_offset,
-                                i,
-                                elem_size,
-                                "static initializer",
-                            )?,
-                        )?;
-                        *index += 1;
-                    } else {
-                        self.put_static_initializer_list(
-                            builder,
-                            elem,
-                            elems,
-                            index,
-                            Self::checked_usize_indexed_offset(
-                                base_offset,
-                                i,
-                                elem_size,
-                                "static initializer",
-                            )?,
-                        )?;
-                    }
-                }
-            }
-            FullType::Struct(tag) => {
-                let def = self
-                    .struct_defs
-                    .get(tag)
-                    .cloned()
-                    .ok_or_else(|| format!("Undefined struct: {}", tag))?;
-                let max_members = if def.is_union { 1 } else { def.members.len() };
-                let mut member_index = 0usize;
-                while member_index < max_members.min(def.members.len()) {
-                    if *index >= elems.len() {
-                        break;
-                    }
-                    let mem = &def.members[member_index];
-                    member_index += 1;
-                    let elem_init = &elems[*index];
-                    if let (Exp::ArrayInit(_), Some((count, anon_tag, anon_offset))) =
-                        (elem_init, self.anonymous_member_at(tag, member_index - 1))
-                    {
-                        // A braced initializer for an anonymous struct/union member.
-                        let offset = i64::try_from(base_offset)
-                            .ok()
-                            .and_then(|base| base.checked_add(anon_offset))
-                            .and_then(|offset| usize::try_from(offset).ok())
-                            .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                        self.put_static_initializer(
-                            builder,
-                            &FullType::Struct(anon_tag),
-                            elem_init,
-                            offset,
-                        )?;
-                        *index += 1;
-                        member_index += count - 1;
-                        continue;
-                    }
-                    if let Some(width) = mem.bit_width {
-                        let value = self.eval_static_scalar_init_for_type(
-                            &Some(elem_init.clone()),
-                            mem.member_type,
-                        )?;
-                        let member_offset = base_offset
-                            .checked_add(mem.offset)
-                            .ok_or_else(|| "static initializer offset is too large".to_string())?;
-                        builder.put_bit_field(member_offset, mem, value.value, width)?;
-                        *index += 1;
-                        continue;
-                    }
-                    let string_literal = matches!(
-                        elem_init,
-                        Exp::StringLiteral(_)
-                            | Exp::WideStringLiteral(_)
-                            | Exp::Utf16StringLiteral(_)
-                            | Exp::Utf32StringLiteral(_)
-                    );
-                    if (mem.member_full_type.is_array()
-                        && (Self::static_aggregate_initializer(elem_init).is_some()
-                            || string_literal))
-                        || (mem.member_full_type.is_struct()
-                            && !string_literal
-                            && Self::static_aggregate_initializer(elem_init).is_some())
-                    {
-                        self.put_static_initializer(
-                            builder,
-                            &mem.member_full_type,
-                            elem_init,
-                            base_offset
-                                .checked_add(mem.offset)
-                                .ok_or_else(|| "static initializer offset overflows".to_string())?,
-                        )?;
-                        *index += 1;
-                    } else {
-                        self.put_static_initializer_list(
-                            builder,
-                            &mem.member_full_type,
-                            elems,
-                            index,
-                            base_offset
-                                .checked_add(mem.offset)
-                                .ok_or_else(|| "static initializer offset overflows".to_string())?,
-                        )?;
-                    }
-                }
-            }
-            FullType::Pointer(_) | FullType::Scalar(_) | FullType::Vector { .. } => {
-                self.put_static_initializer(builder, base_ft, &elems[*index], base_offset)?;
-                *index += 1;
-            }
-            FullType::Function { .. } => {
-                return Err("function type is not a static initializer target".to_string());
-            }
-        }
-        Ok(())
     }
 
     /// Handle a variable declaration (arrays, scalars, static, etc.)
@@ -2547,57 +901,12 @@ impl TackyGen {
                 self.extern_vars.push(vd.name);
                 return Ok(());
             }
-            let scalar_type = {
-                let mut t = &full_type;
-                while let FullType::Array { elem, .. } = t {
-                    t = elem;
-                }
-                t.to_ctype()
-            };
             // Aggregate initializers zero-fill omitted elements; uninitialized automatic arrays do not.
             if vd.init.is_some() {
                 self.zero_init_local(&vd.name, total_bytes);
             }
-            if let Some(s) = vd
-                .init
-                .as_ref()
-                .and_then(Self::string_array_initializer)
-                .filter(|_| Self::is_one_dimensional_char_array(&full_type))
-            {
-                // String literal initializer for local char array: emit byte by byte
-                let bytes = c_string_bytes(s);
-                let chars_to_copy = std::cmp::min(bytes.len(), total_bytes);
-                for (i, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                    let char_type = if base_type == CType::UChar {
-                        CType::UChar
-                    } else {
-                        CType::Char
-                    };
-                    let src = self.fresh_tmp(char_type);
-                    self.emit(TackyInstr::Copy {
-                        src: TackyVal::Constant(byte as i64),
-                        dst: src.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src,
-                        dst_name: vd.name.clone(),
-                        offset: Self::checked_offset(0, i, "string initializer")?,
-                    });
-                }
-                // Null terminator if there's room (already zero-filled above)
-            } else if let Some(init) = vd.init {
-                if let Some(elem) = Self::direct_array_struct_elem(&full_type) {
-                    let tag = elem.tag.to_string();
-                    self.emit_struct_array_init_flat(&vd.name, &init, &tag, elem.array_len, 0)?;
-                    return Ok(());
-                }
-                if let Exp::ArrayInit(elems) = &init {
-                    let mut index = 0usize;
-                    self.emit_initializer_list_at(&vd.name, &full_type, elems, &mut index, 0)?;
-                    return Ok(());
-                }
-                let elem_sizes = Self::compute_elem_sizes(&full_type, &self.struct_defs)?;
-                self.emit_array_init_flat(&vd.name, &init, scalar_type, 0, &elem_sizes)?;
+            if let Some(init) = &vd.init {
+                self.emit_aggregate_initializer(&vd.name, &full_type, init)?;
             }
             return Ok(());
         }
@@ -2651,343 +960,15 @@ impl TackyGen {
             self.register_var(&vd.name, ft);
             self.array_sizes.insert(vd.name.clone(), struct_size);
             // Aggregate initializers zero-fill omitted members; uninitialized automatic structs do not.
-            if vd.init.is_some() {
+            let copied = matches!(&vd.init, Some(init)
+                if !matches!(init, Exp::ArrayInit(_))
+                    && self.typeof_exp(init) == FullType::Struct(tag.clone())
+                    && def.vector_member_type(&self.struct_defs).is_some());
+            if vd.init.is_some() && !copied {
                 self.zero_init_local(&vd.name, struct_size);
             }
-            // Handle compound initializer
-            if let Some(init_ref @ Exp::ArrayInit(elems)) = vd.init.as_ref() {
-                if elems
-                    .iter()
-                    .any(|elem| matches!(elem, Exp::DesignatedInit(_, _)))
-                    || (def
-                        .members
-                        .iter()
-                        .any(|member| member.member_full_type.is_struct())
-                        && elems.iter().any(|elem| {
-                            matches!(
-                                elem,
-                                Exp::StringLiteral(_)
-                                    | Exp::WideStringLiteral(_)
-                                    | Exp::Utf16StringLiteral(_)
-                                    | Exp::Utf32StringLiteral(_)
-                            )
-                        }))
-                    || self.anonymous_member_groups.contains_key(&tag)
-                    || (!def.is_union
-                        && elems.iter().zip(&def.members).any(|(elem, member)| {
-                            // Brace elision into an aggregate member needs the
-                            // general initializer-list walk.
-                            (member.member_full_type.is_struct()
-                                || member.member_full_type.is_array())
-                                && !matches!(elem, Exp::ArrayInit(_) | Exp::StringLiteral(_))
-                                && !self.typeof_exp(elem).is_struct()
-                        }))
-                {
-                    self.emit_struct_init_at(&vd.name, init_ref, &tag, 0)?;
-                    return Ok(());
-                }
-                // For unions, if first member is array/struct, delegate the whole init
-                if def.is_union && !def.members.is_empty() {
-                    if elems.is_empty() {
-                        return Ok(());
-                    }
-                    // For unions, the whole compound init {x, y, ...} initializes
-                    // the FIRST MEMBER only. All elements go to the first member.
-                    let mem = &def.members[0];
-                    if mem.member_full_type.is_array() {
-                        // Check if the first (and only) element is a string literal
-                        if elems.len() == 1 {
-                            if let Exp::StringLiteral(ref s) = elems[0] {
-                                let bytes = c_string_bytes(s);
-                                let chars_to_copy = std::cmp::min(bytes.len(), mem.size);
-                                for (j, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                                    let src = self.fresh_tmp(CType::Char);
-                                    self.emit(TackyInstr::Copy {
-                                        src: TackyVal::Constant(byte as i64),
-                                        dst: src.clone(),
-                                    });
-                                    self.emit(TackyInstr::CopyToOffset {
-                                        src,
-                                        dst_name: vd.name.clone(),
-                                        offset: Self::checked_offset(0, j, "union initializer")?,
-                                    });
-                                }
-                            } else {
-                                // Single ArrayInit element → pass to array init for the array member
-                                let mem_elem_sizes = Self::compute_elem_sizes(
-                                    &mem.member_full_type,
-                                    &self.struct_defs,
-                                )?;
-                                let inner_scalar = {
-                                    let mut t = &mem.member_full_type;
-                                    while let FullType::Array { elem: e, .. } = t {
-                                        t = e;
-                                    }
-                                    t.to_ctype()
-                                };
-                                self.emit_array_init_flat(
-                                    &vd.name,
-                                    &elems[0],
-                                    inner_scalar,
-                                    0,
-                                    &mem_elem_sizes,
-                                )?;
-                            }
-                        } else {
-                            // Multiple elements → they're all array element inits
-                            let mem_elem_sizes =
-                                Self::compute_elem_sizes(&mem.member_full_type, &self.struct_defs)?;
-                            let inner_scalar = {
-                                let mut t = &mem.member_full_type;
-                                while let FullType::Array { elem: e, .. } = t {
-                                    t = e;
-                                }
-                                t.to_ctype()
-                            };
-                            self.emit_array_init_flat(
-                                &vd.name,
-                                init_ref,
-                                inner_scalar,
-                                0,
-                                &mem_elem_sizes,
-                            )?;
-                        }
-                    } else if mem.member_full_type.is_struct() {
-                        if let FullType::Struct(ref inner_tag) = mem.member_full_type {
-                            let first = &elems[0];
-                            if let Exp::ArrayInit(_) = first {
-                                // Compound init for the struct member
-                                if elems.len() == 1 {
-                                    self.emit_struct_init_at(&vd.name, first, inner_tag, 0)?;
-                                } else {
-                                    self.emit_struct_init_at(&vd.name, init_ref, inner_tag, 0)?;
-                                }
-                            } else {
-                                // Struct-valued expression (variable, etc.) — struct copy
-                                let struct_size =
-                                    mem.member_full_type.byte_size_with(&self.struct_defs);
-                                let (val, val_type) = self.emit_exp(first.clone())?;
-                                let src_addr = if val_type == CType::Pointer {
-                                    val
-                                } else {
-                                    self.get_struct_addr(val)
-                                };
-                                self.emit_struct_copy_to(src_addr, &vd.name, struct_size);
-                            }
-                        }
-                    } else {
-                        // Scalar first member — use first element
-                        self.assert_pointer_initializer_assignable(
-                            &mem.member_full_type,
-                            &elems[0],
-                        )?;
-                        let (val, val_type) = self.emit_exp(elems[0].clone())?;
-                        let val_conv = self.convert_to(val, val_type, mem.member_type);
-                        if mem.bit_width.is_some() {
-                            self.store_bit_field_to_offset(vd.name.clone(), mem, val_conv)?;
-                        } else {
-                            self.emit(TackyInstr::CopyToOffset {
-                                src: val_conv,
-                                dst_name: vd.name.clone(),
-                                offset: 0,
-                            });
-                        }
-                    }
-                } else {
-                    let max_members = def.members.len();
-                    if max_members == 1 && def.members[0].member_full_type.is_array() {
-                        let member = &def.members[0];
-                        let member_offset = i64::try_from(member.offset)
-                            .map_err(|_| "struct member offset is too large".to_string())?;
-                        let elem_sizes =
-                            Self::compute_elem_sizes(&member.member_full_type, &self.struct_defs)?;
-                        let scalar_t = {
-                            let mut t = &member.member_full_type;
-                            while let FullType::Array { elem: e, .. } = t {
-                                t = e;
-                            }
-                            t.to_ctype()
-                        };
-                        if let [single] = elems.as_slice() {
-                            if matches!(single, Exp::StringLiteral(_)) {
-                                self.emit_array_init_flat(
-                                    &vd.name,
-                                    single,
-                                    scalar_t,
-                                    member_offset,
-                                    &elem_sizes,
-                                )?;
-                                return Ok(());
-                            }
-                        }
-                        // `{ {a, b} }`: the inner braces are the member's own
-                        // list; otherwise the braces were elided.
-                        let member_init = match elems.as_slice() {
-                            [inner @ Exp::ArrayInit(items)]
-                                if (scalar_t == CType::Struct
-                                    || matches!(
-                                        &member.member_full_type,
-                                        FullType::Array { elem, .. } if elem.is_vector()
-                                    ))
-                                    && items.iter().all(|item| {
-                                        matches!(item, Exp::ArrayInit(_)) || {
-                                            let ft = self.typeof_exp(item);
-                                            ft.is_struct() || ft.is_vector()
-                                        }
-                                    }) =>
-                            {
-                                inner
-                            }
-                            _ => init_ref,
-                        };
-                        self.emit_array_init_flat(
-                            &vd.name,
-                            member_init,
-                            scalar_t,
-                            member_offset,
-                            &elem_sizes,
-                        )?;
-                        return Ok(());
-                    }
-                    for (i, elem) in elems.iter().enumerate() {
-                        if i >= max_members {
-                            break;
-                        }
-                        let member = &def.members[i];
-                        let member_offset = i64::try_from(member.offset)
-                            .map_err(|_| "struct member offset is too large".to_string())?;
-                        let mem_ft = &member.member_full_type;
-                        // Handle nested struct/array member init
-                        if mem_ft.is_array() || mem_ft.is_struct() {
-                            // Handle string literal for char array members
-                            if let Exp::StringLiteral(ref s) = elem {
-                                let bytes = c_string_bytes(s);
-                                let chars_to_copy = std::cmp::min(bytes.len(), member.size);
-                                for (j, byte) in bytes.into_iter().take(chars_to_copy).enumerate() {
-                                    let char_type = CType::Char;
-                                    let src = self.fresh_tmp(char_type);
-                                    self.emit(TackyInstr::Copy {
-                                        src: TackyVal::Constant(byte as i64),
-                                        dst: src.clone(),
-                                    });
-                                    self.emit(TackyInstr::CopyToOffset {
-                                        src,
-                                        dst_name: vd.name.clone(),
-                                        offset: Self::checked_offset(
-                                            member_offset,
-                                            j,
-                                            "struct initializer",
-                                        )?,
-                                    });
-                                }
-                            } else if mem_ft.is_struct()
-                                && !matches!(elem, Exp::ArrayInit(_) | Exp::StringLiteral(_))
-                            {
-                                // Struct member initialized with a struct-valued expression (e.g., a variable)
-                                let struct_size = mem_ft.byte_size_with(&self.struct_defs);
-                                let (val, val_type) = self.emit_exp(elem.clone())?;
-                                let src_addr = if val_type == CType::Pointer {
-                                    val
-                                } else {
-                                    self.get_struct_addr(val)
-                                };
-                                // Copy struct data to the member offset
-                                let dst_addr = self.fresh_tmp(CType::Pointer);
-                                self.emit(TackyInstr::GetAddress {
-                                    src: TackyVal::Var(vd.name.clone()),
-                                    dst: dst_addr.clone(),
-                                });
-                                let member_addr = self.fresh_tmp(CType::Pointer);
-                                let member_offset = i64::try_from(member.offset)
-                                    .map_err(|_| "struct member offset is too large".to_string())?;
-                                if member_offset > 0 {
-                                    self.emit(TackyInstr::Binary {
-                                        op: TackyBinaryOp::Add,
-                                        left: dst_addr,
-                                        right: TackyVal::Constant(member_offset),
-                                        dst: member_addr.clone(),
-                                    });
-                                } else {
-                                    self.emit(TackyInstr::Copy {
-                                        src: dst_addr,
-                                        dst: member_addr.clone(),
-                                    });
-                                }
-                                self.emit_struct_copy_ptr_to_ptr(
-                                    src_addr,
-                                    member_addr,
-                                    struct_size,
-                                );
-                            } else if let Exp::ArrayInit(_) = elem {
-                                if mem_ft.is_array() {
-                                    if let FullType::Array {
-                                        elem: array_elem,
-                                        size,
-                                    } = mem_ft
-                                    {
-                                        if let FullType::Struct(array_tag) = array_elem.as_ref() {
-                                            let array_tag = array_tag.clone();
-                                            self.emit_struct_array_init_flat(
-                                                &vd.name,
-                                                elem,
-                                                &array_tag,
-                                                *size,
-                                                member_offset,
-                                            )?;
-                                        } else {
-                                            let elem_sizes = Self::compute_elem_sizes(
-                                                mem_ft,
-                                                &self.struct_defs,
-                                            )?;
-                                            let scalar_t = {
-                                                let mut t = mem_ft;
-                                                while let FullType::Array { elem: e, .. } = t {
-                                                    t = e;
-                                                }
-                                                t.to_ctype()
-                                            };
-                                            self.emit_array_init_flat(
-                                                &vd.name,
-                                                elem,
-                                                scalar_t,
-                                                member_offset,
-                                                &elem_sizes,
-                                            )?;
-                                        }
-                                    }
-                                } else if let FullType::Struct(ref inner_tag) = mem_ft {
-                                    self.emit_struct_init_at(
-                                        &vd.name,
-                                        elem,
-                                        inner_tag,
-                                        member_offset,
-                                    )?;
-                                }
-                            }
-                        } else {
-                            self.assert_pointer_initializer_assignable(
-                                &member.member_full_type,
-                                elem,
-                            )?;
-                            let (val, val_type) = self.emit_exp(elem.clone())?;
-                            let target_type = member.member_type;
-                            let val_conv = self.convert_to(val, val_type, target_type);
-                            if member.bit_width.is_some() {
-                                self.store_bit_field_to_offset(vd.name.clone(), member, val_conv)?;
-                            } else {
-                                self.emit(TackyInstr::CopyToOffset {
-                                    src: val_conv,
-                                    dst_name: vd.name.clone(),
-                                    offset: Self::checked_offset(
-                                        0,
-                                        member.offset,
-                                        "struct initializer",
-                                    )?,
-                                });
-                            }
-                        }
-                    }
-                } // end else (non-union compound init)
+            if let Some(init @ Exp::ArrayInit(_)) = &vd.init {
+                self.emit_aggregate_initializer(&vd.name, &FullType::Struct(tag), init)?;
             } else if let Some(init) = vd.init {
                 // Copy from another struct expression
                 let (val, val_type) = self.emit_exp(init)?;
@@ -3183,7 +1164,20 @@ impl TackyGen {
             }
             if ft.is_vector() {
                 let size = ft.byte_size_with(&self.struct_defs);
-                self.zero_init_local(&vd_name, size);
+                if let Exp::ArrayInit(elems) = &init {
+                    if let Some(constant) = self.vector_constant(elems, &ft) {
+                        let value = self.read_vector(&constant)?;
+                        self.emit(TackyInstr::CopyToOffset {
+                            src: value,
+                            dst_name: vd_name.clone(),
+                            offset: 0,
+                        });
+                        return Ok(());
+                    }
+                }
+                if matches!(init, Exp::ArrayInit(_)) || self.vector_register(&ft).is_none() {
+                    self.zero_init_local(&vd_name, size);
+                }
                 if let Exp::ArrayInit(elems) = init {
                     let (elem_ft, elem_type, elem_size) = match &ft {
                         FullType::Vector { elem, .. } => (
@@ -3282,7 +1276,9 @@ impl TackyGen {
 
     pub(super) fn emit_block(&mut self, block: Block) -> TackyResult<()> {
         self.cleanup_scopes.push(Vec::new());
+        let outer_vlas = self.vlas_in_scope.len();
         let result = self.emit_block_items(block);
+        self.vlas_in_scope.truncate(outer_vlas);
         let has_cleanups = self.cleanup_scopes.last().is_some_and(|s| !s.is_empty());
         if result.is_ok() && has_cleanups {
             let depth = self.cleanup_scopes.len() - 1;
@@ -3345,7 +1341,6 @@ impl TackyGen {
                     }
                     let def = StructDef::from_declaration(&sd, &self.struct_defs)?;
                     self.struct_defs.insert(sd.tag.clone(), def);
-                    self.record_anonymous_member_groups(&sd);
                 }
                 BlockItem::Declaration(Declaration::TypedefDecl) => {}
                 BlockItem::Statement(stmt) => self.emit_statement(stmt)?,
@@ -3786,9 +1781,16 @@ impl TackyGen {
         }
     }
 
+    /// Also records `&name` for a variable whose address is taken.
     pub(super) fn collect_used_vars_exp(exp: &Exp, used: &mut Vec<String>) {
         match exp {
             Exp::Var(name) => Self::push_used_var(name, used),
+            Exp::Unary(UnaryOp::AddrOf, inner) if matches!(**inner, Exp::Var(_)) => {
+                if let Exp::Var(name) = inner.as_ref() {
+                    Self::push_used_var(name, used);
+                    Self::push_used_var(&format!("&{name}"), used);
+                }
+            }
             Exp::Cast(_, _, inner)
             | Exp::AtomicOrdered(inner)
             | Exp::Unary(_, inner)
@@ -3936,6 +1938,11 @@ impl TackyGen {
                 Self::collect_used_vars_exp(control, used);
                 Self::collect_used_vars_stmt(body, used);
             }
+            Statement::InlineAsm(asm) => {
+                for operand in asm.outputs.iter().chain(&asm.inputs) {
+                    Self::collect_used_vars_exp(&operand.expr, used);
+                }
+            }
             _ => {}
         }
     }
@@ -4064,6 +2071,47 @@ impl TackyGen {
                     .map(|arg| Self::rewrite_capture_exp(arg, capture_map))
                     .collect(),
             ),
+            Exp::SizeOf(inner) => {
+                Exp::SizeOf(Box::new(Self::rewrite_capture_exp(*inner, capture_map)))
+            }
+            Exp::VaArg(ap, ft) => {
+                Exp::VaArg(Box::new(Self::rewrite_capture_exp(*ap, capture_map)), ft)
+            }
+            Exp::AtomicFetch {
+                op,
+                ptr,
+                arg,
+                return_old,
+            } => Exp::AtomicFetch {
+                op,
+                ptr: Box::new(Self::rewrite_capture_exp(*ptr, capture_map)),
+                arg: Box::new(Self::rewrite_capture_exp(*arg, capture_map)),
+                return_old,
+            },
+            Exp::AtomicExchange { ptr, value } => Exp::AtomicExchange {
+                ptr: Box::new(Self::rewrite_capture_exp(*ptr, capture_map)),
+                value: Box::new(Self::rewrite_capture_exp(*value, capture_map)),
+            },
+            Exp::AtomicCompareExchange {
+                ptr,
+                expected,
+                desired,
+            } => Exp::AtomicCompareExchange {
+                ptr: Box::new(Self::rewrite_capture_exp(*ptr, capture_map)),
+                expected: Box::new(Self::rewrite_capture_exp(*expected, capture_map)),
+                desired: Box::new(Self::rewrite_capture_exp(*desired, capture_map)),
+            },
+            Exp::AtomicCompareSwap {
+                ptr,
+                expected,
+                desired,
+                return_old,
+            } => Exp::AtomicCompareSwap {
+                ptr: Box::new(Self::rewrite_capture_exp(*ptr, capture_map)),
+                expected: Box::new(Self::rewrite_capture_exp(*expected, capture_map)),
+                desired: Box::new(Self::rewrite_capture_exp(*desired, capture_map)),
+                return_old,
+            },
             other => other,
         }
     }
@@ -4162,6 +2210,13 @@ impl TackyGen {
                 body: Box::new(Self::rewrite_capture_stmt(*body, capture_map)),
                 label,
             },
+            Statement::InlineAsm(mut asm) => {
+                for operand in asm.outputs.iter_mut().chain(&mut asm.inputs) {
+                    let expr = std::mem::replace(&mut operand.expr, Exp::Constant(0));
+                    operand.expr = Self::rewrite_capture_exp(expr, capture_map);
+                }
+                Statement::InlineAsm(asm)
+            }
             other => other,
         }
     }
@@ -4525,7 +2580,7 @@ impl TackyGen {
             | Exp::DoubleConstant(_)
             | Exp::LongDoubleConstant(_)
             | Exp::ImaginaryIntConstant(_)
-            | Exp::ImaginaryDoubleConstant(_)
+            | Exp::ImaginaryConstant(_)
             | Exp::StringLiteral(_)
             | Exp::WideStringLiteral(_)
             | Exp::Utf16StringLiteral(_)
@@ -4679,6 +2734,9 @@ impl TackyGen {
     ) -> TackyResult<Option<TackyFunction>> {
         // Nested functions are emitted while their parent is in progress.
         let saved_dynamic_alloca_head = self.dynamic_alloca_head.take();
+        let saved_dynamic_vla_head = self.dynamic_vla_head.take();
+        let saved_vla_stack_base = self.vla_stack_base.take();
+        let saved_vlas_in_scope = std::mem::take(&mut self.vlas_in_scope);
         self.function_symbols.insert(func.name.clone());
         let param_types: Vec<CType> = func.params.iter().map(|(_, t, _)| *t).collect();
         self.func_types.insert(
@@ -4705,6 +2763,7 @@ impl TackyGen {
         let Some(body) = func.body else {
             return Ok(None);
         };
+        let (body, aligned_locals) = self.replace_aligned_locals(body);
 
         self.current_function = func.name.clone();
         self.current_function_params = func
@@ -4741,6 +2800,7 @@ impl TackyGen {
         );
 
         // Check if return type requires hidden pointer
+        self.wide_registers = self.wide_default;
         let ret_needs_hidden_ptr = func
             .return_full_type
             .as_ref()
@@ -4759,24 +2819,10 @@ impl TackyGen {
                 .struct_defs
                 .get(tag)
                 .and_then(|def| def.hfa_layout_with(&self.struct_defs)),
-            Some(ft) if ft.is_complex() => match ft {
-                FullType::Vector {
-                    elem,
-                    complex: true,
-                    ..
-                } => match elem.as_ref() {
-                    FullType::Scalar(CType::Float) => Some(HfaLayout {
-                        elem: CType::Float,
-                        count: 2,
-                    }),
-                    FullType::Scalar(CType::Double) => Some(HfaLayout {
-                        elem: CType::Double,
-                        count: 2,
-                    }),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Some(ft) if ft.is_complex() && ft.to_ctype().is_floating() => Some(HfaLayout {
+                elem: ft.to_ctype(),
+                count: 2,
+            }),
             _ => None,
         };
 
@@ -4788,7 +2834,6 @@ impl TackyGen {
         let mut hfa_param_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut hfa_param_fixups: Vec<(String, Vec<(String, i64)>)> = Vec::new();
         let mut indirect_param_fixups: Vec<(String, String, usize)> = Vec::new();
-        let mut complex_param_fixups: Vec<(String, usize)> = Vec::new();
         if let Some(ref ret_ptr) = hidden_ret_ptr_name {
             tacky_params.push(ret_ptr.clone());
         }
@@ -4806,7 +2851,11 @@ impl TackyGen {
             } else {
                 FullType::from_decl(*ptype, *pi, &None)
             };
-            if let FullType::Struct(ref tag) = ft {
+            let abi_ft = match self.complex_abi_struct_tag(&ft) {
+                Some(tag) => FullType::Struct(tag),
+                None => ft.clone(),
+            };
+            if let FullType::Struct(ref tag) = abi_ft {
                 if let Some(def) = self.struct_defs.get(tag).cloned() {
                     let classes = self.classify_struct_abi(&def);
                     let hfa_fields = if self.target.arch == Arch::AArch64 {
@@ -4867,6 +2916,11 @@ impl TackyGen {
                             tacky_params.push(param_name);
                         }
                         if !classes.is_empty() {
+                            // Reaches the callee's layout of stack arguments.
+                            if def.alignment >= 16 {
+                                self.symbol_alignments
+                                    .insert(tacky_params[group_start].clone(), 16);
+                            }
                             struct_param_groups.push((group_start, classes.len(), is_sse_vec));
                         }
                     }
@@ -4894,32 +2948,6 @@ impl TackyGen {
                     ft.byte_size_with(&self.struct_defs),
                 ));
                 self.register_var(name, ft);
-                continue;
-            }
-            if ft.is_complex() {
-                let FullType::Vector { elem, .. } = &ft else {
-                    return Err("internal error: expected complex vector type".to_string());
-                };
-                let elem_type = elem.to_ctype();
-                let elem_size = elem.byte_size_with(&self.struct_defs);
-                let group_start = tacky_params.len();
-                let flat_names = [format!("{}_eb0", name), format!("{}_eb1", name)];
-                for flat_name in &flat_names {
-                    self.var_types.insert(flat_name.clone(), elem_type);
-                    self.symbol_types.insert(flat_name.clone(), elem_type);
-                    tacky_params.push(flat_name.clone());
-                }
-                let is_fp = elem_type.is_floating();
-                struct_param_groups.push((group_start, 2, vec![is_fp, is_fp]));
-                if self.target.arch == Arch::AArch64
-                    && matches!(elem_type, CType::Float | CType::Double)
-                {
-                    hfa_param_groups.push((group_start, 2, elem_type, 2));
-                }
-                complex_param_fixups.push((name.clone(), elem_size));
-                self.register_var(name, ft.clone());
-                self.array_sizes
-                    .insert(name.clone(), ft.byte_size_with(&self.struct_defs));
                 continue;
             }
 
@@ -4980,24 +3008,8 @@ impl TackyGen {
             }
         }
 
-        for (name, elem_size) in &complex_param_fixups {
-            for eb_idx in 0usize..2 {
-                let param_name = format!("{}_eb{}", name, eb_idx);
-                let eb_offset = i64::try_from(
-                    eb_idx
-                        .checked_mul(*elem_size)
-                        .ok_or_else(|| "aggregate return offset is too large".to_string())?,
-                )
-                .map_err(|_| "aggregate return offset is too large".to_string())?;
-                self.emit(TackyInstr::CopyToOffset {
-                    src: TackyVal::Var(param_name),
-                    dst_name: name.clone(),
-                    offset: eb_offset,
-                });
-            }
-        }
-
         self.emit_nonlocal_label_env_setup();
+        self.emit_aligned_locals(aligned_locals)?;
         let emit_result = self.emit_block(body);
         self.local_label_stack.pop();
         self.current_label_bodies = saved_label_bodies;
@@ -5007,7 +3019,11 @@ impl TackyGen {
         self.warned_deprecated_vars = saved_warned_deprecated_vars;
         emit_result?;
         self.emit(TackyInstr::Return(TackyVal::Constant(0)));
-        if let Some(head) = self.dynamic_alloca_head.take() {
+        let heads = [
+            self.dynamic_alloca_head.take(),
+            self.dynamic_vla_head.take(),
+        ];
+        for head in heads.into_iter().flatten() {
             let body = std::mem::take(&mut self.instructions);
             self.emit(TackyInstr::Copy {
                 src: TackyVal::Constant(0),
@@ -5015,12 +3031,16 @@ impl TackyGen {
             });
             for instr in body {
                 if matches!(instr, TackyInstr::Return(_)) {
-                    self.release_dynamic_allocas(&head)?;
+                    self.release_dynamic_allocas(&head, TackyVal::Constant(0))?;
                 }
                 self.instructions.push(instr);
             }
         }
+        self.finish_vla_stack();
         self.dynamic_alloca_head = saved_dynamic_alloca_head;
+        self.dynamic_vla_head = saved_dynamic_vla_head;
+        self.vla_stack_base = saved_vla_stack_base;
+        self.vlas_in_scope = saved_vlas_in_scope;
         self.function_has_labels = saved_function_has_labels;
         self.loop_nesting = saved_loop_nesting;
         self.apply_function_instrumentation(func.no_instrument_function);
@@ -5058,71 +3078,6 @@ pub(super) fn non_constant_static_initializer(exp: &Exp) -> String {
         rendered.push_str("...");
     }
     format!("Static variable initializer must be a constant (found {rendered})")
-}
-
-impl TackyGen {
-    /// Index of the direct member of `def` named `field`, or of the anonymous
-    /// struct/union member that (transitively) contains it.
-    fn member_index_for_field(&self, def: &StructDef, field: &str) -> Option<usize> {
-        def.members.iter().position(|member| {
-            if member.name == field {
-                return true;
-            }
-            if !member.name.is_empty() {
-                return false;
-            }
-            let FullType::Struct(tag) = &member.member_full_type else {
-                return false;
-            };
-            self.struct_defs
-                .get(tag)
-                .is_some_and(|inner| self.member_index_for_field(inner, field).is_some())
-        })
-    }
-
-    pub(super) fn record_anonymous_member_groups(&mut self, declaration: &StructDeclaration) {
-        let mut groups = Vec::new();
-        let mut index = 0usize;
-        for member in &declaration.members {
-            if member.name.is_empty() {
-                // Unnamed bit-fields occupy no member slot in the layout.
-                if let (FullType::Struct(tag), None) = (&member.member_full_type, member.bit_width)
-                {
-                    let count = self.struct_defs.get(tag).map_or(0, |def| def.members.len());
-                    groups.push((index, count, tag.clone()));
-                    index += count;
-                }
-            } else {
-                index += 1;
-            }
-        }
-        if groups.is_empty() {
-            self.anonymous_member_groups.remove(&declaration.tag);
-        } else {
-            self.anonymous_member_groups
-                .insert(declaration.tag.clone(), groups);
-        }
-    }
-
-    /// The anonymous member starting at flattened member `index` of `tag`:
-    /// (flattened member count, anonymous tag, byte offset within `tag`).
-    pub(super) fn anonymous_member_at(
-        &self,
-        tag: &str,
-        index: usize,
-    ) -> Option<(usize, String, i64)> {
-        let (_, count, anon_tag) = self
-            .anonymous_member_groups
-            .get(tag)?
-            .iter()
-            .find(|(start, count, _)| *start == index && *count > 0)?
-            .clone();
-        let parent = self.struct_defs.get(tag)?;
-        let anon = self.struct_defs.get(&anon_tag)?;
-        let first_in_parent = parent.members.get(index)?.offset as i64;
-        let first_in_anon = anon.members.first()?.offset as i64;
-        Some((count, anon_tag, first_in_parent - first_in_anon))
-    }
 }
 
 #[cfg(test)]

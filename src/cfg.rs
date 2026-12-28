@@ -300,6 +300,10 @@ impl VarInterner {
 /// The variable an instruction defines, if any. Partial aggregate writes count.
 fn get_instr_dst(instr: &TackyInstr) -> Option<&str> {
     match instr {
+        TackyInstr::Vector(vector) => match &vector.dst {
+            TackyVal::Var(name) => Some(name),
+            _ => None,
+        },
         TackyInstr::Copy {
             dst: TackyVal::Var(n),
             ..

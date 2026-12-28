@@ -122,6 +122,11 @@ pub enum CType {
     /// Pointee metadata lives in FullType. The storage width follows the data model.
     Pointer,
     Void,
+    /// The raw contents of a 16-byte vector register. No C object has this
+    /// type: vector objects are memory, moved through such values.
+    Vector128,
+    /// A 32-byte AVX register.
+    Vector256,
 }
 
 pub fn c_string_bytes(s: &str) -> Vec<u8> {
@@ -172,7 +177,69 @@ pub fn c_string_truncate_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+pub(crate) fn is_frame_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "__builtin_frame_address" | "__builtin_return_address" | "__builtin_extract_return_addr"
+    )
+}
+
+/// Standard memory functions returning void *. In hosted code with an
+/// implicit declaration, assuming int would truncate the result on LP64.
+pub(crate) fn memory_builtin(name: &str) -> Option<(&'static str, Vec<CType>)> {
+    use CType::{Int, Pointer};
+    let size = CType::size_type();
+    Some(match name {
+        "malloc" => ("malloc", vec![size]),
+        "calloc" => ("calloc", vec![size, size]),
+        "realloc" => ("realloc", vec![Pointer, size]),
+        "memchr" => ("memchr", vec![Pointer, Int, size]),
+        "memcpy" => ("memcpy", vec![Pointer, Pointer, size]),
+        "memmove" => ("memmove", vec![Pointer, Pointer, size]),
+        "memset" => ("memset", vec![Pointer, Int, size]),
+        _ => return None,
+    })
+}
+
+/// Library name, common argument and result type, and arity. Keep typeof
+/// and call lowering in agreement, including on targets where long double
+/// has the same representation as double.
+pub(crate) fn real_math_builtin(
+    name: &str,
+    target: Target,
+) -> Option<(&'static str, CType, usize)> {
+    let ld = CType::long_double_for(target);
+    let quad = !target.arch.is_x86() && ld == CType::LongDouble;
+    Some(match name {
+        "__builtin_fma" => ("fma", CType::Double, 3),
+        "__builtin_fmaf" => ("fmaf", CType::Float, 3),
+        "__builtin_fmal" => ("fmal", ld, 3),
+        "__builtin_fabs" => ("fabs", CType::Double, 1),
+        "__builtin_fabsf" => ("fabsf", CType::Float, 1),
+        "__builtin_fabsl" => ("fabsl", ld, 1),
+        "__builtin_copysign" => ("copysign", CType::Double, 2),
+        "__builtin_copysignf" => ("copysignf", CType::Float, 2),
+        "__builtin_copysignl" => ("copysignl", ld, 2),
+        // compiler-rt uses these spellings for IEEE binary128.
+        "__builtin_fabsf128" if quad => ("fabsl", ld, 1),
+        "__builtin_copysignf128" if quad => ("copysignl", ld, 2),
+        "__builtin_pow" => ("pow", CType::Double, 2),
+        "__builtin_powf" => ("powf", CType::Float, 2),
+        "__builtin_sqrtl" => ("sqrtl", ld, 1),
+        "__builtin_atan2l" => ("atan2l", ld, 2),
+        _ => return None,
+    })
+}
+
 impl CType {
+    pub(crate) fn long_double_for(target: Target) -> Self {
+        if target.long_double_size() == 8 {
+            Self::Double
+        } else {
+            Self::LongDouble
+        }
+    }
+
     pub fn plain_char_for(target: Target) -> Self {
         if target.unsigned_char() {
             CType::UnsignedPlainChar
@@ -198,6 +265,8 @@ impl CType {
             CType::Pointer => pointer_size() as i32,
             CType::LongDouble if pointer_size() == 4 => 12,
             CType::Int128 | CType::UInt128 | CType::LongDouble => 16,
+            CType::Vector128 => 16,
+            CType::Vector256 => 32,
             CType::Void => 0,
             CType::Struct => 0, // size tracked via FullType/StructDef
         }
@@ -485,7 +554,9 @@ impl FullType {
     pub fn byte_size(&self) -> usize {
         match self {
             FullType::Scalar(t) => std::cmp::max(t.size() as usize, 1),
-            FullType::Pointer(_) | FullType::Function { .. } => pointer_size(),
+            FullType::Pointer(_) => pointer_size(),
+            // GNU C defines sizeof on a function designator as one byte.
+            FullType::Function { .. } => 1,
             FullType::Array { elem, size } => elem
                 .byte_size()
                 .saturating_mul(array_size_for_layout(*size)),
@@ -580,7 +651,11 @@ impl FullType {
                     ea
                 }
             }
-            FullType::Vector { complex: false, .. } => self.byte_size().clamp(1, 16),
+            FullType::Vector { complex: false, .. } => self
+                .byte_size()
+                .clamp(1, 64)
+                .next_power_of_two()
+                .min(crate::target::max_vector_alignment()),
             FullType::Vector { elem, .. } => elem.alignment(),
             FullType::Struct(_) => 1, // need struct_defs; caller should use alignment_with
         }
@@ -608,10 +683,11 @@ impl FullType {
         }
     }
 
-    /// Array-to-pointer decay
+    /// Array and function designators decay to pointers in value contexts.
     pub fn decay(&self) -> FullType {
         match self {
             FullType::Array { elem, .. } => FullType::Pointer(elem.clone()),
+            FullType::Function { .. } => FullType::Pointer(Box::new(self.clone())),
             other => other.clone(),
         }
     }
@@ -724,7 +800,23 @@ pub struct StructDef {
     pub size: usize,
     pub alignment: usize,
     pub is_union: bool,
+    /// Where the members of anonymous structures and unions were listed.
+    pub anonymous: Vec<AnonymousMember>,
 }
+
+/// An anonymous structure or union, whose members are part of its parent.
+#[derive(Debug, Clone)]
+pub struct AnonymousMember {
+    pub tag: String,
+    /// Position of its first member in the parent, and their number.
+    pub start: usize,
+    pub count: usize,
+    pub offset: usize,
+}
+
+/// Internal builtin that allocates storage for a variable-length array. Unlike
+/// `alloca`, the storage is reclaimed once its declaration's scope ends.
+pub const VLA_ALLOCATOR: &str = "__builtin_rnqcc_vla";
 
 /// System V ABI classification for struct parameter passing
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -848,6 +940,10 @@ impl StructDef {
                     })
                     .collect()
             }
+            // An eight-byte vector has the SSE class whatever its lanes hold.
+            FullType::Vector { complex: false, .. } if mem.size == 8 => {
+                vec![(abs_offset, CType::Double)]
+            }
             FullType::Vector { elem, lanes, .. } => {
                 let elem_size = elem.byte_size_with(struct_defs);
                 if elem_size == 0 {
@@ -962,10 +1058,33 @@ impl StructDef {
         }
     }
 
+    /// The register type of the vectors that make up all of this struct.
+    pub fn vector_member_type(&self, struct_defs: &IndexMap<String, StructDef>) -> Option<CType> {
+        fn of_type(ty: &FullType, defs: &IndexMap<String, StructDef>) -> Option<CType> {
+            match ty {
+                FullType::Struct(tag) => defs.get(tag)?.vector_member_type(defs),
+                FullType::Array { elem, .. } => of_type(elem, defs),
+                FullType::Vector { complex: false, .. } => match ty.byte_size_with(defs) {
+                    8 => Some(CType::Double),
+                    16 => Some(CType::Vector128),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let mut members = self
+            .members
+            .iter()
+            .map(|member| of_type(&member.member_full_type, struct_defs));
+        let first = members.next()??;
+        members.all(|ty| ty == Some(first)).then_some(first)
+    }
+
     /// Return the flattened member fields of an AAPCS64 homogeneous
-    /// floating-point aggregate, if this struct is one.  HFAs contain one to
-    /// four members of the same floating-point type, including members reached
-    /// through nested structs or arrays.
+    /// floating-point or short-vector aggregate, if this struct is one.  They
+    /// contain one to four members of the same type, including members reached
+    /// through nested structs or arrays. A vector's type here is that of the
+    /// register that holds it.
     pub fn hfa_fields_with(
         &self,
         struct_defs: &IndexMap<String, StructDef>,
@@ -975,7 +1094,12 @@ impl StructDef {
             defs: &IndexMap<String, StructDef>,
         ) -> Option<Vec<(usize, CType)>> {
             match ty {
-                FullType::Scalar(elem @ (CType::Float | CType::Double)) => Some(vec![(0, *elem)]),
+                FullType::Vector { complex: false, .. } => match ty.byte_size_with(defs) {
+                    8 => Some(vec![(0, CType::Double)]),
+                    16 => Some(vec![(0, CType::Vector128)]),
+                    _ => None,
+                },
+                FullType::Scalar(elem) if elem.is_floating() => Some(vec![(0, *elem)]),
                 FullType::Struct(tag) => defs.get(tag)?.hfa_fields_with(defs),
                 FullType::Array { elem, size } if (1..=4).contains(size) => {
                     let fields = type_fields(elem, defs)?;
@@ -997,10 +1121,10 @@ impl StructDef {
                     lanes,
                     complex: true,
                 } if *lanes == 2 => {
-                    let FullType::Scalar(ctype @ (CType::Float | CType::Double)) = elem.as_ref()
-                    else {
+                    let ctype = &elem.to_ctype();
+                    if !ctype.is_floating() {
                         return None;
-                    };
+                    }
                     Some(vec![(0, *ctype), (ctype.size() as usize, *ctype)])
                 }
                 _ => None,
@@ -1016,7 +1140,13 @@ impl StructDef {
             return None;
         }
         let mut fields = Vec::new();
+        let all_vectors = self.vector_member_type(struct_defs).is_some();
         for member in &self.members {
+            // A `double` and an eight-byte vector are different types.
+            let ty = &member.member_full_type;
+            if !all_vectors && ty.is_vector() && !ty.is_complex() {
+                return None;
+            }
             let mut member_fields = type_fields(&member.member_full_type, struct_defs)?;
             for (offset, _) in &mut member_fields {
                 *offset = offset.checked_add(member.offset)?;
@@ -1037,7 +1167,7 @@ impl StructDef {
             }
         }
         let (_, elem) = *fields.first()?;
-        if !matches!(elem, CType::Float | CType::Double) {
+        if !elem.is_floating() && elem != CType::Vector128 {
             return None;
         }
         let elem_size = elem.size() as usize;
@@ -1147,8 +1277,10 @@ impl StructDef {
         // unit per declared bit-field type: (declared size, end bit of its unit).
         let mut last_unit: Option<(usize, usize)> = None;
 
+        let mut anonymous = Vec::new();
         for m in members {
             let (m_size, natural_align) = member_size_align(&m.member_full_type, struct_defs)?;
+            let natural_align = m.type_alignment.map_or(natural_align, |a| a.get());
             let member_packed = packed || m.packed;
             let layout_align = if member_packed { 1 } else { natural_align };
             let m_align = m
@@ -1331,6 +1463,12 @@ impl StructDef {
                 if m.name.is_empty() {
                     if let FullType::Struct(nested_tag) = &m.member_full_type {
                         if let Some(nested) = struct_defs.get(nested_tag) {
+                            anonymous.push(AnonymousMember {
+                                tag: nested_tag.clone(),
+                                start: laid_out.len(),
+                                count: nested.members.len(),
+                                offset: 0,
+                            });
                             for nested_member in &nested.members {
                                 laid_out.push(nested_member.clone());
                             }
@@ -1358,6 +1496,12 @@ impl StructDef {
                 if m.name.is_empty() {
                     if let FullType::Struct(nested_tag) = &m.member_full_type {
                         if let Some(nested) = struct_defs.get(nested_tag) {
+                            anonymous.push(AnonymousMember {
+                                tag: nested_tag.clone(),
+                                start: laid_out.len(),
+                                count: nested.members.len(),
+                                offset,
+                            });
                             for nested_member in &nested.members {
                                 let mut flattened = nested_member.clone();
                                 flattened.offset =
@@ -1410,6 +1554,7 @@ impl StructDef {
             size: total_size,
             alignment: max_align,
             is_union,
+            anonymous,
         })
     }
 
@@ -1459,11 +1604,11 @@ fn member_size_align(
             Ok((total, elem_align))
         }
         FullType::Vector { elem, lanes, .. } => {
-            let (elem_size, elem_align) = member_size_align(elem, struct_defs)?;
+            let (elem_size, _) = member_size_align(elem, struct_defs)?;
             let total = elem_size
                 .checked_mul(*lanes)
                 .ok_or_else(|| "struct member vector size is too large".to_string())?;
-            Ok((total, elem_align))
+            Ok((total, ft.alignment_with(struct_defs)))
         }
         FullType::Struct(tag) => {
             if let Some(def) = struct_defs.get(tag) {
@@ -1623,7 +1768,8 @@ pub enum Token {
     FloatLiteral(f64),
     LongDoubleLiteral(String),
     ImaginaryIntLiteral(i64),
-    ImaginaryDoubleLiteral(f64),
+    /// An imaginary constant with the value and type of a floating literal.
+    ImaginaryLiteral(Box<Token>),
     CharLiteral(i64),
     HighByteCharLiteral(i64),
     WideCharLiteral(i64),
@@ -1693,6 +1839,8 @@ pub enum Token {
     AsmStackPointer(Arch),
     AsmArgumentRegister(Arch, char),
     AsmRiscvPointer(FixedPointer),
+    /// Assembler name of the declarator before it: `int f(void) asm("g")`.
+    AsmLabel(String),
     AttributeAlias(String),
     AttributeWeakRef(String),
     /// GNU `cleanup(function)` variable attribute.
@@ -1825,7 +1973,8 @@ pub enum Exp {
     DoubleConstant(f64),
     LongDoubleConstant(LongDouble),
     ImaginaryIntConstant(i64),
-    ImaginaryDoubleConstant(f64),
+    /// The operand is a real floating constant.
+    ImaginaryConstant(Box<Exp>),
     StringLiteral(String),
     WideStringLiteral(String),
     Utf16StringLiteral(String),
@@ -2116,6 +2265,8 @@ pub struct MemberDeclaration {
     pub bit_width: Option<u8>,
     pub flexible_array: bool,
     pub alignment: Option<std::num::NonZeroUsize>,
+    /// Alignment its typedef gives the type, higher or lower than usual.
+    pub type_alignment: Option<std::num::NonZeroUsize>,
     pub packed: bool,
 }
 
@@ -2269,11 +2420,23 @@ impl TackyInlineAsm {
     }
 }
 
+/// A machine instruction that computes `dst` from register operands and has no
+/// other effect. The template refers to `dst` as `%0` and to `args` from `%1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TackyVector {
+    pub template: String,
+    /// `%0` starts out holding `args[0]`, as SSE destinations do.
+    pub tied: bool,
+    pub args: Vec<TackyVal>,
+    pub dst: TackyVal,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TackyInstr {
     SourceLine(SourcePosition),
     Nop,
     InlineAsm(Box<TackyInlineAsm>),
+    Vector(Box<TackyVector>),
     Return(TackyVal),
     Unary {
         op: TackyUnaryOp,
@@ -2325,6 +2488,9 @@ pub enum TackyInstr {
         /// member count).  Chunks are still eightbyte values for x86-64 and
         /// stack layouts; AArch64 splits each chunk into member registers.
         hfa_arg_groups: Vec<(usize, usize, CType, usize)>,
+        /// First arguments of the x86-64 structure groups that need 16-byte
+        /// alignment if they are passed on the stack.
+        aligned_arg_groups: Vec<usize>,
         /// True if the direct call target has a `...` prototype.
         variadic: bool,
         /// Number of flattened TACKY arguments belonging to fixed prototype parameters.
@@ -2543,6 +2709,8 @@ pub use crate::backend::common::{
 #[derive(Debug, Clone)]
 pub struct AsmFunction {
     pub name: String,
+    /// Minimum byte alignment explicitly requested by the declaration.
+    pub alignment: usize,
     pub global: bool,
     pub instructions: Vec<AsmInstr>,
 }
@@ -2706,6 +2874,7 @@ mod tests {
                 bit_width: None,
                 flexible_array: false,
                 alignment: None,
+                type_alignment: None,
                 packed: false,
             },
             MemberDeclaration {
@@ -2715,6 +2884,7 @@ mod tests {
                 bit_width: None,
                 flexible_array: false,
                 alignment: None,
+                type_alignment: None,
                 packed: false,
             },
         ];
@@ -2739,6 +2909,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         }];
         let child = StructDef::from_members("Child", &child_members, &IndexMap::new())?;
@@ -2754,6 +2925,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         }];
         let union = StructDef::from_members_union("U", &union_members, &defs)?;
@@ -2774,6 +2946,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         };
         let float_struct = StructDef::from_members(
@@ -2790,6 +2963,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         };
         let mixed_struct =
@@ -2808,6 +2982,7 @@ mod tests {
                 bit_width: None,
                 flexible_array: false,
                 alignment: None,
+                type_alignment: None,
                 packed: false,
             },
             MemberDeclaration {
@@ -2817,6 +2992,7 @@ mod tests {
                 bit_width: None,
                 flexible_array: false,
                 alignment: None,
+                type_alignment: None,
                 packed: true,
             },
         ];
@@ -2841,6 +3017,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         };
         let vector_struct = StructDef::from_members("Vector", &[member], &IndexMap::new())?;
@@ -2872,6 +3049,7 @@ mod tests {
             size: 8,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         };
 
         assert!(def.flatten_fields(1, &IndexMap::new()).is_empty());
@@ -2895,6 +3073,7 @@ mod tests {
             size: usize::MAX / 2,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         };
         let member = StructMember {
             name: "children".to_string(),
@@ -2916,6 +3095,7 @@ mod tests {
             size: usize::MAX,
             alignment: 8,
             is_union: false,
+            anonymous: Vec::new(),
         };
         let mut defs = IndexMap::new();
         defs.insert("Child".to_string(), child);
@@ -2935,6 +3115,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         };
         let error = StructDef::from_members("Huge", &[member], &IndexMap::new())

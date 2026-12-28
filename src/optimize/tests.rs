@@ -1464,7 +1464,7 @@ fn licm_hoists_inlined_loop_invariant_temp_to_preheader() {
         op: TackyBinaryOp::Add,
         left: v("a"),
         right: TackyVal::Constant(1),
-        dst: v("__rnqcc_inline.0.__rnqcc_tmp.0"),
+        dst: v("__rnqcc_tmp.inline.0.0"),
     };
     let mut func = empty_function(vec![
         TackyInstr::Copy {
@@ -1477,7 +1477,7 @@ fn licm_hoists_inlined_loop_invariant_temp_to_preheader() {
         TackyInstr::Binary {
             op: TackyBinaryOp::Add,
             left: v("i"),
-            right: v("__rnqcc_inline.0.__rnqcc_tmp.0"),
+            right: v("__rnqcc_tmp.inline.0.0"),
             dst: v("__rnqcc_tmp.1"),
         },
         TackyInstr::Copy {
@@ -1497,7 +1497,7 @@ fn licm_hoists_inlined_loop_invariant_temp_to_preheader() {
         "a",
         "i",
         "n",
-        "__rnqcc_inline.0.__rnqcc_tmp.0",
+        "__rnqcc_tmp.inline.0.0",
         "__rnqcc_tmp.1",
         "__rnqcc_tmp.2",
     ]);
@@ -1510,11 +1510,18 @@ fn licm_hoists_inlined_loop_invariant_temp_to_preheader() {
 }
 
 #[test]
-fn licm_does_not_hoist_from_conditional_loop_block() {
+fn licm_speculates_only_operations_that_cannot_trap() {
+    // A division may only run on iterations that reach it. An addition can
+    // be computed early without anyone noticing.
+    assert!(!conditional_operation_is_hoisted(TackyBinaryOp::Div));
+    assert!(conditional_operation_is_hoisted(TackyBinaryOp::Add));
+}
+
+fn conditional_operation_is_hoisted(op: TackyBinaryOp) -> bool {
     let invariant = TackyInstr::Binary {
-        op: TackyBinaryOp::Add,
+        op,
         left: v("a"),
-        right: TackyVal::Constant(1),
+        right: v("n"),
         dst: v("__rnqcc_tmp.0"),
     };
     let mut func = empty_function(vec![
@@ -1562,7 +1569,7 @@ fn licm_does_not_hoist_from_conditional_loop_block() {
 
     let invariant_index = instr_index(&func.body, &invariant);
     let body_label_index = instr_index(&func.body, &TackyInstr::Label("body".to_string()));
-    assert!(invariant_index > body_label_index);
+    invariant_index < body_label_index
 }
 
 #[test]
@@ -2554,6 +2561,7 @@ fn inline_functions_expands_small_straight_line_callee() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2585,7 +2593,7 @@ fn inline_functions_expands_small_straight_line_callee() {
         op: TackyBinaryOp::Add,
         left: v("__rnqcc_inline.0.x"),
         right: TackyVal::Constant(1),
-        dst: v("__rnqcc_inline.0.__rnqcc_tmp.0"),
+        dst: v("__rnqcc_tmp.inline.0.0"),
     }));
     assert_eq!(
         program.symbol_types.get("__rnqcc_inline.0.x"),
@@ -2631,6 +2639,7 @@ fn inline_functions_leaves_global_callee_unchanged() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2676,6 +2685,7 @@ fn inline_functions_leaves_self_call_unchanged() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 0,
                 hidden_return: false,
@@ -2740,6 +2750,7 @@ fn ipcp_rewrites_internal_callee_constant_parameter_uses() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 2,
                 hidden_return: false,
@@ -2801,6 +2812,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2814,6 +2826,7 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
                 memory_arg_blocks: Vec::new(),
                 struct_arg_groups: Vec::new(),
                 hfa_arg_groups: Vec::new(),
+                aligned_arg_groups: Vec::new(),
                 variadic: false,
                 fixed_flat_arg_count: 1,
                 hidden_return: false,
@@ -2838,4 +2851,184 @@ fn ipcp_keeps_parameter_when_call_sites_disagree() {
 
     let scale = function_at(&program, 0);
     assert!(scale.body.contains(&TackyInstr::Return(v("factor"))));
+}
+
+fn full_flags() -> OptimizationFlags {
+    OptimizationFlags {
+        vectorize: false,
+        schedule: false,
+        fold_constants: true,
+        eliminate_unreachable_code: true,
+        propagate_copies: true,
+        eliminate_dead_stores: true,
+        licm: true,
+        eliminate_common_subexpressions: true,
+        inline_functions: true,
+        interprocedural_constant_propagation: true,
+    }
+}
+
+fn self_call(args: Vec<TackyVal>, dst: &str) -> TackyInstr {
+    TackyInstr::FunCall {
+        name: "f".to_string(),
+        fixed_flat_arg_count: args.len(),
+        args,
+        dst: v(dst),
+        stack_arg_indices: HashSet::new(),
+        memory_arg_blocks: Vec::new(),
+        struct_arg_groups: Vec::new(),
+        hfa_arg_groups: Vec::new(),
+        aligned_arg_groups: Vec::new(),
+        variadic: false,
+        hidden_return: false,
+        indirect: false,
+    }
+}
+
+#[test]
+fn tail_recursion_assigns_swapped_arguments_through_a_temporary() {
+    // f(a, b) { if (a) return f(b, a); return b; }
+    let mut func = empty_function(vec![
+        TackyInstr::JumpIfZero(v("a"), "done".to_string()),
+        self_call(vec![v("b"), v("a")], "__rnqcc_tmp.0"),
+        TackyInstr::Return(v("__rnqcc_tmp.0")),
+        TackyInstr::Label("done".to_string()),
+        TackyInstr::Return(v("b")),
+    ]);
+    func.params = vec!["a".to_string(), "b".to_string()];
+    let types = int_types(&["a", "b", "__rnqcc_tmp.0"]);
+    let added = control::eliminate_tail_recursion(&mut func, &types, &HashSet::new());
+
+    assert_eq!(added.len(), 1);
+    let saved = &added[0].0;
+    let copies: Vec<_> = func
+        .body
+        .iter()
+        .filter_map(|instr| match instr {
+            TackyInstr::Copy { src, dst } => Some((src.clone(), dst.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copies,
+        [(v("a"), v(saved)), (v("b"), v("a")), (v(saved), v("b"))]
+    );
+    assert!(!func
+        .body
+        .iter()
+        .any(|instr| matches!(instr, TackyInstr::FunCall { .. })));
+}
+
+#[test]
+fn recursion_keeps_its_frames_when_a_local_address_is_taken() {
+    let body = vec![
+        TackyInstr::GetAddress {
+            src: v("a"),
+            dst: v("p"),
+        },
+        self_call(vec![v("a")], "__rnqcc_tmp.0"),
+        TackyInstr::Return(v("__rnqcc_tmp.0")),
+    ];
+    let mut func = empty_function(body.clone());
+    func.params = vec!["a".to_string()];
+    let mut types = int_types(&["a", "__rnqcc_tmp.0"]);
+    types.insert("p".to_string(), CType::Pointer);
+    control::eliminate_tail_recursion(&mut func, &types, &HashSet::new());
+    assert_eq!(func.body, body);
+}
+
+#[test]
+fn aggregate_members_with_one_shape_become_scalars() {
+    let store = |src, offset| TackyInstr::CopyToOffset {
+        src,
+        dst_name: "s".to_string(),
+        offset,
+    };
+    let load = |offset, dst: &str| TackyInstr::CopyFromOffset {
+        src_name: "s".to_string(),
+        offset,
+        dst: v(dst),
+    };
+    // One wide store of zero clears both members before they are assigned.
+    let clear = store(TackyVal::Constant(0x7_0000_0000), 0);
+    let mixed_widths = vec![
+        clear.clone(),
+        load(4, "__rnqcc_tmp.0"),
+        load(0, "wide"),
+        TackyInstr::Return(v("__rnqcc_tmp.0")),
+    ];
+    let members = vec![
+        clear,
+        store(v("a"), 0),
+        load(0, "__rnqcc_tmp.0"),
+        load(4, "__rnqcc_tmp.1"),
+        TackyInstr::Binary {
+            op: TackyBinaryOp::Add,
+            left: v("__rnqcc_tmp.0"),
+            right: v("__rnqcc_tmp.1"),
+            dst: v("__rnqcc_tmp.2"),
+        },
+        TackyInstr::Return(v("__rnqcc_tmp.2")),
+    ];
+    let run = |body: Vec<TackyInstr>| {
+        let mut func = empty_function(body);
+        func.params = vec!["a".to_string()];
+        let mut types = int_types(&["a", "__rnqcc_tmp.0", "__rnqcc_tmp.1", "__rnqcc_tmp.2"]);
+        types.insert("wide".to_string(), CType::Long);
+        let mut program = program_with_functions(vec![func], types);
+        program.array_sizes.insert("s".to_string(), 8);
+        sroa::replace_aggregates(&mut program, &HashSet::new());
+        function_at(&program, 0).body.clone()
+    };
+    let is_member_access = |instr: &TackyInstr| {
+        matches!(
+            instr,
+            TackyInstr::CopyToOffset { .. } | TackyInstr::CopyFromOffset { .. }
+        )
+    };
+    let split = run(members);
+    assert!(!split.iter().any(is_member_access), "{split:#?}");
+    assert!(split.contains(&TackyInstr::Copy {
+        src: TackyVal::Constant(7),
+        dst: v("s.member4"),
+    }));
+    assert_eq!(run(mixed_widths.clone()), mixed_widths);
+}
+
+#[test]
+fn known_booleans_branch_straight_to_their_destination() {
+    // if (a && b) return 1; return 2;
+    let label = |name: &str| TackyInstr::Label(name.to_string());
+    let set = |value| TackyInstr::Copy {
+        src: TackyVal::Constant(value),
+        dst: v("__rnqcc_tmp.0"),
+    };
+    let mut func = empty_function(vec![
+        TackyInstr::JumpIfZero(v("a"), "false".to_string()),
+        TackyInstr::JumpIfZero(v("b"), "false".to_string()),
+        set(1),
+        TackyInstr::Jump("end".to_string()),
+        label("false"),
+        set(0),
+        label("end"),
+        TackyInstr::JumpIfZero(v("__rnqcc_tmp.0"), "else".to_string()),
+        TackyInstr::Return(TackyVal::Constant(1)),
+        label("else"),
+        TackyInstr::Return(TackyVal::Constant(2)),
+    ]);
+    func.params = vec!["a".to_string(), "b".to_string()];
+    let types = int_types(&["a", "b", "__rnqcc_tmp.0"]);
+    optimize_function(&mut func, &full_flags(), &types, &HashSet::new());
+
+    let branches = func
+        .body
+        .iter()
+        .filter(|instr| {
+            matches!(
+                instr,
+                TackyInstr::JumpIfZero(..) | TackyInstr::JumpIfNotZero(..) | TackyInstr::Jump(_)
+            )
+        })
+        .count();
+    assert_eq!(branches, 2, "{:#?}", func.body);
 }

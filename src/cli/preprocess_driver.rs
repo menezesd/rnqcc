@@ -80,6 +80,26 @@ pub fn format_c_date_time(seconds: i64) -> (String, String) {
     )
 }
 
+/// `__TIMESTAMP__`: when the file was last changed, or `SOURCE_DATE_EPOCH`.
+fn file_timestamp(file: &str) -> String {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let seconds = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .or_else(|| {
+            let modified = std::fs::metadata(file).ok()?.modified().ok()?;
+            let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+            i64::try_from(since.as_secs()).ok()
+        });
+    let Some(seconds) = seconds else {
+        return "??? ??? ?? ??:??:?? ????".to_string();
+    };
+    let weekday = WEEKDAYS[seconds.div_euclid(86_400).rem_euclid(7) as usize];
+    let (date, time) = format_c_date_time(seconds);
+    let (day, year) = date.rsplit_once(' ').unwrap_or((&date, ""));
+    format!("{weekday} {day} {time} {year}")
+}
+
 impl PreprocessorState {
     fn quoted_path(&self, file: &str) -> String {
         let mapped = self.prefix_maps.iter().rev().find_map(|(from, to)| {
@@ -111,7 +131,7 @@ impl PreprocessorState {
     }
 }
 
-/// Expand `line` with an already-converted token macro table.
+/// Expand the condition of an `#if` with an already-converted macro table.
 pub fn expand_macros_with_table(
     line: &str,
     token_macros: &preprocess::macro_expand::MacroTable,
@@ -125,6 +145,7 @@ pub fn expand_macros_with_table(
         file,
         line_number,
         include_level,
+        condition: true,
         state,
     };
     let expanded =
@@ -206,6 +227,7 @@ pub struct LiveMacroExpansionHooks<'a> {
     file: &'a str,
     line_number: usize,
     include_level: usize,
+    condition: bool,
     state: &'a mut PreprocessorState,
 }
 
@@ -234,9 +256,14 @@ impl preprocess::macro_expand::MacroExpansionHooks for LiveMacroExpansionHooks<'
             }
             "__DATE__" => format!("\"{}\"", self.state.date),
             "__TIME__" => format!("\"{}\"", self.state.time),
+            "__TIMESTAMP__" => format!("\"{}\"", file_timestamp(self.file)),
             _ => return Ok(None),
         };
         preprocess::lexer::lex(&replacement).map(Some)
+    }
+
+    fn is_condition(&self) -> bool {
+        self.condition
     }
 
     fn expand_probe_operator(
@@ -394,6 +421,7 @@ pub fn parse_include_tokens(
         file,
         line_number,
         include_level,
+        condition: false,
         state,
     };
     let expanded =
@@ -623,6 +651,7 @@ pub fn expand_preprocessor_tokens_with_table(
         file,
         line_number,
         include_level,
+        condition: false,
         state,
     };
     preprocess::macro_expand::expand_macros_with_hooks(tokens, token_macros, &mut hooks)
@@ -1528,8 +1557,20 @@ pub fn include_virtual_compat_header(name: &str, macros: &mut HashMap<String, Ma
                     "__builtin_va_start(ap, ## __VA_ARGS__)",
                 ),
                 ("va_end", vec!["ap"], false, "__builtin_va_end(ap)"),
-                ("va_copy", vec!["dst", "src"], false, "((dst) = (src))"),
-                ("__va_copy", vec!["dst", "src"], false, "((dst) = (src))"),
+                // SysV x86-64 uses an array of one record, so assignment
+                // cannot implement va_copy across targets.
+                (
+                    "va_copy",
+                    vec!["dst", "src"],
+                    false,
+                    "__builtin_va_copy(dst, src)",
+                ),
+                (
+                    "__va_copy",
+                    vec!["dst", "src"],
+                    false,
+                    "__builtin_va_copy(dst, src)",
+                ),
                 (
                     "va_arg",
                     vec!["ap", "type"],
@@ -4609,6 +4650,7 @@ fn flush_pending_source(
         file: &pending_source.logical_file,
         line_number: pending_source.start_line,
         include_level,
+        condition: false,
         state,
     };
     let expanded_tokens =
@@ -4970,6 +5012,32 @@ pub const AARCH64_UNSUPPORTED_FEATURE_MACROS: &[&str] = &[
     "__ARM_FEATURE_RNG",
     "__ARM_FEATURE_LS64",
     "__ARM_FEATURE_CRC32",
+];
+
+/// The same for x86. A Darwin host's preprocessor predefines the SSE ones.
+pub const X86_UNSUPPORTED_FEATURE_MACROS: &[&str] = &[
+    "__MMX__",
+    "__SSE__",
+    "__SSE2__",
+    "__SSE3__",
+    "__SSSE3__",
+    "__SSE4_1__",
+    "__SSE4_2__",
+    "__SSE4A__",
+    "__AVX__",
+    "__AVX2__",
+    "__AVX512F__",
+    "__AVX512BW__",
+    "__AVX512VL__",
+    "__F16C__",
+    "__FMA__",
+    "__AES__",
+    "__PCLMUL__",
+    "__SHA__",
+    "__BMI__",
+    "__BMI2__",
+    "__LZCNT__",
+    "__POPCNT__",
 ];
 
 /// Architecture identity and ABI macros of rnqcc's AArch64 model, shared by
@@ -5821,7 +5889,11 @@ pub fn seed_internal_predefined_macros(macros: &mut HashMap<String, MacroDef>, t
                 "API_UNAVAILABLE_BEGIN",
                 "API_UNAVAILABLE_END",
             ] {
-                define_builtin_macro(macros, name, "");
+                if name.ends_with("_BEGIN") {
+                    define_empty_function_macro(macros, name, true);
+                } else {
+                    define_builtin_macro(macros, name, "");
+                }
             }
         }
     }
@@ -5861,25 +5933,58 @@ pub fn push_linux_gcc_include_dirs(dirs: &mut Vec<PathBuf>, target: &Target) {
     }
 }
 
-/// Directory holding rnqcc's portable `<arm_neon.h>` (NEON intrinsics as
-/// GNU vector element loops). It is searched before the system headers on
-/// AArch64 so code that includes the header unconditionally still builds.
-pub fn neon_shim_include_dir() -> Option<PathBuf> {
+/// Directory holding rnqcc's own headers for the vector intrinsics and the
+/// other instructions of an architecture. It is searched before the system
+/// headers, whose versions rely on the builtins of another compiler.
+pub fn intrinsic_header_dir(arch: Arch) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
-    const HEADER: &str = include_str!("../virtual_headers/arm_neon.h");
-    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
+    const ARM: &[(&str, &str)] = &[
+        (
+            "rnqcc_arm_types.h",
+            include_str!("../virtual_headers/rnqcc_arm_types.h"),
+        ),
+        ("arm_neon.h", include_str!("../virtual_headers/arm_neon.h")),
+        ("arm_acle.h", include_str!("../virtual_headers/arm_acle.h")),
+    ];
+    const X86_ALL: &str = "#include <rnqcc_x86_intrinsics.h>\n";
+    const X86: &[(&str, &str)] = &[
+        (
+            "rnqcc_x86_intrinsics.h",
+            include_str!("../virtual_headers/rnqcc_x86_intrinsics.h"),
+        ),
+        ("mmintrin.h", X86_ALL),
+        ("xmmintrin.h", X86_ALL),
+        ("emmintrin.h", X86_ALL),
+        ("pmmintrin.h", X86_ALL),
+        ("tmmintrin.h", X86_ALL),
+        ("smmintrin.h", X86_ALL),
+        ("nmmintrin.h", X86_ALL),
+        ("wmmintrin.h", X86_ALL),
+        ("popcntintrin.h", X86_ALL),
+        ("immintrin.h", X86_ALL),
+        ("x86intrin.h", X86_ALL),
+    ];
+    static ARM_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static X86_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let (headers, dir) = match arch {
+        Arch::AArch64 => (ARM, &ARM_DIR),
+        Arch::X86_64 => (X86, &X86_DIR),
+        _ => return None,
+    };
+    dir.get_or_init(|| {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        HEADER.hash(&mut hasher);
+        headers.hash(&mut hasher);
         let dir = std::env::temp_dir().join(format!("rnqcc-shims-{:016x}", hasher.finish()));
-        let header = dir.join("arm_neon.h");
-        if std::fs::read_to_string(&header).is_ok_and(|text| text == HEADER) {
-            return Some(dir);
+        for (name, text) in headers {
+            let header = dir.join(name);
+            if std::fs::read_to_string(&header).is_ok_and(|found| found == *text) {
+                continue;
+            }
+            std::fs::create_dir_all(&dir).ok()?;
+            let staging = dir.join(format!("{name}.{}.tmp", std::process::id()));
+            std::fs::write(&staging, text).ok()?;
+            std::fs::rename(&staging, &header).ok()?;
         }
-        std::fs::create_dir_all(&dir).ok()?;
-        let staging = dir.join(format!("arm_neon.h.{}.tmp", std::process::id()));
-        std::fs::write(&staging, HEADER).ok()?;
-        std::fs::rename(&staging, &header).ok()?;
         Some(dir)
     })
     .clone()
@@ -6688,6 +6793,9 @@ pub fn internal_preprocess(
             define_builtin_macro(&mut macros, name, value);
         }
     }
+    for (name, value) in cpu_features::feature_macros(invocation.target, invocation.std_flags) {
+        define_builtin_macro(&mut macros, name, value);
+    }
     apply_language_standard(&mut macros, invocation.std_flags);
     apply_optimization_flags(&mut macros, invocation.std_flags);
     apply_codegen_flags(&mut macros, invocation.target, invocation.std_flags);
@@ -6741,8 +6849,8 @@ pub fn internal_preprocess(
     }
     let mut effective_include_paths = invocation.include_paths.clone();
     effective_include_paths.append_system_defaults(invocation.target, invocation.sysroot);
-    if invocation.target.arch == Arch::AArch64 && effective_include_paths.use_standard_system {
-        if let Some(dir) = neon_shim_include_dir() {
+    if effective_include_paths.use_standard_system {
+        if let Some(dir) = intrinsic_header_dir(invocation.target.arch) {
             effective_include_paths.system.insert(0, dir);
         }
     }
@@ -7021,7 +7129,10 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 "-D__SIZEOF_LONG_DOUBLE__={}",
                 invocation.target.long_double_size()
             )));
-            args.extend(external_cpp_target_macro_args(invocation.target));
+            args.extend(external_cpp_target_macro_args(
+                invocation.target,
+                invocation.extra_preprocessor_args,
+            ));
             args.extend(include_args(
                 invocation.include_paths,
                 invocation.macro_includes,
@@ -7030,10 +7141,8 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
             if let Some(sysroot) = invocation.sysroot {
                 args.extend([OsString::from("-isysroot"), OsString::from(sysroot)]);
             }
-            if invocation.target.arch == Arch::AArch64
-                && invocation.include_paths.use_standard_system
-            {
-                if let Some(dir) = neon_shim_include_dir() {
+            if invocation.include_paths.use_standard_system {
+                if let Some(dir) = intrinsic_header_dir(invocation.target.arch) {
                     args.extend([OsString::from("-isystem"), dir.into_os_string()]);
                 }
             }
@@ -7044,6 +7153,12 @@ pub fn preprocess(invocation: PreprocessInvocation<'_>) -> Result<PreprocessedSo
                 }
                 if invocation.target.arch.uses_llvm() && arg.to_string_lossy().starts_with("-m") {
                     // The system preprocessor can target a different machine.
+                    continue;
+                }
+                if invocation.target.arch == Arch::X86_64
+                    && cpu_features::is_x86_option(&arg.to_string_lossy())
+                {
+                    // Already spelled out as macros.
                     continue;
                 }
                 if invocation.target.arch == Arch::X86_64 && arg == "-mcmodel=kernel" {

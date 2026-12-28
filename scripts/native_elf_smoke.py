@@ -2,16 +2,19 @@
 """Execute native objects in Unicorn and compare with host C (requires pyelftools)."""
 import argparse
 import ctypes
-from pathlib import Path
 import random
 import subprocess
 import tempfile
+from pathlib import Path
 
-from elftools.elf.elffile import ELFFile
 import unicorn as uc
-from unicorn import arm64_const as arm, riscv_const as rv, x86_const as x
+from elftools.elf.elffile import ELFFile
+from unicorn import arm64_const as arm
+from unicorn import riscv_const as rv
+from unicorn import x86_const as x
 
 SOURCE = """
+extern int compare(int, int, int) __attribute__((aligned(64)));
 int accumulate(int a, int b, int n) {
     int total = 0;
     for (int i = 0; i < n; i++) {
@@ -147,6 +150,29 @@ def execute(cpu, arch, start, args, *, stack=STACK, stop=STOP):
     return ctypes.c_int(cpu.reg_read(result)).value
 
 
+def check_locations(elf, starts, source, mode):
+    """Check every rnqcc function, including ten, which Clang calls directly."""
+    dwarf = elf.get_dwarf_info()
+    unit = next(dwarf.iter_CUs())
+    producer = unit.get_top_DIE().attributes.get("DW_AT_producer")
+    if producer is None or not producer.value.startswith(b"rnqcc"):
+        raise ValueError(f"{mode}: expected debug info produced by rnqcc, got {producer}")
+    program = dwarf.line_program_for_CU(unit)
+    first_file = 1 if unit['version'] < 5 else 0
+    files = {i: entry.name.rsplit(b'/', 1)[-1]
+             for i, entry in enumerate(program['file_entry'], first_file)}
+    locations = {row.state.address: (files.get(row.state.file), row.state.line)
+                 for row in program.get_entries() if row.state and not row.state.end_sequence}
+    for name, start in starts.items():
+        if name == 'mixed':  # Compiled separately by Clang.
+            continue
+        line = next(i for i, text in enumerate(SOURCE.splitlines(), 1)
+                    if text.startswith(f'int {name}('))
+        if locations.get(start) != (source.name.encode(), line):
+            raise ValueError(f'{mode}: expected {source.name}:{line} for {name}, '
+                             f'got {locations.get(start)}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rnqcc', type=Path, default=Path('target/release/rnqcc'))
@@ -154,7 +180,8 @@ def main():
     parser.add_argument('--clang', default='clang', help='cross compiler for mixed calls')
     parser.add_argument('--seed', type=int, default=49291)
     parser.add_argument("--target", choices=MODES, action="append")
-    parser.add_argument("--driver", choices=["standalone","O0","O2"], default="standalone")
+    parser.add_argument("--driver", choices=["standalone", "O0", "O2"], default="standalone",
+                        help="use --experimental-elf or the regular --native-elf -c driver at O0 or O2")
     options = parser.parse_args()
     rng = random.Random(options.seed)
     cases = [(0, 0, 0), (-5, -5, 4)] + [
@@ -166,7 +193,18 @@ def main():
         lib = src.with_suffix('.so')
         subprocess.run([options.cc, '-shared', '-fPIC', '-O2', src, '-o', lib], check=True)
         oracle = ctypes.CDLL(str(lib))
-        src.write_text(SOURCE)
+        if options.driver == "standalone":
+            src.write_text(SOURCE)
+        else:
+            # Exercise header preprocessing and the return to probe.c in
+            # the line table. The standalone entry point accepts plain C.
+            src.with_name("shared.h").write_text(
+                f"#if defined(__OPTIMIZE__) != {int(options.driver == 'O2')}\n"
+                '#error "unexpected optimization mode"\n'
+                "#endif\n"
+                "extern int shared;\n"
+            )
+            src.write_text(SOURCE.replace("extern int shared;", '#include "shared.h"'))
         caller = src.with_name('caller.c')
         caller.write_text(CALLER)
         driver = caller.with_suffix('.o')
@@ -212,23 +250,19 @@ def main():
                         if section['sh_addr'] + section['sh_size'] >= STOP:
                             raise ValueError("test image overlaps stack or sentinel")
                         cpu.mem_write(section['sh_addr'], section.data())
-                dwarf = elf.get_dwarf_info()
-                unit = next(dwarf.iter_CUs())
-                rows = dwarf.line_program_for_CU(unit).get_entries()
-                lines = {row.state.address: row.state.line for row in rows
-                         if row.state and not row.state.end_sequence}
                 symbols = elf.get_section_by_name('.symtab')
+                starts = {name: symbols.get_symbol_by_name(name)[0]['st_value']
+                          for name in [*NAMES, 'ten']}
+                if starts['compare'] % 64:
+                    raise ValueError(f'{options.driver} {arch}: compare lost its 64-byte alignment')
+                check_locations(elf, starts, src, f'{options.driver} {arch}')
                 for name in NAMES:
-                    start = symbols.get_symbol_by_name(name)[0]['st_value']
-                    line = lines.get(start)
-                    if options.driver != 'O2' and name != 'mixed' and (not line or f'int {name}(' not in SOURCE.splitlines()[line - 1]):
-                        raise ValueError(f'{arch}: incorrect DWARF line for {name}')
                     for args in cases:
                         expected = getattr(oracle, name)(*args)
-                        actual = execute(cpu, arch, start, args)
+                        actual = execute(cpu, arch, starts[name], args)
                         if actual != expected:
                             raise AssertionError(f'{arch} {name}{args}: {actual} != {expected}')
-            print(f'{arch}: {len(cases) * len(NAMES)} comparisons passed', flush=True)
+            print(f'{options.driver} {arch}: {len(cases) * len(NAMES)} comparisons passed', flush=True)
 
 
 if __name__ == '__main__':

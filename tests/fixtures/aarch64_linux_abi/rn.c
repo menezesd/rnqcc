@@ -47,6 +47,25 @@ int rn_variadic(int first, ...) {
     return sizeof(ap) == 32 && first == 7 && sum == 55 && x == 1 && y == 1 && d == 2.5;
 }
 
+int host_pairs(double, ...);
+
+int rn_pairs(double first, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, first);
+    _Complex float a = __builtin_va_arg(ap, _Complex float);
+    _Complex double b = __builtin_va_arg(ap, _Complex double);
+    _Complex float c = __builtin_va_arg(ap, _Complex float);
+    // With only v7 free, the whole pair and the following double spill.
+    _Complex double d = __builtin_va_arg(ap, _Complex double);
+    double tail = __builtin_va_arg(ap, double);
+    long word = __builtin_va_arg(ap, long);
+    __builtin_va_end(ap);
+    return first == 1 && __real__ a == 8 && __imag__ a == 9 &&
+           __real__ b == 10 && __imag__ b == 11 &&
+           __real__ c == 8 && __imag__ c == 9 &&
+           __real__ d == 10 && __imag__ d == 11 && tail == 12 && word == 13;
+}
+
 typedef unsigned Vec __attribute__((vector_size(16)));
 typedef unsigned short Half __attribute__((vector_size(8)));
 Vec host_add(Vec, Vec);
@@ -110,6 +129,8 @@ int main(void) {
     struct pair q = host_hfa(p);
     struct big r = host_big(b, 4);
     _Complex float z; __real__ z = 8; __imag__ z = 9;
+    _Complex double w2; __real__ w2 = 10; __imag__ w2 = 11;
+    if (!host_pairs(1, z, w2, z, w2, 12.0, 13L)) return 30;
     if (host_wide(5,w,7) != ((1L<<36)+12)) return 21;
     if (host_spill(1,2,3,4,5,6,7,w,9) != ((1L<<36)+37)) return 22;
     if (host_hfa_spill(1,2,3,4,5,6,7,8,p,7) != 49) return 23;

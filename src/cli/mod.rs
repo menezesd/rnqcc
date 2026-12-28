@@ -823,8 +823,12 @@ pub fn normalize_driver_arg_text(text: &str) -> Vec<OsString> {
             normalized.push(OsString::from("--linker-arg"));
             normalized.push(OsString::from(text));
         }
-        // Link-time-optimization and profiling switches only affect object
-        // contents; the host preprocessor may reject GCC-only spellings.
+        _ if text == "-flto" || text.starts_with("-flto=") => {
+            normalized.push(OsString::from("--lto"));
+        }
+        "-fno-lto" => normalized.push(OsString::from("--no-lto")),
+        // These switches only affect object contents; the host preprocessor
+        // may reject GCC-only spellings.
         _ if text.starts_with("-flto")
             || text == "-ffat-lto-objects"
             || text == "-fno-fat-lto-objects"
@@ -921,6 +925,7 @@ fn previous_option_takes_value(normalized: &[OsString]) -> bool {
                     | "--linker-arg"
                     | "--assembler-arg"
                     | "--Xpreprocessor"
+                    | "--lto-origin"
                     | "--include"
                     | "--imacros"
                     | "--iquote"
@@ -1185,6 +1190,8 @@ pub enum InputKind {
     Library,
 }
 
+mod cpu_features;
+mod lto;
 mod preprocess_driver;
 pub use preprocess_driver::*;
 
@@ -1212,43 +1219,79 @@ pub struct CompileInvocation<'a> {
     pic: bool,
     no_jump_tables: bool,
     no_unwind_tables: bool,
+    vectorizer: optimize::vectorize::Options,
+    no_sibling_calls: bool,
+    frame_pointer: bool,
+    avx: bool,
+    no_vector_registers: bool,
     short_wchar: bool,
     unsigned_char: Option<bool>,
     keep_temps: bool,
     cleanup_preprocessed: bool,
     dumps: compile::DumpOptions,
     warnings: compile::WarningOptions,
+    /// More sources to compile as one with the first, and their origins.
+    joined: &'a [(String, String)],
+    whole_program: bool,
+    /// Receives the preprocessed source.
+    source_text: Option<&'a mut String>,
+}
+
+/// Applies the packing pragmas that are left in a preprocessed file. If the
+/// file may not be changed, returns the path of a changed copy.
+fn apply_pragma_pack(
+    path: &str,
+    in_place: bool,
+    source_text: Option<&mut String>,
+) -> Result<Option<String>, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let packed = apply_pragma_pack_to_preprocessed_text(&text)?;
+    let changed = packed != text;
+    if let Some(source_text) = source_text {
+        *source_text = text;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let copy = (!in_place)
+        .then(|| temp_path_for(path, 0, "i"))
+        .transpose()?;
+    let target = copy.as_deref().unwrap_or(path);
+    std::fs::write(target, packed).map_err(|err| format!("could not rewrite {target}: {err}"))?;
+    Ok(copy)
 }
 
 pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
     // External preprocessors leave `#pragma pack` in their output. Generated
     // temp files are rewritten in place; a user-supplied `.i` is rewritten
     // into a temporary copy so the input file is left untouched.
-    let mut source = invocation.preprocessed_src.to_string();
-    let mut packed_copy = false;
-    if let Ok(text) = std::fs::read_to_string(invocation.preprocessed_src) {
-        let packed = apply_pragma_pack_to_preprocessed_text(&text)?;
-        if packed != text {
-            if !invocation.cleanup_preprocessed {
-                source = temp_path_for(invocation.preprocessed_src, 0, "i")?;
-                packed_copy = true;
-            }
-            std::fs::write(&source, packed)
-                .map_err(|err| format!("could not rewrite {}: {}", source, err))?;
-        }
+    let copy = apply_pragma_pack(
+        invocation.preprocessed_src,
+        invocation.cleanup_preprocessed,
+        invocation.source_text,
+    )?;
+    let packed_copy = copy.is_some();
+    let source = copy.unwrap_or_else(|| invocation.preprocessed_src.to_string());
+    for (path, _) in invocation.joined {
+        apply_pragma_pack(path, true, None)?;
     }
     let invocation = CompileInvocation {
         preprocessed_src: &source,
         cleanup_preprocessed: invocation.cleanup_preprocessed || packed_copy,
+        source_text: None,
         ..invocation
     };
+    let mut sources = vec![(source.clone(), invocation.origin.to_string())];
+    sources.extend_from_slice(invocation.joined);
     let object = (*invocation.stage == Stage::Object && invocation.integrated_as)
         .then(|| temp_path_for(&source, 0, "o"))
         .transpose()?;
-    let compile_outcome = compile::compile_source(
+    let compile_outcome = compile::compile_sources(
         invocation.stage,
-        invocation.preprocessed_src,
-        invocation.origin,
+        &sources,
+        invocation.whole_program,
         compile::CompileOptions {
             target: invocation.target,
             opt_flags: invocation.opt_flags,
@@ -1271,6 +1314,11 @@ pub fn do_compile(invocation: CompileInvocation<'_>) -> Result<String, String> {
                 data_sections: invocation.data_sections,
                 no_jump_tables: invocation.no_jump_tables,
                 no_unwind_tables: invocation.no_unwind_tables,
+                vectorizer: invocation.vectorizer,
+                no_sibling_calls: invocation.no_sibling_calls,
+                frame_pointer: invocation.frame_pointer,
+                avx: invocation.avx,
+                no_vector_registers: invocation.no_vector_registers,
             },
             dumps: invocation.dumps,
             warnings: invocation.warnings,
@@ -1296,7 +1344,7 @@ pub fn gcc_arch_args(target: &Target) -> Vec<&'static str> {
     target.cc_arch_args()
 }
 
-pub fn external_cpp_target_macro_args(target: &Target) -> Vec<OsString> {
+pub fn external_cpp_target_macro_args(target: &Target, flags: &[OsString]) -> Vec<OsString> {
     let mut args = Vec::new();
     for name in [
         "__x86_64__",
@@ -1315,10 +1363,16 @@ pub fn external_cpp_target_macro_args(target: &Target) -> Vec<OsString> {
     ] {
         args.push(OsString::from(format!("-U{name}")));
     }
-    // Libraries such as xxHash include <arm_neon.h> (or use ACLE, FP16, and
-    // crypto intrinsics) when these are set; rnqcc cannot compile those.
-    for name in preprocess_driver::AARCH64_UNSUPPORTED_FEATURE_MACROS {
+    // Libraries use the intrinsics that these announce, so set only the ones
+    // for which the built-in headers have them.
+    for name in preprocess_driver::AARCH64_UNSUPPORTED_FEATURE_MACROS
+        .iter()
+        .chain(preprocess_driver::X86_UNSUPPORTED_FEATURE_MACROS)
+    {
         args.push(OsString::from(format!("-U{name}")));
+    }
+    for (name, value) in cpu_features::feature_macros(target, flags) {
+        args.push(OsString::from(format!("-D{name}={value}")));
     }
     if target.arch == Arch::AArch64 {
         for (name, value) in preprocess_driver::aarch64_identity_macros(target) {
@@ -1412,6 +1466,44 @@ pub fn output_requires_single_input(stage: &Stage) -> bool {
     stage.output_requires_single_input()
 }
 
+/// Writes the object for generated assembly with the built-in assembler. If
+/// that has no support for something in it, returns false, and the caller has
+/// to use the host's assembler.
+fn assemble_built_in(assembly: &str, object: &str, target: &Target, debug: bool) -> bool {
+    let assembled = std::fs::read_to_string(assembly)
+        .map_err(|err| err.to_string())
+        .and_then(|text| rnqcc::assembler::assemble(&text, target))
+        .and_then(|bytes| write_output_bytes(object, &bytes));
+    if let (Err(reason), true) = (&assembled, debug) {
+        eprintln!("rnqcc: note: using the host's assembler for {assembly}: {reason}");
+    }
+    assembled.is_ok()
+}
+
+/// The inputs of a link, with generated assembly files replaced by objects
+/// where possible.
+fn assemble_inputs(inputs: &[DriverArtifact], target: &Target, debug: bool) -> Vec<DriverArtifact> {
+    let assemble = |artifact: &DriverArtifact| {
+        if !artifact.generated || extension(&artifact.path) != "s" {
+            return None;
+        }
+        let object = temp_path_for(&artifact.path, 0, "o").ok()?;
+        let done = assemble_built_in(&artifact.path, &object, target, debug);
+        let unused = if done { &artifact.path } else { &object };
+        let _ = std::fs::remove_file(unused);
+        done.then_some(object)
+    };
+    inputs
+        .iter()
+        .map(|artifact| DriverArtifact {
+            src: artifact.src.clone(),
+            path: assemble(artifact).unwrap_or_else(|| artifact.path.clone()),
+            generated: artifact.generated,
+            unit: None,
+        })
+        .collect()
+}
+
 pub struct LinkInvocation<'a> {
     cc: &'a str,
     inputs: &'a [DriverArtifact],
@@ -1498,12 +1590,20 @@ pub struct DriverOptions<'a> {
     linker_args: Vec<OsString>,
     assembler_args: Vec<OsString>,
     extra_preprocessor_args: Vec<OsString>,
+    /// Join the inputs of a link.
+    lto: bool,
+    /// Options to repeat when a source is compiled again for a link.
+    lto_args: Option<Vec<String>>,
+    /// Original names of the sources, which are to be compiled as one.
+    lto_origins: Vec<String>,
+    lto_whole_program: bool,
 }
 
 pub struct DriverArtifact {
     src: String,
     path: String,
     generated: bool,
+    unit: Option<lto::Unit>,
 }
 
 /// Merge `-D` and `-U` values back into command-line order.
@@ -1531,8 +1631,7 @@ fn ordered_cli_macros(matches: &clap::ArgMatches) -> Vec<preprocess_driver::CliM
         .collect()
 }
 
-/// Whether `extern inline`/`inline` follow GNU89 rules: C90 modes, or an
-/// explicit `-fgnu89-inline` (the last of it and `-fno-gnu89-inline` wins).
+/// Whether the last vectorization flag, if any, turns it on.
 fn vectorization_flag(args: &[OsString]) -> Option<bool> {
     args.iter().rev().find_map(|arg| match arg.to_str()? {
         "-ftree-vectorize" | "-ftree-loop-vectorize" | "-fvectorize" => Some(true),
@@ -1541,6 +1640,27 @@ fn vectorization_flag(args: &[OsString]) -> Option<bool> {
     })
 }
 
+/// Which reorderings the arithmetic flags allow; the last flag wins.
+fn vectorizer_options(args: &[OsString]) -> optimize::vectorize::Options {
+    let mut options = optimize::vectorize::Options::default();
+    for arg in args.iter().filter_map(|arg| arg.to_str()) {
+        match arg {
+            "-ffast-math" | "-fassociative-math" | "-funsafe-math-optimizations" => {
+                options.reassociate = true
+            }
+            "-fno-fast-math" | "-fno-associative-math" | "-fno-unsafe-math-optimizations" => {
+                options.reassociate = false
+            }
+            "-fwrapv" | "-fno-strict-overflow" => options.wrapv = true,
+            "-fno-wrapv" | "-fstrict-overflow" => options.wrapv = false,
+            _ => {}
+        }
+    }
+    options
+}
+
+/// Whether `extern inline`/`inline` follow GNU89 rules: C90 modes, or an
+/// explicit `-fgnu89-inline` (the last of it and `-fno-gnu89-inline` wins).
 fn gnu89_inline_semantics(preprocessor_args: &[OsString]) -> bool {
     let mut gnu89 = false;
     for arg in preprocessor_args.iter().filter_map(|arg| arg.to_str()) {
@@ -1848,6 +1968,10 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         linker_args,
         assembler_args,
         extra_preprocessor_args,
+        lto,
+        lto_args,
+        lto_origins,
+        lto_whole_program,
     } = options;
 
     let input_kinds: Vec<InputKind> = sources
@@ -1889,7 +2013,15 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         return Err("-o is only valid when producing preprocessed source, assembly, an object file, or an executable".to_string());
     }
 
-    if output.is_some() && sources.len() != 1 && output_requires_single_input(&stage) {
+    let join_sources = !lto_origins.is_empty();
+    if join_sources && lto_origins.len() != sources.len() {
+        return Err("--lto-origin must be given for every input".to_string());
+    }
+    if output.is_some()
+        && sources.len() != 1
+        && !join_sources
+        && output_requires_single_input(&stage)
+    {
         let mode = match stage {
             Stage::Preprocess => "-E",
             Stage::Assembly => "-S",
@@ -1935,6 +2067,16 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 .filter_map(|a| a.to_str())
                 .find(|a| matches!(*a, "-fintegrated-as" | "-fno-integrated-as"))
                 == Some("-fintegrated-as"));
+    // Debug information needs the host's assembler.
+    let built_in_as = rnqcc::assembler::supports(&target)
+        && !integrated_as
+        && !dumps.debug_info
+        && assembler_args.is_empty()
+        && extra_preprocessor_args
+            .iter()
+            .rev()
+            .find(|arg| *arg == "-fintegrated-as" || *arg == "-fno-integrated-as")
+            .is_none_or(|arg| arg == "-fintegrated-as");
     let assembler_arch = if target.arch == Arch::AArch64 {
         assembler_args
             .iter()
@@ -2010,6 +2152,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                         src: src.to_string(),
                         path: src.to_string(),
                         generated: false,
+                        unit: None,
                     });
                     continue;
                 }
@@ -2018,6 +2161,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                         src: src.to_string(),
                         path: src.to_string(),
                         generated: false,
+                        unit: None,
                     });
                     continue;
                 }
@@ -2026,6 +2170,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                         src: src.to_string(),
                         path: src.to_string(),
                         generated: false,
+                        unit: None,
                     });
                     continue;
                 }
@@ -2128,6 +2273,7 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 src: src.to_string(),
                 path: preprocessed_name.path,
                 generated: preprocessed_name.generated,
+                unit: None,
             };
             if preprocess_asm && stage == Stage::Assembly && output.is_none() {
                 let dest = default_output_name(src, "s");
@@ -2147,10 +2293,24 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             compiled.push(artifact);
             continue;
         }
+        let x86_extensions = cpu_features::x86_extensions(&target, &extra_preprocessor_args);
+        let joined: Vec<(String, String)> = sources
+            .iter()
+            .zip(&lto_origins)
+            .skip(1)
+            .map(|(path, origin)| (path.to_string(), origin.clone()))
+            .collect();
+        let lto_args = lto_args
+            .as_ref()
+            .filter(|_| matches!(stage, Stage::Object | Stage::Executable) && !integrated_as);
+        let mut source_text = String::new();
         let mut assembly_name = match do_compile(CompileInvocation {
             stage: &stage,
             preprocessed_src: &preprocessed_name.path,
-            origin: src,
+            origin: lto_origins.first().map_or(src, String::as_str),
+            joined: &joined,
+            whole_program: lto_whole_program,
+            source_text: lto_args.is_some().then_some(&mut source_text),
             target: &target,
             opt_flags,
             no_coalescing,
@@ -2206,6 +2366,21 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                     && !sync.unwrap_or(false)
                     && !asynchronous.unwrap_or(false)
             },
+            vectorizer: vectorizer_options(&extra_preprocessor_args),
+            avx: x86_extensions.contains("avx"),
+            no_vector_registers: target.arch == Arch::X86_64 && !x86_extensions.contains("sse2"),
+            frame_pointer: extra_preprocessor_args
+                .iter()
+                .rev()
+                .find(|arg| *arg == "-fomit-frame-pointer" || *arg == "-fno-omit-frame-pointer")
+                .is_some_and(|arg| arg == "-fno-omit-frame-pointer"),
+            no_sibling_calls: extra_preprocessor_args
+                .iter()
+                .rev()
+                .find(|arg| {
+                    *arg == "-foptimize-sibling-calls" || *arg == "-fno-optimize-sibling-calls"
+                })
+                .is_some_and(|arg| arg == "-fno-optimize-sibling-calls"),
             kernel_code_model: extra_preprocessor_args
                 .iter()
                 .rev()
@@ -2235,6 +2410,11 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                 return Err(error);
             }
         };
+        let unit = lto_args.map(|args| lto::Unit {
+            args: args.clone(),
+            origin: src.to_string(),
+            source: source_text,
+        });
         let mut assembly_generated = true;
         if stage == Stage::Assembly && output.is_none() {
             let final_asm = default_output_name(src, "s");
@@ -2249,7 +2429,11 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             src: src.to_string(),
             path: assembly_name,
             generated: assembly_generated,
+            unit,
         });
+        if join_sources {
+            break;
+        }
     }
 
     if dependency_options.emit && !dependency_options.side_effect {
@@ -2381,13 +2565,31 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
             } else if !matches!(ext, "s" | "S") || language == Some("assembler") {
                 args.extend(["-x".into(), "assembler".into()]);
             }
+            let payload = match &artifact.unit {
+                Some(unit) => match unit.append_to(&artifact.path, &target) {
+                    Ok(payload) => Some(payload),
+                    Err(error) => {
+                        cleanup_generated_artifacts(&compiled, keep_temps || debug);
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
             args.extend([
                 "-c".into(),
                 artifact.path.as_str().into(),
                 "-o".into(),
                 assembler_output.into(),
             ]);
-            if !debug && !keep_temps {
+            if built_in_as
+                && artifact.generated
+                && extension(&artifact.path) == "s"
+                && assemble_built_in(&artifact.path, assembler_output, &target, debug)
+            {
+                if !debug && !keep_temps {
+                    let _ = std::fs::remove_file(&artifact.path);
+                }
+            } else if !debug && !keep_temps {
                 let result = run_command(cc, args);
                 if artifact.generated {
                     let _ = std::fs::remove_file(&artifact.path);
@@ -2401,6 +2603,9 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
                     cleanup_generated_artifacts(&compiled, keep_temps || debug);
                     return Err(error);
                 }
+            }
+            if payload.is_some() {
+                lto::seal(assembler_output)?;
             }
             if let Some((path, _guard)) = stdout_object {
                 write_file_to_stdout(&path, false)?;
@@ -2417,17 +2622,32 @@ pub fn driver(options: DriverOptions<'_>) -> Result<(), String> {
         {
             linker_args.extend(assembly_cpp_args());
         }
-        assemble_and_link(LinkInvocation {
-            cc,
-            inputs: &compiled,
-            output: &output_file,
-            target: &target,
-            sysroot,
-            nostdlib,
-            nodefaultlibs,
-            linker_args: &linker_args,
-            cleanup: !debug && !keep_temps,
-        })?;
+        let link = |inputs: &[DriverArtifact]| {
+            let objects = (built_in_as && !debug && !keep_temps)
+                .then(|| assemble_inputs(inputs, &target, debug));
+            assemble_and_link(LinkInvocation {
+                cc,
+                inputs: objects.as_deref().unwrap_or(inputs),
+                output: &output_file,
+                target: &target,
+                sysroot,
+                nostdlib,
+                nodefaultlibs,
+                linker_args: &linker_args,
+                cleanup: !debug && !keep_temps,
+            })
+        };
+        let joined = lto
+            .then(|| lto::join(&compiled, &target, &linker_args))
+            .flatten();
+        if let Some(joined) = joined {
+            if link(&joined).is_ok() {
+                cleanup_generated_artifacts(&compiled, debug || keep_temps);
+                return Ok(());
+            }
+            eprintln!("rnqcc: note: linking without link-time optimization");
+        }
+        link(&compiled)?;
     }
     Ok(())
 }
@@ -3085,6 +3305,34 @@ fn compile_args(raw_args: Vec<OsString>) -> Result<(), String> {
                 .help("Permit selected GCC invalid-C compatibility cases"),
         )
         .arg(
+            Arg::new("lto")
+                .long("lto")
+                .overrides_with("no_lto")
+                .action(ArgAction::SetTrue)
+                .help("Optimize across source files when linking"),
+        )
+        .arg(
+            Arg::new("no_lto")
+                .long("no-lto")
+                .overrides_with("lto")
+                .action(ArgAction::SetTrue)
+                .help("Do not optimize across source files"),
+        )
+        .arg(
+            Arg::new("lto_origin")
+                .long("lto-origin")
+                .num_args(1)
+                .allow_hyphen_values(true)
+                .action(ArgAction::Append)
+                .hide(true),
+        )
+        .arg(
+            Arg::new("lto_whole_program")
+                .long("lto-whole-program")
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        )
+        .arg(
             Arg::new("src_files")
                 .index(1)
                 .required_unless_present("print_targets")
@@ -3288,8 +3536,13 @@ fn compile_args(raw_args: Vec<OsString>) -> Result<(), String> {
         source_comments: matches.get_flag("source_comments"),
         debug_info: *matches.get_one::<bool>("debug_info").unwrap_or(&false),
     };
+    let lto_origins: Vec<String> = matches
+        .get_many::<String>("lto_origin")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
     let warnings = compile::WarningOptions {
-        enabled: true,
+        // The sources that a link joins have been checked before.
+        enabled: lto_origins.is_empty(),
         // Like GCC and Clang, unreachable-code warnings are opt-in; -Werror
         // builds (MicroPython) otherwise fail on code after noreturn calls.
         unreachable: matches.get_flag("wunreachable_code") && !matches.get_flag("wno_unreachable"),
@@ -3300,9 +3553,52 @@ fn compile_args(raw_args: Vec<OsString>) -> Result<(), String> {
         error: matches.get_flag("werror"),
     };
     let permissive = matches.get_flag("permissive");
+    let lto = matches.get_flag("lto");
+    let native_elf = matches.get_flag("native_elf");
+    let freestanding = extra_preprocessor_args
+        .iter()
+        .any(|arg| arg == "-ffreestanding" || arg == "-mcmodel=kernel");
+    let lto_args =
+        (lto && all_opts && !dumps.debug_info && !native_elf && !freestanding).then(|| {
+            let mut args = vec![
+                "--target".to_string(),
+                target.triple_name().to_string(),
+                "-O2".to_string(),
+                "--cc".to_string(),
+                cc.clone(),
+            ];
+            for (flag, name) in [
+                (no_coalescing, "--no-coalescing"),
+                (instrument_functions, "--finstrument-functions"),
+                (permissive, "--fpermissive"),
+            ] {
+                if flag {
+                    args.push(name.to_string());
+                }
+            }
+            for (option, values) in [
+                ("--Xpreprocessor", &extra_preprocessor_args),
+                ("--assembler-arg", &assembler_args),
+            ] {
+                for value in values.iter().filter_map(|value| value.to_str()) {
+                    if ["-f", "-m", "-std", "-W"]
+                        .iter()
+                        .any(|prefix| value.starts_with(prefix))
+                        && (option == "--assembler-arg" || !value.starts_with("-W"))
+                    {
+                        args.extend([option.to_string(), value.to_string()]);
+                    }
+                }
+            }
+            args
+        });
 
     driver(DriverOptions {
-        native_elf: matches.get_flag("native_elf"),
+        lto,
+        lto_args,
+        lto_origins,
+        lto_whole_program: matches.get_flag("lto_whole_program"),
+        native_elf,
         target,
         debug,
         stage,

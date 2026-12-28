@@ -153,9 +153,16 @@ impl Elf {
         Ok(())
     }
 
-    pub fn function(&mut self, f: &TackyFunction, code: &Code) -> Result<(), String> {
+    pub fn function(
+        &mut self,
+        f: &TackyFunction,
+        code: &Code,
+        alignment: usize,
+    ) -> Result<(), String> {
         let sec = self.section(&f.name, StandardSection::Text);
-        let start = self.object.append_section_data(sec, &code.bytes, 4);
+        let start = self
+            .object
+            .append_section_data(sec, &code.bytes, alignment.max(4) as u64);
         self.define(&f.name, f.global, SymbolKind::Text, sec, start, code.pc());
         let n = self.target.show_symbol(&f.name);
         self.debug_offsets

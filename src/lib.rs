@@ -1,3 +1,4 @@
+pub mod assembler;
 pub mod backend;
 mod bit_builtin;
 mod bitset;
@@ -5,8 +6,10 @@ pub mod cfg;
 pub mod compile;
 pub mod diagnostic;
 mod fallthrough;
+mod initializer;
 pub mod lex;
 mod long_double;
+mod lto;
 pub mod optimize;
 pub mod parse;
 pub mod preprocess;

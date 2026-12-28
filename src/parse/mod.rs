@@ -148,6 +148,12 @@ struct TypedefInfo {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ValueAttributes {
+    base_qualifiers: u8,
+    alignment: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct CompatTypeMeta {
     pointee_qualifiers: u8,
     long_double: bool,
@@ -156,11 +162,19 @@ struct CompatTypeMeta {
 
 #[derive(Default)]
 pub(crate) struct OptimizationFacts {
+    pub function_alignments: std::collections::HashMap<String, usize>,
     pub inline_definitions: std::collections::HashSet<String>,
     pub readonly_functions: std::collections::HashSet<String>,
     pub constant_arrays: std::collections::HashSet<String>,
     pub readonly_objects: std::collections::HashSet<String>,
     pub volatile_functions: std::collections::HashSet<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ParseOptions {
+    pub gnu_inline_mode: bool,
+    pub no_builtin: bool,
+    pub optimize: bool,
 }
 
 pub struct Parser {
@@ -169,7 +183,7 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     target: Target,
-    gnu_inline_mode: bool,
+    options: ParseOptions,
     last_struct_tag: Option<String>,
     /// Scoped typedef table: each scope maps typedef names to their resolved type info.
     typedef_scopes: Vec<std::collections::HashMap<String, TypedefInfo>>,
@@ -186,7 +200,7 @@ pub struct Parser {
     enum_scopes: Vec<std::collections::HashMap<String, i128>>,
     /// Scoped object table for parser-time typeof(expr) support.
     member_qualifiers: std::collections::HashMap<String, std::collections::HashMap<String, u8>>,
-    base_qualifier_scopes: Vec<std::collections::HashMap<String, u8>>,
+    value_attribute_scopes: Vec<std::collections::HashMap<String, ValueAttributes>>,
     value_scopes: Vec<std::collections::HashMap<String, FullType>>,
     /// Types of the variable-length arrays declared in each scope, which are
     /// lowered to pointers to their storage.
@@ -201,6 +215,9 @@ pub struct Parser {
     pending_declarations: Vec<Declaration>,
     /// Alignment specifier collected while parsing declaration specifiers.
     pending_alignment: Option<std::num::NonZeroUsize>,
+    /// Alignment of the typedef that was just used as a type specifier, and
+    /// the position after its name.
+    typedef_alignment: Option<(usize, std::num::NonZeroUsize)>,
     /// True when declaration specifiers used GNU __auto_type.
     pending_auto_type: bool,
     /// True when declaration specifiers/attributes mark a function as noreturn.
@@ -213,6 +230,8 @@ pub struct Parser {
     pending_transparent_union: bool,
     /// GNU alias attribute collected for the next object declaration.
     pending_alias: Option<String>,
+    /// Assembler name for the declarator being parsed.
+    pending_asm_label: Option<String>,
     pending_weakref: Option<String>,
     /// GNU cleanup attribute collected for the next object declaration.
     pending_cleanup: Option<String>,
@@ -241,6 +260,20 @@ pub struct Parser {
     pending_flexible_array_bound: bool,
     /// Function currently being parsed, for predefined function-name identifiers.
     current_function_name: Option<String>,
+}
+
+impl crate::initializer::Context for Parser {
+    fn structs(&self) -> &IndexMap<String, StructDef> {
+        &self.struct_defs
+    }
+
+    fn type_of(&self, value: &Exp) -> Option<FullType> {
+        self.typeof_expression(value).ok()
+    }
+
+    fn constant(&self, value: &Exp) -> Option<i64> {
+        self.eval_integer_constant_exp_with_layout(value)
+    }
 }
 
 impl Parser {
@@ -378,11 +411,33 @@ impl Parser {
             },
         );
 
-        // Clang and GCC expose sizeless SVE types even without +sve.
-        // Glibc declares its vector math ABI in terms of these. Treat each
-        // as a distinct incomplete type: declarations are legal, but they
-        // must not silently acquire a fixed width or a scalar calling ABI.
         if target.arch == crate::target::Arch::AArch64 {
+            // GCC's AArch64 math-vector.h uses these predefined AdvSIMD
+            // types for the glibc vector function declarations.
+            for (name, element, lanes) in [
+                ("__Float32x4_t", CType::Float, 4),
+                ("__Float64x2_t", CType::Double, 2),
+            ] {
+                builtin_typedefs.insert(
+                    name.to_owned(),
+                    TypedefInfo {
+                        qualifiers: 0,
+                        base_type: element,
+                        full_type: FullType::Vector {
+                            elem: Box::new(FullType::Scalar(element)),
+                            lanes,
+                            complex: false,
+                        },
+                        struct_tag: None,
+                        is_enum: false,
+                        alignment: None,
+                    },
+                );
+            }
+            // Clang and GCC expose sizeless SVE types even without +sve.
+            // Glibc declares its vector math ABI in terms of these. Treat each
+            // as a distinct incomplete type: declarations are legal, but they
+            // must not silently acquire a fixed width or a scalar calling ABI.
             for ty in [
                 "Bool", "Float16", "Float32", "Float64", "BFloat16", "Int8", "Int16", "Int32",
                 "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
@@ -435,7 +490,7 @@ impl Parser {
             forward_enums: Default::default(),
             enum_scopes: vec![std::collections::HashMap::new()],
             member_qualifiers: Default::default(),
-            base_qualifier_scopes: vec![std::collections::HashMap::new()],
+            value_attribute_scopes: vec![std::collections::HashMap::new()],
             value_scopes: vec![std::collections::HashMap::new()],
             vla_scopes: vec![std::collections::HashMap::new()],
             function_alignments: std::collections::HashMap::new(),
@@ -443,18 +498,20 @@ impl Parser {
             pending_pre_block_items: Vec::new(),
             pending_declarations: Vec::new(),
             pending_alignment: None,
+            typedef_alignment: None,
             pending_auto_type: false,
             pending_noreturn: false,
             pending_no_instrument_function: false,
             pending_deprecated_param: None,
             pending_transparent_union: false,
             pending_alias: None,
+            pending_asm_label: None,
             pending_weakref: None,
             pending_cleanup: None,
             pending_init_function: None,
             pending_symbol_attributes: Vec::new(),
             pending_gnu_inline: false,
-            gnu_inline_mode: false,
+            options: ParseOptions::default(),
             pending_param_qualifiers: std::collections::HashMap::new(),
             pending_kr_float_params: Vec::new(),
             pending_constexpr: false,
@@ -469,20 +526,12 @@ impl Parser {
         }
     }
 
-    fn long_double_ctype(&self) -> CType {
-        if self.target.long_double_size() > CType::Double.size() as usize {
-            CType::LongDouble
-        } else {
-            CType::Double
-        }
-    }
-
     fn push_typedef_scope(&mut self) {
         self.local_labels.push(Default::default());
         self.typedef_scopes.push(std::collections::HashMap::new());
         self.enum_types.push(Default::default());
         self.enum_scopes.push(std::collections::HashMap::new());
-        self.base_qualifier_scopes
+        self.value_attribute_scopes
             .push(std::collections::HashMap::new());
         self.value_scopes.push(std::collections::HashMap::new());
         self.vla_scopes.push(std::collections::HashMap::new());
@@ -493,7 +542,7 @@ impl Parser {
         self.typedef_scopes.pop();
         self.enum_types.pop();
         self.enum_scopes.pop();
-        self.base_qualifier_scopes.pop();
+        self.value_attribute_scopes.pop();
         self.value_scopes.pop();
         self.vla_scopes.pop();
     }
@@ -718,8 +767,7 @@ impl Parser {
                 _ => None,
             };
             if let Some(alignment) = alignment {
-                self.function_alignments
-                    .insert(name.clone(), alignment.get());
+                self.remember_object_alignment(&name, alignment.get());
             }
             self.add_vla(name.clone(), full_type.clone())?;
             return Ok(VarDeclaration {
@@ -728,7 +776,7 @@ impl Parser {
                 ptr_info,
                 array_dims: None,
                 decl_full_type: Some(ptr_ft),
-                init: Some(Exp::FunctionCall("alloca".to_string(), vec![size_exp])),
+                init: Some(Exp::FunctionCall(VLA_ALLOCATOR.to_string(), vec![size_exp])),
                 storage_class: sc,
                 alignment,
                 alias: self.pending_alias.take(),
@@ -746,8 +794,7 @@ impl Parser {
             ctype
         };
         if let Some(alignment) = alignment {
-            self.function_alignments
-                .insert(name.clone(), alignment.get());
+            self.remember_object_alignment(&name, alignment.get());
         }
         Ok(VarDeclaration {
             name,
@@ -826,24 +873,14 @@ impl Parser {
             Exp::Utf16StringLiteral(s) => s.encode_utf16().count() + 1,
             Exp::Utf32StringLiteral(s) => s.chars().count() + 1,
             Exp::StringLiteral(s) => s.chars().count() + 1,
-            Exp::ArrayInit(elems) if elem.to_ctype().is_char() => match elems.as_slice() {
-                [Exp::StringLiteral(s)] => c_string_byte_len(s) + 1,
-                _ => self.infer_array_init_len(elems)?,
-            },
             Exp::ArrayInit(elems) => match elems.as_slice() {
-                [Exp::WideStringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
-                    s.chars().count() + 1
+                [string] if crate::initializer::is_string(string) && elem.is_scalar() => {
+                    return self
+                        .infer_unsized_array_type(FullType::Array { elem, size: 0 }, Some(string));
                 }
-                [Exp::Utf16StringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
-                    s.encode_utf16().count() + 1
-                }
-                [Exp::Utf32StringLiteral(s)] if matches!(elem.as_ref(), FullType::Scalar(_)) => {
-                    s.chars().count() + 1
-                }
-                _ if matches!(elem.as_ref(), FullType::Struct(_)) => {
-                    self.infer_struct_array_init_len(elem.as_ref(), elems)?
-                }
-                _ => self.infer_array_init_len(elems)?,
+                _ => crate::initializer::element_count(self, &elem, init)
+                    .map_err(|err| self.format_error(&err))?
+                    .unwrap_or(elems.len()),
             },
             _ => 0,
         };
@@ -851,124 +888,6 @@ impl Parser {
             elem,
             size: inferred,
         })
-    }
-
-    fn infer_array_init_len(&self, elems: &[Exp]) -> ParseResult<usize> {
-        let mut next = 0usize;
-        let mut max_len = 0usize;
-        for elem in elems {
-            let index = if let Exp::DesignatedInit(designators, _) = elem {
-                match designators.first() {
-                    Some(Designator::Index(index_exp)) => {
-                        let value = self
-                            .eval_integer_constant_exp_with_layout(index_exp)
-                            .ok_or_else(|| {
-                                self.format_error("array designator must be constant")
-                            })?;
-                        if value < 0 {
-                            return Err(self.format_error("array designator must be non-negative"));
-                        }
-                        usize::try_from(value)
-                            .map_err(|_| self.format_error("array designator index is too large"))?
-                    }
-                    Some(Designator::IndexRange(_, end_exp)) => {
-                        let value = self
-                            .eval_integer_constant_exp_with_layout(end_exp)
-                            .ok_or_else(|| {
-                                self.format_error("array designator must be constant")
-                            })?;
-                        if value < 0 {
-                            return Err(self.format_error("array designator must be non-negative"));
-                        }
-                        usize::try_from(value)
-                            .map_err(|_| self.format_error("array designator index is too large"))?
-                    }
-                    _ => next,
-                }
-            } else {
-                next
-            };
-            let next_index = index
-                .checked_add(1)
-                .ok_or_else(|| self.format_error("array designator index is too large"))?;
-            max_len = max_len.max(next_index);
-            next = next_index;
-        }
-        Ok(max_len)
-    }
-
-    fn infer_struct_array_init_len(&self, elem: &FullType, elems: &[Exp]) -> ParseResult<usize> {
-        let FullType::Struct(tag) = elem else {
-            return self.infer_array_init_len(elems);
-        };
-        let Some(def) = self.struct_defs.get(tag) else {
-            return self.infer_array_init_len(elems);
-        };
-        let max_members = if def.is_union {
-            1
-        } else {
-            def.members.len().max(1)
-        };
-        let mut next = 0usize;
-        let mut max_len = 0usize;
-        let mut member_index = 0usize;
-        for elem in elems {
-            let index = if let Exp::DesignatedInit(designators, _) = elem {
-                match designators.first() {
-                    Some(Designator::Index(index_exp)) => {
-                        let value = self
-                            .eval_integer_constant_exp_with_layout(index_exp)
-                            .ok_or_else(|| {
-                                self.format_error("array designator must be constant")
-                            })?;
-                        if value < 0 {
-                            return Err(self.format_error("array designator must be non-negative"));
-                        }
-                        member_index = 0;
-                        usize::try_from(value)
-                            .map_err(|_| self.format_error("array designator index is too large"))?
-                    }
-                    Some(Designator::IndexRange(_, end_exp)) => {
-                        let value = self
-                            .eval_integer_constant_exp_with_layout(end_exp)
-                            .ok_or_else(|| {
-                                self.format_error("array designator must be constant")
-                            })?;
-                        if value < 0 {
-                            return Err(self.format_error("array designator must be non-negative"));
-                        }
-                        member_index = 0;
-                        usize::try_from(value)
-                            .map_err(|_| self.format_error("array designator index is too large"))?
-                    }
-                    _ => next,
-                }
-            } else {
-                next
-            };
-            let next_index = index
-                .checked_add(1)
-                .ok_or_else(|| self.format_error("array designator index is too large"))?;
-            max_len = max_len.max(next_index);
-            // A whole structure expression consumes an array element, just
-            // like a braced initializer. Only scalars use brace elision.
-            let whole = matches!(elem, Exp::ArrayInit(_))
-                || matches!(elem, Exp::DesignatedInit(ds,_) if ds.len()==1)
-                || matches!(self.typeof_expression(elem),Ok(FullType::Struct(ref name)) if name==tag);
-            if whole {
-                next = next_index;
-                member_index = 0;
-            } else {
-                member_index += 1;
-                if member_index >= max_members {
-                    next = next_index;
-                    member_index = 0;
-                } else {
-                    next = index;
-                }
-            }
-        }
-        Ok(max_len)
     }
 
     fn function_full_type(return_type: FullType, info: &FunctionDeclaratorInfo) -> FullType {
@@ -1025,6 +944,13 @@ impl Parser {
     }
 
     fn add_value_type(&mut self, name: String, full_type: FullType) -> ParseResult<()> {
+        if let Some(label) = self.pending_asm_label.take() {
+            // On a local variable the label names a register instead.
+            let is_function = matches!(full_type, FullType::Function { .. });
+            if is_function || self.value_scopes.len() == 1 {
+                crate::target::set_asm_label(name.clone(), label);
+            }
+        }
         let full_type = if let FullType::Array { elem, size: 0 } = &full_type {
             match self.lookup_value_type(&name) {
                 Some(FullType::Array {
@@ -1211,6 +1137,42 @@ impl Parser {
     fn eval_integer_constant_exp_with_layout(&self, exp: &Exp) -> Option<i64> {
         self.eval_integer_constant_value_with_layout(exp)
             .map(|constant| constant.value)
+    }
+
+    /// __builtin_constant_p can recognize a known result even when the
+    /// expression is not an integer constant expression. Only discard plain
+    /// integer reads here. Calls, side effects and volatile reads must stay
+    /// distinguishable from constants.
+    fn builtin_known_integer(&self, exp: &Exp) -> Option<i64> {
+        if let Some(value) = self.eval_integer_constant_exp_with_layout(exp) {
+            return Some(value);
+        }
+        match exp {
+            Exp::Conditional(cond, yes, no) => {
+                self.builtin_known_integer(if self.builtin_known_integer(cond)? != 0 {
+                    yes
+                } else {
+                    no
+                })
+            }
+            Exp::Binary(op, left, right) => {
+                let Exp::Var(name) = left.as_ref() else {
+                    return None;
+                };
+                let FullType::Scalar(ty) = self.lookup_value_type(name)? else {
+                    return None;
+                };
+                if ty.is_floating() || self.base_qualifiers(name) & (2 | 8) != 0 {
+                    return None;
+                }
+                match (op, self.eval_integer_constant_exp_with_layout(right)?) {
+                    (BinaryOp::LogicalAnd | BinaryOp::Mul | BinaryOp::BitwiseAnd, 0) => Some(0),
+                    (BinaryOp::LogicalOr, value) if value != 0 => Some(1),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn integer_constant_target_unsigned(ctype: CType) -> bool {
@@ -1862,8 +1824,35 @@ impl Parser {
         })
     }
 
+    /// The alignment given to the typedef that ends at the current position.
+    fn take_typedef_alignment(&mut self) -> Option<std::num::NonZeroUsize> {
+        let (end, alignment) = self.typedef_alignment.take()?;
+        (end == self.pos).then_some(alignment)
+    }
+
+    /// Whether `ft` is the type of a typedef or an array of it. A pointer to
+    /// the typedef has an alignment of its own.
+    fn keeps_typedef_alignment(ft: &FullType, typedef: Option<&FullType>) -> bool {
+        fn element(mut ft: &FullType) -> &FullType {
+            while let FullType::Array { elem, .. } = ft {
+                ft = elem;
+            }
+            ft
+        }
+        typedef.is_some_and(|typedef| element(ft) == element(typedef))
+    }
+
     fn parse_type_name_full(&mut self) -> ParseResult<FullType> {
+        self.parse_aligned_type_name()
+            .map(|(full_type, _)| full_type)
+    }
+
+    /// Parses a type name, with the alignment its typedef was given.
+    fn parse_aligned_type_name(
+        &mut self,
+    ) -> ParseResult<(FullType, Option<std::num::NonZeroUsize>)> {
         let base_type = self.parse_type()?;
+        let alignment = self.take_typedef_alignment();
         let base_struct_tag = if base_type == CType::Struct {
             self.last_struct_tag.clone()
         } else {
@@ -1880,8 +1869,11 @@ impl Parser {
         let base_full_type =
             Self::apply_declarator_mode(base_full_type, type_attrs.mode.as_deref());
         let base_full_type = self.apply_vector_size_attr(base_full_type, type_attrs.vector_size);
+        let named = alignment.is_some().then(|| base_full_type.clone());
         let full_type = Self::process_abstract_tree(&tree, base_full_type);
-        Ok(if base_type == CType::Struct {
+        let alignment =
+            alignment.filter(|_| Self::keeps_typedef_alignment(&full_type, named.as_ref()));
+        let full_type = if base_type == CType::Struct {
             if let Some(ref tag) = base_struct_tag {
                 Self::replace_scalar_struct(&full_type, tag)
             } else {
@@ -1889,7 +1881,8 @@ impl Parser {
             }
         } else {
             full_type
-        })
+        };
+        Ok((full_type, alignment))
     }
 
     fn gnu_types_compatible(left: &FullType, right: &FullType) -> bool {
@@ -1974,19 +1967,93 @@ impl Parser {
 
     fn remember_base_qualifiers(&mut self, name: &str, mask: u8) {
         if mask != 0 {
-            if let Some(scope) = self.base_qualifier_scopes.last_mut() {
-                scope.insert(name.to_owned(), mask);
+            if let Some(scope) = self.value_attribute_scopes.last_mut() {
+                scope.entry(name.to_owned()).or_default().base_qualifiers = mask;
             }
         }
     }
 
-    fn base_qualifiers(&self, name: &str) -> u8 {
-        self.value_scopes
+    fn remember_object_alignment(&mut self, name: &str, alignment: usize) {
+        if let Some(scope) = self.value_attribute_scopes.last_mut() {
+            scope.entry(name.to_owned()).or_default().alignment = Some(alignment);
+        }
+    }
+
+    // A later declaration can strengthen a function's alignment. A local
+    // object shadowing that function must never change its emitted address.
+    fn remember_function_alignment(&mut self, name: &str, alignment: usize) {
+        let required = self.function_alignments.entry(name.to_owned()).or_default();
+        *required = (*required).max(alignment);
+    }
+
+    fn value_attributes(&self, name: &str) -> Option<&ValueAttributes> {
+        let index = self
+            .value_scopes
             .iter()
-            .rposition(|scope| scope.contains_key(name))
-            .and_then(|index| self.base_qualifier_scopes.get(index)?.get(name))
-            .copied()
-            .unwrap_or(0)
+            .rposition(|scope| scope.contains_key(name))?;
+        self.value_attribute_scopes.get(index)?.get(name)
+    }
+
+    fn base_qualifiers(&self, name: &str) -> u8 {
+        self.value_attributes(name)
+            .map_or(0, |attrs| attrs.base_qualifiers)
+    }
+
+    fn declared_alignment(&self, name: &str) -> Option<usize> {
+        if matches!(
+            self.lookup_value_type(name),
+            None | Some(FullType::Function { .. })
+        ) {
+            self.function_alignments.get(name).copied()
+        } else {
+            self.value_attributes(name)?.alignment
+        }
+    }
+
+    /// A conditional pointer has the union of both pointed-to qualifiers,
+    /// even through nested arrays. The condition does not contribute any.
+    fn typeof_pointer_qualifiers(&self, tokens: &[Token]) -> u8 {
+        let mut depth = 0;
+        let mut question = 0;
+        let mut nesting = 0;
+        let mut cast_end = None;
+        for (i, token) in tokens.iter().enumerate() {
+            match token {
+                Token::OpenParen | Token::OpenBracket | Token::OpenBrace => depth += 1,
+                Token::CloseParen | Token::CloseBracket | Token::CloseBrace => {
+                    depth -= 1;
+                    if depth == 0 && cast_end.is_none() && tokens.first() == Some(&Token::OpenParen)
+                    {
+                        cast_end = Some(i);
+                    }
+                }
+                Token::Question if depth == 0 => {
+                    if nesting == 0 {
+                        question = i;
+                    }
+                    nesting += 1;
+                }
+                Token::Colon if depth == 0 && nesting > 0 => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return self.typeof_pointer_qualifiers(&tokens[question + 1..i])
+                            | self.typeof_pointer_qualifiers(&tokens[i + 1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = cast_end {
+            let inner = &tokens[1..end];
+            if end + 1 == tokens.len() {
+                return self.typeof_pointer_qualifiers(inner);
+            }
+            return self.qualifier_mask(inner);
+        }
+        if let [Token::Identifier(name)] = tokens {
+            return self.base_qualifiers(name);
+        }
+        self.qualifier_mask(tokens)
     }
 
     fn compat_type_meta(&self, full_type: &FullType, tokens: &[Token]) -> CompatTypeMeta {
@@ -2047,7 +2114,7 @@ impl Parser {
                 self.base_qualifiers(name)
             }
             [Token::KWTypeOf, Token::OpenParen, inner @ .., Token::CloseParen] => {
-                self.qualifier_mask(inner)
+                self.typeof_pointer_qualifiers(inner)
             }
             _ => self.qualifier_mask(tokens),
         };
@@ -2088,10 +2155,13 @@ impl Parser {
         self.expect_token(Token::KWAlignAs)?;
         self.expect_token(Token::OpenParen)?;
         let alignment = if self.peek().is_some_and(|tok| self.is_type_keyword(tok)) {
-            let ft = self.parse_type_name_full()?;
-            let alignment = i64::try_from(ft.alignment_with(&self.struct_defs))
+            let (ft, alignment) = self.parse_aligned_type_name()?;
+            let natural = i64::try_from(ft.alignment_with(&self.struct_defs))
                 .map_err(|_| "alignment is too large".to_string())?;
-            Self::validate_alignment_value(alignment)?
+            match alignment {
+                Some(alignment) => alignment,
+                None => Self::validate_alignment_value(natural)?,
+            }
         } else {
             let exp = self.parse_assignment()?;
             let value = self
@@ -2386,6 +2456,10 @@ impl Parser {
                     }
                     self.advance()?;
                 }
+                Some(Token::AsmLabel(label)) => {
+                    self.pending_asm_label = Some(label);
+                    self.advance()?;
+                }
                 Some(Token::AsmArgumentRegister(arch, reg)) => {
                     if self.target.arch == arch {
                         attrs.argument_register = Some(reg);
@@ -2578,7 +2652,11 @@ impl Parser {
             Exp::DoubleConstant(_) => Ok(FullType::Scalar(CType::Double)),
             Exp::LongDoubleConstant(_) => Ok(FullType::Scalar(CType::LongDouble)),
             Exp::ImaginaryIntConstant(_) => Ok(Self::complex_full_type(CType::Int)),
-            Exp::ImaginaryDoubleConstant(_) => Ok(Self::complex_full_type(CType::Double)),
+            Exp::ImaginaryConstant(value) => Ok(Self::complex_full_type(match **value {
+                Exp::Cast(ty, ..) => ty,
+                Exp::LongDoubleConstant(_) => CType::LongDouble,
+                _ => CType::Double,
+            })),
             Exp::StringLiteral(value) => Ok(FullType::Array {
                 elem: Box::new(FullType::Scalar(CType::plain_char_for(self.target))),
                 size: c_string_byte_len(value) + 1,
@@ -2689,8 +2767,8 @@ impl Parser {
                 )))
             }
             Exp::Conditional(_, then_expr, else_expr) => {
-                let then_type = Self::generic_decay_type(&self.typeof_expression(then_expr)?);
-                let else_type = Self::generic_decay_type(&self.typeof_expression(else_expr)?);
+                let then_type = self.typeof_expression(then_expr)?.decay();
+                let else_type = self.typeof_expression(else_expr)?.decay();
                 // A null pointer constant cast to void* retains the other
                 // pointer's type. A runtime void* instead yields void*.
                 for (expr, ty, other) in [
@@ -2729,7 +2807,7 @@ impl Parser {
                     else_type.to_ctype(),
                 )))
             }
-            Exp::Comma(_, right) => self.typeof_expression(right),
+            Exp::Comma(_, right) => Ok(self.typeof_expression(right)?.decay()),
             Exp::BuiltinExpect(value, _) => self.typeof_expression(value),
             Exp::Assign(left, _) | Exp::CompoundAssign(_, left, _) => self.typeof_expression(left),
             Exp::StatementExpr(_, _, Some(full_type)) => Ok(full_type.clone()),
@@ -2754,6 +2832,15 @@ impl Parser {
             {
                 Ok(FullType::Scalar(CType::Void))
             }
+            Exp::FunctionCall(name, _) | Exp::ImplicitFunctionCall(name, _)
+                if is_frame_builtin(name)
+                    || name
+                        .strip_prefix("__builtin_")
+                        .and_then(memory_builtin)
+                        .is_some() =>
+            {
+                Ok(FullType::Pointer(Box::new(FullType::Scalar(CType::Void))))
+            }
             Exp::FunctionCall(name, args)
                 if name == "__builtin_shufflevector" && args.len() > 2 =>
             {
@@ -2766,7 +2853,9 @@ impl Parser {
                     _ => Err(self.format_error(&format!("{} is not a function", name))),
                 },
                 Some(full_type) => Ok(full_type),
-                None => Ok(FullType::Scalar(CType::Int)),
+                None => Ok(FullType::Scalar(
+                    real_math_builtin(name, self.target).map_or(CType::Int, |(_, ty, _)| ty),
+                )),
             },
             Exp::ImplicitFunctionCall(_, _) => Ok(FullType::Scalar(CType::Int)),
             Exp::IndirectCall(callee, _) => match self.typeof_expression(callee)?.decay() {
@@ -3086,7 +3175,7 @@ impl Parser {
         drop(program);
         let mut parser = Self::new_with_target(std::mem::take(&mut self.tokens), self.target);
         parser.locations = std::mem::take(&mut self.locations);
-        parser.gnu_inline_mode = self.gnu_inline_mode;
+        parser.options = self.options;
         parser.optimization_facts = self
             .optimization_facts
             .is_some()
@@ -3132,6 +3221,7 @@ impl Parser {
                     bit_width: None,
                     flexible_array: false,
                     alignment: None,
+                    type_alignment: None,
                     packed: false,
                 }).collect(),
                 is_union: false,
@@ -3192,13 +3282,13 @@ impl Parser {
             }
             let gnu_inline_attribute = std::mem::take(&mut self.pending_gnu_inline);
             if let Declaration::FunDecl(fd) = &mut decl {
-                if self.gnu_inline_mode && fd.is_inline && fd.storage_class.is_none() {
+                if self.options.gnu_inline_mode && fd.is_inline && fd.storage_class.is_none() {
                     // GNU89 plain inline definitions provide external linkage.
                     fd.is_inline = false;
                 }
                 // Keep the external linkage of the function designator. Only
                 // direct calls may use the GNU inline body.
-                fd.gnu_inline = (self.gnu_inline_mode || gnu_inline_attribute)
+                fd.gnu_inline = (self.options.gnu_inline_mode || gnu_inline_attribute)
                     && fd.is_inline
                     && fd.body.is_some()
                     && fd
@@ -3571,6 +3661,7 @@ impl Parser {
                     let is_enum = info.is_enum;
                     let alignment = info.alignment;
                     self.advance()?;
+                    self.typedef_alignment = alignment.map(|alignment| (self.pos, alignment));
                     if let Some(tag) = tag {
                         self.last_struct_tag = Some(tag);
                     }
@@ -3653,7 +3744,7 @@ impl Parser {
         } else if has_float {
             CType::Float
         } else if has_double && has_long {
-            self.long_double_ctype()
+            CType::long_double_for(self.target)
         } else if has_double {
             CType::Double
         } else if has_long {
@@ -3858,7 +3949,9 @@ impl Parser {
                 let tag = info.struct_tag.clone();
                 let ft = self.apply_vector_size_attr(info.full_type.clone(), vector_size_attr);
                 let is_enum = info.is_enum;
+                let alignment = info.alignment;
                 self.advance()?;
+                self.typedef_alignment = alignment.map(|alignment| (self.pos, alignment));
                 if let Some(tag) = tag {
                     self.last_struct_tag = Some(tag);
                 }
@@ -3908,6 +4001,7 @@ impl Parser {
                 }
                 Some(Token::Identifier(name)) if Self::is_complex_type_name(name) => {
                     self.advance()?;
+                    saw_complex = true;
                     continue;
                 }
                 Some(Token::Identifier(name)) if Self::is_builtin_int128_type_name(name) => {
@@ -4004,7 +4098,7 @@ impl Parser {
         } else if has_unsigned {
             CType::UInt
         } else if has_double && has_long {
-            self.long_double_ctype()
+            CType::long_double_for(self.target)
         } else if has_double {
             CType::Double
         } else if has_long {
@@ -4512,20 +4606,23 @@ pub fn parse_from_spanned_with_inline_mode(
     target: Target,
     gnu_inline_mode: bool,
 ) -> Result<Program, String> {
-    parse_for_compilation(tokens, target, gnu_inline_mode, false, None).map(|(program, _)| program)
+    let options = ParseOptions {
+        gnu_inline_mode,
+        ..Default::default()
+    };
+    parse_for_compilation(tokens, target, options, None).map(|(program, _)| program)
 }
 
 pub(crate) fn parse_for_compilation(
     tokens: Vec<lex::SpannedToken>,
     target: Target,
-    gnu_inline_mode: bool,
-    optimize: bool,
+    options: ParseOptions,
     debug_files: Option<&mut indexmap::IndexSet<String>>,
 ) -> Result<(Program, OptimizationFacts), String> {
     let plain_tokens: Vec<Token> = tokens.iter().map(|spanned| spanned.token.clone()).collect();
     let mut parser = Parser::new_with_target(plain_tokens, target);
-    parser.gnu_inline_mode = gnu_inline_mode;
-    parser.optimization_facts = optimize.then(OptimizationFacts::default);
+    parser.options = options;
+    parser.optimization_facts = options.optimize.then(OptimizationFacts::default);
     if let Some(files) = debug_files {
         parser.locations = tokens
             .iter()
@@ -4560,6 +4657,13 @@ pub(crate) fn parse_for_compilation(
         Diagnostic::parse(message, span).render()
     })?;
     let mut facts = parser.optimization_facts.take().unwrap_or_default();
+    for decl in &program.declarations {
+        if let Declaration::FunDecl(f) = decl {
+            if let Some(&align) = parser.function_alignments.get(&f.name) {
+                facts.function_alignments.insert(f.name.clone(), align);
+            }
+        }
+    }
     // File-scope qualifiers include typedefs and all declarators of a
     // declaration. A const *base* does not qualify a pointer (or an array
     // of pointers), and a volatile or atomic object may change externally.
@@ -4648,6 +4752,7 @@ mod tests {
             bit_width: None,
             flexible_array: false,
             alignment: None,
+            type_alignment: None,
             packed: false,
         };
         let definition = StructDef::from_members("Element", &[member], &IndexMap::new())?;
@@ -4680,6 +4785,7 @@ mod tests {
                 size: 0,
                 alignment: i64::MAX as usize + 1,
                 is_union: false,
+                anonymous: Vec::new(),
             },
         );
         let expression = Exp::AlignOfType(FullType::Struct("HugeAlign".to_string()));
@@ -4723,7 +4829,7 @@ mod tests {
         };
         let Some(vd) = body.iter().find_map(|item| match item {
             BlockItem::Declaration(Declaration::VarDecl(vd))
-                if matches!(vd.init, Some(Exp::FunctionCall(ref name, _)) if name == "alloca") =>
+                if matches!(vd.init, Some(Exp::FunctionCall(ref name, _)) if name == VLA_ALLOCATOR) =>
             {
                 Some(vd)
             }
@@ -4754,7 +4860,7 @@ mod tests {
         let Some(Exp::FunctionCall(name, args)) = &declaration.init else {
             return Err("expected allocated storage".to_string());
         };
-        assert_eq!(name, "alloca");
+        assert_eq!(name, VLA_ALLOCATOR);
         assert!(matches!(
             args.as_slice(),
             [Exp::Binary(BinaryOp::Mul, left, _)]
@@ -5181,24 +5287,35 @@ mod tests {
 
     #[test]
     fn parse_block_item_accepts_old_style_nested_function_definition() -> Result<(), String> {
-        let program = parse_source(
-            "int outer(int x, ...) { __builtin_va_list a; __builtin_va_start(a, x); int bar(c) int c[1][__builtin_va_arg(a, int)]; { return sizeof c[0]; } return 0; }",
-        )?;
-        let Declaration::FunDecl(func) = &program.declarations[0] else {
-            return Err("expected outer function".to_string());
-        };
-        let Some(body) = func.body.as_ref() else {
-            return Err("expected outer function body".to_string());
-        };
-        assert!(body.iter().any(|item| matches!(
-            item,
-            BlockItem::Declaration(Declaration::FunDecl(FunctionDeclaration {
-                name,
-                old_style: true,
-                body: Some(_),
-                ..
-            })) if name == "bar"
-        )));
+        let source = r#"
+            int outer(int x, ...) {
+                __builtin_va_list a;
+                __builtin_va_start(a, x);
+                int bar(c) int c[1][__builtin_va_arg(a, int)]; { return sizeof c[0]; }
+                return 0;
+            }
+        "#;
+        for target in Target::SUPPORTED {
+            let program = parse_source_target(source, target)?;
+            // Some ABIs prepend a record declaration for __builtin_va_list.
+            let body = program.declarations.iter().find_map(|decl| match decl {
+                Declaration::FunDecl(func) if func.name == "outer" => func.body.as_ref(),
+                _ => None,
+            });
+            let body = body.ok_or_else(|| format!("{target:?}: expected outer function body"))?;
+            assert!(
+                body.iter().any(|item| matches!(
+                    item,
+                    BlockItem::Declaration(Declaration::FunDecl(FunctionDeclaration {
+                        name,
+                        old_style: true,
+                        body: Some(_),
+                        ..
+                    })) if name == "bar"
+                )),
+                "{target:?}: expected old-style nested definition of bar"
+            );
+        }
         Ok(())
     }
 
@@ -5533,6 +5650,21 @@ mod tests {
         assert_eq!(func.params[1].1, CType::Double);
         assert_eq!(func.param_full_types[0], complex_double);
         assert_eq!(func.param_full_types[1], complex_double);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_complex_long_double_parameters_in_either_order() -> Result<(), String> {
+        let source = "long double _Complex f(long double _Complex x, _Complex long double y);";
+        for target in Target::SUPPORTED {
+            let program = parse_source_target(source, target)?;
+            let Declaration::FunDecl(func) = &program.declarations[0] else {
+                return Err("expected function declaration".to_string());
+            };
+            let complex = Parser::complex_full_type(func.return_type);
+            assert_eq!(func.return_full_type.as_ref(), Some(&complex));
+            assert_eq!(func.param_full_types, [complex.clone(), complex]);
+        }
         Ok(())
     }
 

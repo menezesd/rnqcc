@@ -541,6 +541,7 @@ fn resolve_constants(instr: &TackyInstr, const_map: &HashMap<String, KnownConsta
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups,
+            aligned_arg_groups,
             variadic,
             fixed_flat_arg_count,
             hidden_return,
@@ -558,6 +559,7 @@ fn resolve_constants(instr: &TackyInstr, const_map: &HashMap<String, KnownConsta
                 memory_arg_blocks: memory_arg_blocks.clone(),
                 struct_arg_groups: struct_arg_groups.clone(),
                 hfa_arg_groups: hfa_arg_groups.clone(),
+                aligned_arg_groups: aligned_arg_groups.clone(),
                 variadic: *variadic,
                 fixed_flat_arg_count: *fixed_flat_arg_count,
                 hidden_return: *hidden_return,
@@ -813,13 +815,13 @@ fn fold_instruction(
             }
             if let (Some(l), Some(r)) = (const_double(&left), const_double(&right)) {
                 if is_comparison(&op) {
-                    if let Some(result) = eval_binary_double(&op, l, r) {
+                    if let Some(result) = eval_float_comparison(&op, l, r) {
                         return TackyInstr::Copy {
                             src: TackyVal::Constant(result as i64),
                             dst,
                         };
                     }
-                } else if let Some(result) = eval_binary_double(&op, l, r) {
+                } else if let Some(result) = fold_exact_float(&op, l, r, dst_type) {
                     return TackyInstr::Copy {
                         src: TackyVal::DoubleConstant(result),
                         dst,
@@ -950,6 +952,17 @@ fn fold_instruction(
             } else {
                 CType::Int
             };
+            // A `long double` value narrowed to a smaller floating type.
+            if let (TackyVal::Constant(value), CType::Float | CType::Double) = (&src, dst_type) {
+                let value = match dst_type {
+                    CType::Float => f64::from(*value as f32),
+                    _ => *value as f64,
+                };
+                return TackyInstr::Copy {
+                    src: TackyVal::DoubleConstant(value),
+                    dst,
+                };
+            }
             if let Some(v) = const_i128_val(&src) {
                 return TackyInstr::Copy {
                     src: integer_tacky_constant(cast_integer_constant_wide(v, dst_type), dst_type),
@@ -1194,6 +1207,7 @@ fn fold_instruction(
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups,
+            aligned_arg_groups,
             variadic,
             fixed_flat_arg_count,
             hidden_return,
@@ -1221,6 +1235,7 @@ fn fold_instruction(
                 memory_arg_blocks,
                 struct_arg_groups,
                 hfa_arg_groups,
+                aligned_arg_groups,
                 variadic,
                 fixed_flat_arg_count,
                 hidden_return,
@@ -1783,18 +1798,47 @@ fn const_double(val: &TackyVal) -> Option<f64> {
     }
 }
 
-fn eval_binary_double(op: &TackyBinaryOp, l: f64, r: f64) -> Option<f64> {
+// A runtime operation can be used for its exception flags even when both
+// operands are constants. For example, musl raises FE_INVALID with 0/0.0f.
+// Fold only exact arithmetic at the precision of the destination.
+fn fold_exact_float(op: &TackyBinaryOp, l: f64, r: f64, ty: CType) -> Option<f64> {
+    use rustc_apfloat::ieee::{Double, Single};
+    use rustc_apfloat::{Float, Status};
+
+    fn calculate<T: Float>(op: &TackyBinaryOp, l: T, r: T) -> Option<T> {
+        let result = match op {
+            TackyBinaryOp::Add => l + r,
+            TackyBinaryOp::Sub => l - r,
+            TackyBinaryOp::Mul => l * r,
+            TackyBinaryOp::Div => l / r,
+            _ => return None,
+        };
+        (result.status == Status::OK).then_some(result.value)
+    }
+
+    match ty {
+        CType::Float => {
+            let single = |v: f64| Single::from_bits((v as f32).to_bits().into());
+            let result = calculate(op, single(l), single(r))?;
+            Some(f64::from(f32::from_bits(result.to_bits() as u32)))
+        }
+        CType::Double => {
+            let double = |v: f64| Double::from_bits(v.to_bits().into());
+            let result = calculate(op, double(l), double(r))?;
+            Some(f64::from_bits(result.to_bits() as u64))
+        }
+        _ => None,
+    }
+}
+
+fn eval_float_comparison(op: &TackyBinaryOp, l: f64, r: f64) -> Option<bool> {
     match op {
-        TackyBinaryOp::Add => Some(l + r),
-        TackyBinaryOp::Sub => Some(l - r),
-        TackyBinaryOp::Mul => Some(l * r),
-        TackyBinaryOp::Div => Some(l / r),
-        TackyBinaryOp::Equal => Some(if l == r { 1.0 } else { 0.0 }),
-        TackyBinaryOp::NotEqual => Some(if l != r { 1.0 } else { 0.0 }),
-        TackyBinaryOp::LessThan => Some(if l < r { 1.0 } else { 0.0 }),
-        TackyBinaryOp::GreaterThan => Some(if l > r { 1.0 } else { 0.0 }),
-        TackyBinaryOp::LessEqual => Some(if l <= r { 1.0 } else { 0.0 }),
-        TackyBinaryOp::GreaterEqual => Some(if l >= r { 1.0 } else { 0.0 }),
+        TackyBinaryOp::Equal => Some(l == r),
+        TackyBinaryOp::NotEqual => Some(l != r),
+        TackyBinaryOp::LessThan => Some(l < r),
+        TackyBinaryOp::GreaterThan => Some(l > r),
+        TackyBinaryOp::LessEqual => Some(l <= r),
+        TackyBinaryOp::GreaterEqual => Some(l >= r),
         _ => None,
     }
 }

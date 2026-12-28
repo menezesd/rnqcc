@@ -38,6 +38,34 @@ fn describe(code: &[I], start: usize, arch: Arch) -> Option<Op> {
     let mut flags = false;
     let mut latency = 1;
     let mut len = 1;
+    // An address in the scratch register belongs to the access after it. The
+    // emitter folds the two, and nothing else may use the scratch in between.
+    if arm {
+        let address = match &code[start] {
+            I::Mov(Quadword, O::Reg(base), O::Reg(Reg::R11)) => Some((*base, None)),
+            I::AArch64AddPtr(O::Reg(base), O::Imm(_), _, O::Reg(Reg::R11)) => Some((*base, None)),
+            I::AArch64AddPtr(O::Reg(base), O::Reg(index), _, O::Reg(Reg::R11)) => {
+                Some((*base, Some(*index)))
+            }
+            _ => None,
+        };
+        if let Some((base, index)) = address {
+            let write = match code.get(start + 1)? {
+                I::LoadIndirect(Ty::Byte | Ty::Word | Longword | Quadword, Reg::R11, O::Reg(d))
+                | I::Movsx(_, _, O::Indirect(Reg::R11, 0), O::Reg(d)) => *d,
+                _ => return None,
+            };
+            return Some(Op {
+                start,
+                len: 2,
+                reads: [Some(base), index],
+                write,
+                load: true,
+                flags: false,
+                latency: 3,
+            });
+        }
+    }
     let (write, first, second) = match &code[start] {
         I::Mov(ty @ (Longword | Quadword), O::Reg(src), O::Reg(dst)) if src != dst => {
             // Preserve the emitter's three-address fusion as one scheduling unit.

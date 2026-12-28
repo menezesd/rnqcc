@@ -484,7 +484,7 @@ impl Resolver {
             | Exp::DoubleConstant(_)
             | Exp::LongDoubleConstant(_)
             | Exp::ImaginaryIntConstant(_)
-            | Exp::ImaginaryDoubleConstant(_)
+            | Exp::ImaginaryConstant(_)
             | Exp::StringLiteral(_)
             | Exp::WideStringLiteral(_)
             | Exp::Utf16StringLiteral(_)
@@ -957,6 +957,7 @@ impl Resolver {
                                 bit_width: m.bit_width,
                                 flexible_array: m.flexible_array,
                                 alignment: m.alignment,
+                                type_alignment: m.type_alignment,
                                 packed: m.packed,
                             }
                         })
@@ -1363,6 +1364,9 @@ fn expression_full_type_with_context(
 ) -> Option<FullType> {
     match exp {
         Exp::Var(name) => var_full_types.get(name).cloned(),
+        Exp::Comma(_, right) => {
+            Some(expression_full_type_with_context(right, var_full_types, struct_defs)?.decay())
+        }
         Exp::Constant(_) => Some(FullType::Scalar(CType::Int)),
         Exp::LongConstant(_) => Some(FullType::Scalar(CType::Long)),
         Exp::UIntConstant(_) => Some(FullType::Scalar(CType::UInt)),
@@ -1696,7 +1700,17 @@ fn eval_integer_constant_value(exp: &Exp) -> Option<IntegerConstantValue> {
 }
 
 pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
+    resolve_from(program, 0)
+}
+
+/// Numbers the names it makes unique from `first_id` on, so that they also
+/// differ from those of another translation unit.
+pub(crate) fn resolve_from(program: Program, first_id: usize) -> ResolveResult<ResolveOutput> {
     let mut resolver = Resolver::new();
+    resolver.tag_counter = first_id;
+    resolver.var_counter = first_id;
+    resolver.loop_counter = first_id;
+    resolver.case_counter = first_id;
 
     for decl in &program.declarations {
         match decl {
@@ -1748,17 +1762,10 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                         resolver.record_var_full_type(&vd.name, ft);
                     }
                     Declaration::VarDecl(VarDeclaration {
-                        name: vd.name,
-                        var_type: vd.var_type,
-                        ptr_info: vd.ptr_info,
-                        array_dims: vd.array_dims,
                         decl_full_type: resolved_dft,
                         init,
-                        storage_class: vd.storage_class,
-                        alignment: vd.alignment,
-                        alias: vd.alias,
                         cleanup: None,
-                        volatile: false,
+                        ..vd
                     })
                 }
                 Declaration::StructDecl(sd) => {
@@ -1776,6 +1783,7 @@ pub fn resolve(program: Program) -> ResolveResult<ResolveOutput> {
                                 bit_width: m.bit_width,
                                 flexible_array: m.flexible_array,
                                 alignment: m.alignment,
+                                type_alignment: m.type_alignment,
                                 packed: m.packed,
                             }
                         })

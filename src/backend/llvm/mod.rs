@@ -141,7 +141,11 @@ fn escape(bytes: &[u8]) -> String {
 }
 
 fn symbol(name: &str) -> String {
-    format!("@\"{}\"", escape(name.as_bytes()))
+    match crate::target::asm_label(name) {
+        // LLVM leaves names that start with this byte unprefixed.
+        Some(label) => format!("@\"\\01{}\"", escape(label.as_bytes())),
+        None => format!("@\"{}\"", escape(name.as_bytes())),
+    }
 }
 
 fn ty(c: CType) -> &'static str {

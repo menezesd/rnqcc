@@ -11,8 +11,10 @@ pub(super) struct Move {
     pub(super) index: usize,
     pub(super) src: u32,
     pub(super) dst: u32,
-    /// Writes only the low 32 bits, zeroing the rest of the register.
-    pub(super) longword: bool,
+    /// A 32-bit write whose zeroing of the upper half may be observable.
+    pub(super) clears_upper: bool,
+    /// The copy would otherwise keep two identical values live together.
+    pub(super) live_source: bool,
 }
 
 /// Nodes `0..hard` are the hard registers, precolored with their own id. They
@@ -110,7 +112,8 @@ impl Graph {
         })
     }
 
-    /// Moves touching hard registers first, then the most used operands.
+    /// After hard register moves, prefer copies that also reduce register
+    /// pressure. Break ties using the weighted number of operand uses.
     fn moves_by_priority(&self, moves: &[Move]) -> Vec<Move> {
         let mut ordered: Vec<Move> = moves
             .iter()
@@ -119,14 +122,17 @@ impl Graph {
             .collect();
         let score = |mov: &Move| {
             (
-                self.is_hard(mov.src) || self.is_hard(mov.dst),
+                (
+                    self.is_hard(mov.src) || self.is_hard(mov.dst),
+                    mov.live_source,
+                ),
                 self.spill_cost[mov.src as usize] + self.spill_cost[mov.dst as usize],
             )
         };
         ordered.sort_by(|a, b| {
-            let ((a_hard, a_cost), (b_hard, b_cost)) = (score(a), score(b));
-            b_hard
-                .cmp(&a_hard)
+            let ((a_rank, a_cost), (b_rank, b_cost)) = (score(a), score(b));
+            b_rank
+                .cmp(&a_rank)
                 .then(b_cost.total_cmp(&a_cost))
                 .then(a.index.cmp(&b.index))
         });
@@ -306,7 +312,8 @@ mod tests {
             index,
             src,
             dst,
-            longword: false,
+            clears_upper: false,
+            live_source: false,
         }
     }
 

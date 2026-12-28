@@ -58,43 +58,63 @@ pub(super) fn loop_invariant_code_motion(
             pending.extend(affected.map(|(index, _)| index));
         }
     }
-    // A non-trapping unsigned product assigned to a unique temporary
-    // can also be speculated on a zero-trip path. Keep loads, divisions and
-    // floating arithmetic subject to the header dominance rule above.
+    // An operation without side effects or traps, assigned to a unique
+    // temporary, can also be speculated on a path that skips it. Keep loads,
+    // divisions and floating arithmetic subject to the header dominance rule
+    // above. Each hoisted value occupies a register throughout the loop, so
+    // stay within what a small loop can afford.
     for target in &loops {
-        let mut products = Vec::new();
+        let mut size = 0;
+        let mut has_calls = false;
+        target.blocks.for_each(|id| {
+            let body = &cfg.blocks[id as usize].instructions;
+            size += body.len();
+            has_calls |= body
+                .iter()
+                .any(|i| matches!(i, TackyInstr::FunCall { .. } | TackyInstr::InlineAsm(_)));
+        });
+        let mut budget = match (size, has_calls) {
+            (0..=MAX_SPECULATIVE_LOOP, false) => 10,
+            (0..=MAX_SPECULATIVE_LOOP, true) => 3,
+            _ => 0,
+        };
+        let mut speculated = Vec::new();
         target.blocks.for_each(|id| {
             let id = id as usize;
             if id == target.header {
                 return;
             }
             cfg.blocks[id].instructions.retain(|instr| {
-                if let TackyInstr::Binary {
-                    op: TackyBinaryOp::Mul,
-                    ..
-                } = instr
-                {
-                    if let Some(dst) = licm.invariant_dst(instr, target) {
-                        if types.get(dst) == Some(&CType::UInt)
-                            && licm
-                                .def_sites
-                                .get(dst)
-                                .is_some_and(|sites| sites.len() == 1)
-                        {
-                            products.push(instr.clone());
-                            licm.def_sites
-                                .insert(dst.to_string(), vec![target.preheader]);
-                            return false;
-                        }
+                let Some(dst) = licm.invariant_dst(instr, target) else {
+                    return true;
+                };
+                let product = matches!(
+                    instr,
+                    TackyInstr::Binary {
+                        op: TackyBinaryOp::Mul,
+                        ..
                     }
+                ) && types.get(dst) == Some(&CType::UInt);
+                let unique = licm
+                    .def_sites
+                    .get(dst)
+                    .is_some_and(|sites| sites.len() == 1);
+                if !unique || !(product || budget > 0 && is_speculative(instr, types)) {
+                    return true;
                 }
-                true
+                if !product {
+                    budget -= 1;
+                }
+                speculated.push(instr.clone());
+                licm.def_sites
+                    .insert(dst.to_string(), vec![target.preheader]);
+                false
             });
         });
-        if !products.is_empty() {
+        if !speculated.is_empty() {
             let pre = &mut cfg.blocks[target.preheader].instructions;
             let end = pre.len() - usize::from(matches!(pre.last(), Some(TackyInstr::Jump(_))));
-            pre.splice(end..end, products);
+            pre.splice(end..end, speculated);
             changed = true;
         }
     }
@@ -715,6 +735,37 @@ fn licm_candidate_dst(instr: &TackyInstr) -> Option<&str> {
     }
 }
 
+/// Largest loop, in instructions, that computations are speculated out of.
+const MAX_SPECULATIVE_LOOP: usize = 120;
+
+/// Integer and address arithmetic that cannot trap or be observed.
+fn is_speculative(instr: &TackyInstr, types: &indexmap::IndexMap<String, CType>) -> bool {
+    let mut integer = true;
+    let mut check = |name: &str| {
+        integer &= types
+            .get(name)
+            .is_some_and(|ty| !ty.is_floating() && !matches!(ty, CType::Struct | CType::Void));
+    };
+    match instr {
+        TackyInstr::GetAddress { .. } => return true,
+        TackyInstr::Binary {
+            op: TackyBinaryOp::Div | TackyBinaryOp::Mod,
+            ..
+        } => {
+            return false;
+        }
+        TackyInstr::Binary { .. }
+        | TackyInstr::SignExtend { .. }
+        | TackyInstr::ZeroExtend { .. }
+        | TackyInstr::Truncate { .. }
+        | TackyInstr::AddPtr { .. } => {}
+        _ => return false,
+    }
+    for_each_instr_source_var(instr, &mut check);
+    for_each_instr_defined_var(instr, &mut check);
+    integer
+}
+
 fn is_pure_licm_instr(instr: &TackyInstr) -> bool {
     match instr {
         TackyInstr::Copy { .. }
@@ -735,6 +786,7 @@ fn is_pure_licm_instr(instr: &TackyInstr) -> bool {
             volatile: false, ..
         }
         | TackyInstr::CopyFromOffset { .. }
+        | TackyInstr::Vector(_)
         | TackyInstr::AddPtr { .. } => true,
         TackyInstr::Binary { op, .. } => !matches!(op, TackyBinaryOp::Div | TackyBinaryOp::Mod),
         _ => false,

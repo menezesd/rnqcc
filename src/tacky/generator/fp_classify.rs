@@ -57,9 +57,9 @@ impl TackyGen {
         let ty = match name {
             "__builtin_isinff" | "__builtin_isnanf" | "__builtin_signbitf" => CType::Float,
             "__builtin_isinfl" | "__builtin_isnanl" | "__builtin_signbitl" => {
-                self.long_double_ctype()
+                CType::long_double_for(self.target)
             }
-            _ if from == CType::LongDouble => self.long_double_ctype(),
+            _ if from == CType::LongDouble => CType::long_double_for(self.target),
             _ if from == CType::Float => from,
             _ => CType::Double,
         };

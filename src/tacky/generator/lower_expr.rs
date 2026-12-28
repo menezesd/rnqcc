@@ -67,12 +67,49 @@ fn contains_constant_query(exp: &Exp) -> bool {
 }
 
 impl TackyGen {
+    fn emit_frame_address(&mut self, depth: u8, return_address: bool) -> (TackyVal, CType) {
+        let ptr = Self::void_pointer_type();
+        let mut frame = self.fresh_tmp_full(&ptr);
+        self.emit(TackyInstr::FrameAddress { dst: frame.clone() });
+        // The saved FP and return PC are consecutive pointer-sized slots.
+        // RISC-V points past the pair, x86 and AArch64 point at its start.
+        let base = if self.target.arch == Arch::Riscv64 {
+            -2
+        } else {
+            0
+        };
+        let links = std::iter::repeat_n(base, usize::from(depth));
+        for slot in links.chain(return_address.then_some(base + 1)) {
+            if slot != 0 {
+                let addr = self.fresh_tmp_full(&ptr);
+                self.emit(TackyInstr::AddPtr {
+                    ptr: frame,
+                    index: TackyVal::Constant(slot),
+                    scale: crate::target::pointer_size() as i64,
+                    dst: addr.clone(),
+                });
+                frame = addr;
+            }
+            let next = self.fresh_tmp_full(&ptr);
+            self.emit(TackyInstr::Load {
+                src_ptr: frame,
+                dst: next.clone(),
+                volatile: false,
+            });
+            frame = next;
+        }
+        (frame, CType::Pointer)
+    }
+
     pub(super) fn emit_function_call(
         &mut self,
         name: String,
         args: Vec<Exp>,
         no_visible_prototype: bool,
     ) -> TackyResult<(TackyVal, CType)> {
+        if let Some(template) = super::simd::template(&name) {
+            return self.simd_intrinsic(&name, &template, args);
+        }
         if name == "__builtin_shufflevector" {
             return self.shuffle_vector(args);
         }
@@ -230,13 +267,22 @@ impl TackyGen {
             });
             return Ok((dst, CType::Pointer));
         }
-        if name == "__builtin_return_address" && args.len() == 1 {
-            let dst = self.fresh_tmp_full(&Self::void_pointer_type());
-            self.emit(TackyInstr::Copy {
-                src: TackyVal::Constant(0),
-                dst: dst.clone(),
-            });
-            return Ok((dst, CType::Pointer));
+        if matches!(
+            name.as_str(),
+            "__builtin_frame_address" | "__builtin_return_address"
+        ) {
+            let [level] = args.as_slice() else {
+                return Err(format!("{name} requires one argument"));
+            };
+            // Bound the number of loads emitted even for a huge integer literal.
+            let depth = eval_static_integer_constant_exp_with_context(
+                level,
+                &self.struct_defs,
+                &self.full_types,
+            )
+            .and_then(|v| u8::try_from(v.value).ok())
+            .ok_or_else(|| format!("{name} requires a constant frame depth in 0..=255"))?;
+            return Ok(self.emit_frame_address(depth, name == "__builtin_return_address"));
         }
         if name == "__builtin_extract_return_addr" && args.len() == 1 {
             let Some(arg_exp) = args.into_iter().next() else {
@@ -245,18 +291,6 @@ impl TackyGen {
             let (arg, arg_type) = self.emit_exp(arg_exp)?;
             let converted = self.convert_to(arg, arg_type, CType::Pointer);
             return Ok((converted, CType::Pointer));
-        }
-        if name == "__builtin_frame_address" && args.len() == 1 {
-            let dst = self.fresh_tmp_full(&Self::void_pointer_type());
-            if matches!(args.first(), Some(Exp::Constant(0))) {
-                self.emit(TackyInstr::FrameAddress { dst: dst.clone() });
-            } else {
-                self.emit(TackyInstr::Copy {
-                    src: TackyVal::Constant(0),
-                    dst: dst.clone(),
-                });
-            }
-            return Ok((dst, CType::Pointer));
         }
         if args.len() == 1 {
             if let Some((kind, width)) = BitBuiltinKind::parse(&name, self.target.arch.is_ilp32()) {
@@ -300,7 +334,7 @@ impl TackyGen {
         {
             let ret_type = match name.as_str() {
                 "__builtin_inff" | "__builtin_huge_valf" => CType::Float,
-                "__builtin_infl" | "__builtin_huge_vall" => self.long_double_ctype(),
+                "__builtin_infl" | "__builtin_huge_vall" => CType::long_double_for(self.target),
                 _ => CType::Double,
             };
             let raw_inf = self.fresh_tmp(CType::Double);
@@ -323,7 +357,7 @@ impl TackyGen {
         {
             let ret_type = match name.as_str() {
                 "__builtin_nanf" | "__builtin_nansf" => CType::Float,
-                "__builtin_nanl" | "__builtin_nansl" => self.long_double_ctype(),
+                "__builtin_nanl" | "__builtin_nansl" => CType::long_double_for(self.target),
                 _ => CType::Double,
             };
             // The tag string only selects a NaN payload; a quiet NaN is returned.
@@ -1045,7 +1079,7 @@ impl TackyGen {
             .unwrap_or_else(|| name.clone());
         if matches!(
             name.as_str(),
-            "alloca" | "__builtin_alloca" | "__builtin_alloca_uninitialized"
+            "alloca" | "__builtin_alloca" | "__builtin_alloca_uninitialized" | VLA_ALLOCATOR
         ) && args.len() == 1
         {
             let size = eval_static_integer_constant_exp_with_context(
@@ -1059,7 +1093,11 @@ impl TackyGen {
             // links alloca'd list nodes built in a loop).
             let size = size.filter(|_| self.loop_nesting == 0 && !self.function_has_labels);
             let Some(size) = size else {
-                return self.emit_dynamic_alloca(args[0].clone());
+                return if name == VLA_ALLOCATOR {
+                    self.emit_vla_storage(args[0].clone())
+                } else {
+                    self.emit_dynamic_alloca(args[0].clone())
+                };
             };
             if size == 0 {
                 let dst = self.fresh_tmp_full(&Self::void_pointer_type());
@@ -1239,13 +1277,20 @@ impl TackyGen {
         let stack_arg_indices = std::collections::HashSet::new();
         let mut memory_arg_blocks = Vec::new();
         let mut struct_arg_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        let mut aligned_arg_groups: Vec<usize> = Vec::new();
         let mut hfa_arg_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut fixed_flat_arg_count = 0usize;
+        // An empty parameter list says nothing, while `(...)` really is variadic.
+        let unprototyped = param_types.is_empty()
+            && !self.zero_fixed_variadic_functions.contains(&name)
+            && !pointer_sig
+                .as_ref()
+                .is_some_and(|sig| sig.zero_fixed_variadic);
         for (i, arg) in args.into_iter().enumerate() {
             let arg_for_type = arg.clone();
-            let (val, val_type) = self.emit_exp(arg)?;
-            let val_ft = self.val_full_type(&val);
-            let expected = param_full_types
+            let (mut val, mut val_type) = self.emit_exp(arg)?;
+            let mut val_ft = self.val_full_type(&val);
+            let mut expected = param_full_types
                 .get(i)
                 .map(|ft| self.storage_ctype_for_full(ft))
                 .or_else(|| param_types.get(i).copied())
@@ -1315,39 +1360,14 @@ impl TackyGen {
                             source_ft.clone()
                         }
                     });
-                let FullType::Vector { elem, .. } = complex_ft.clone() else {
-                    return Err("internal error: expected complex vector type".to_string());
-                };
-                let elem_type = elem.to_ctype();
-                let elem_size = elem.byte_size_with(&self.struct_defs);
-                let group_start = tacky_args.len();
-                let real = self.emit_complex_component_value(
-                    val.clone(),
-                    val_ft.clone(),
-                    elem_type,
-                    elem_size,
-                    0,
-                )?;
-                let imag = self.emit_complex_component_value(
-                    val,
-                    val_ft.clone(),
-                    elem_type,
-                    elem_size,
-                    1,
-                )?;
-                tacky_args.push(real);
-                tacky_args.push(imag);
-                let lane_is_float = elem_type.is_floating();
-                struct_arg_groups.push((group_start, 2, vec![lane_is_float, lane_is_float]));
-                if self.target.arch == Arch::AArch64
-                    && matches!(elem_type, CType::Float | CType::Double)
-                {
-                    hfa_arg_groups.push((group_start, 2, elem_type, 2));
-                }
-                if i + 1 == param_types.len() {
-                    fixed_flat_arg_count = tacky_args.len();
-                }
-                continue;
+                let complex = self.convert_to_complex(val, val_type, &complex_ft)?;
+                let addr = self.get_struct_addr(complex);
+                val = self
+                    .complex_to_abi_struct(addr, &complex_ft)?
+                    .ok_or_else(|| "internal error: expected complex type".to_string())?;
+                val_ft = self.val_full_type(&val);
+                val_type = CType::Struct;
+                expected = CType::Struct;
             }
             let is_struct_arg =
                 source_ft.is_struct() || val_ft.is_struct() || val_type == CType::Struct;
@@ -1376,6 +1396,7 @@ impl TackyGen {
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
                     let classes = self.classify_struct_abi(&def);
                     let is_variadic_extra = variadic
+                        && !unprototyped
                         && i >= param_types.len()
                         && self.target.arch == Arch::AArch64
                         && self.target.os == crate::target::TargetOs::MacOs;
@@ -1458,6 +1479,9 @@ impl TackyGen {
                                 classes.iter().map(|c| *c == ParamClass::Sse).collect();
                             if !classes.is_empty() {
                                 struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
+                                if def.alignment >= 16 {
+                                    aligned_arg_groups.push(group_start);
+                                }
                             }
                             for (eb_idx, class) in classes.iter().enumerate() {
                                 let eb_offset =
@@ -1570,6 +1594,7 @@ impl TackyGen {
                 memory_arg_blocks: shifted_memory_blocks,
                 struct_arg_groups: shifted_groups,
                 hfa_arg_groups: shifted_hfa_groups,
+                aligned_arg_groups: aligned_arg_groups.iter().map(|start| start + 1).collect(),
                 variadic,
                 fixed_flat_arg_count: fixed_flat_arg_count + 1,
                 hidden_return: true,
@@ -1585,11 +1610,15 @@ impl TackyGen {
 
         let complex_abi_ft = ret_ft
             .clone()
-            .filter(|rft| Self::complex_abi_struct_name(rft).is_some());
+            .filter(|rft| rft.is_complex() && !self.returns_in_x87_pair(rft));
         let dst = if let Some(ref rft) = ret_ft {
-            let abi_tag = self.complex_abi_struct_tag(rft);
+            let abi_tag = if complex_abi_ft.is_some() {
+                self.complex_abi_struct_tag(rft)
+            } else {
+                None
+            };
             let tmp = match abi_tag {
-                Some(tag) => self.fresh_tmp_full(&FullType::Struct(tag)),
+                Some(tag) => self.complex_abi_object(tag),
                 None => self.fresh_tmp_full(rft),
             };
             if let FullType::Struct(ref tag) = rft {
@@ -1618,6 +1647,7 @@ impl TackyGen {
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups,
+            aligned_arg_groups,
             variadic,
             fixed_flat_arg_count,
             hidden_return: false,
@@ -1704,13 +1734,18 @@ impl TackyGen {
         let stack_arg_indices = std::collections::HashSet::new();
         let mut memory_arg_blocks = Vec::new();
         let mut struct_arg_groups: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+        let mut aligned_arg_groups: Vec<usize> = Vec::new();
         let mut hfa_arg_groups: Vec<(usize, usize, CType, usize)> = Vec::new();
         let mut fixed_flat_arg_count = 0usize;
+        let unprototyped = param_types.is_empty()
+            && !pointer_sig
+                .as_ref()
+                .is_some_and(|sig| sig.zero_fixed_variadic);
         for (i, arg) in args.into_iter().enumerate() {
             let arg_for_type = arg.clone();
-            let (val, val_type) = self.emit_exp(arg)?;
-            let val_ft = self.val_full_type(&val);
-            let expected = param_full_types
+            let (mut val, mut val_type) = self.emit_exp(arg)?;
+            let mut val_ft = self.val_full_type(&val);
+            let mut expected = param_full_types
                 .get(i)
                 .map(|ft| self.storage_ctype_for_full(ft))
                 .or_else(|| param_types.get(i).copied())
@@ -1779,39 +1814,14 @@ impl TackyGen {
                             source_ft.clone()
                         }
                     });
-                let FullType::Vector { elem, .. } = complex_ft.clone() else {
-                    return Err("internal error: expected complex vector type".to_string());
-                };
-                let elem_type = elem.to_ctype();
-                let elem_size = elem.byte_size_with(&self.struct_defs);
-                let group_start = tacky_args.len();
-                let real = self.emit_complex_component_value(
-                    val.clone(),
-                    val_ft.clone(),
-                    elem_type,
-                    elem_size,
-                    0,
-                )?;
-                let imag = self.emit_complex_component_value(
-                    val,
-                    val_ft.clone(),
-                    elem_type,
-                    elem_size,
-                    1,
-                )?;
-                tacky_args.push(real);
-                tacky_args.push(imag);
-                let lane_is_float = elem_type.is_floating();
-                struct_arg_groups.push((group_start, 2, vec![lane_is_float, lane_is_float]));
-                if self.target.arch == Arch::AArch64
-                    && matches!(elem_type, CType::Float | CType::Double)
-                {
-                    hfa_arg_groups.push((group_start, 2, elem_type, 2));
-                }
-                if i + 1 == param_types.len() {
-                    fixed_flat_arg_count = tacky_args.len();
-                }
-                continue;
+                let complex = self.convert_to_complex(val, val_type, &complex_ft)?;
+                let addr = self.get_struct_addr(complex);
+                val = self
+                    .complex_to_abi_struct(addr, &complex_ft)?
+                    .ok_or_else(|| "internal error: expected complex type".to_string())?;
+                val_ft = self.val_full_type(&val);
+                val_type = CType::Struct;
+                expected = CType::Struct;
             }
             let is_struct_arg =
                 source_ft.is_struct() || val_ft.is_struct() || val_type == CType::Struct;
@@ -1840,6 +1850,7 @@ impl TackyGen {
                 if let Some(def) = self.struct_defs.get(&tag).cloned() {
                     let classes = self.classify_struct_abi(&def);
                     let is_variadic_extra = variadic
+                        && !unprototyped
                         && i >= param_types.len()
                         && self.target.arch == Arch::AArch64
                         && self.target.os == crate::target::TargetOs::MacOs;
@@ -1922,6 +1933,9 @@ impl TackyGen {
                                 classes.iter().map(|c| *c == ParamClass::Sse).collect();
                             if !classes.is_empty() {
                                 struct_arg_groups.push((group_start, classes.len(), is_sse_vec));
+                                if def.alignment >= 16 {
+                                    aligned_arg_groups.push(group_start);
+                                }
                             }
                             for (eb_idx, class) in classes.iter().enumerate() {
                                 let eb_offset =
@@ -2020,6 +2034,7 @@ impl TackyGen {
                 memory_arg_blocks: shifted_memory_blocks,
                 struct_arg_groups: shifted_groups,
                 hfa_arg_groups: shifted_hfa_groups,
+                aligned_arg_groups: aligned_arg_groups.iter().map(|start| start + 1).collect(),
                 variadic,
                 hidden_return: true,
                 indirect: true,
@@ -2027,9 +2042,13 @@ impl TackyGen {
             return Ok((dst, ret_type));
         }
 
-        let complex_abi = self.complex_abi_struct_tag(&ret_ft);
+        let complex_abi = if self.returns_in_x87_pair(&ret_ft) {
+            None
+        } else {
+            self.complex_abi_struct_tag(&ret_ft)
+        };
         let dst = match complex_abi {
-            Some(ref tag) => self.fresh_tmp_full(&FullType::Struct(tag.clone())),
+            Some(ref tag) => self.complex_abi_object(tag.clone()),
             None => self.fresh_tmp_full(&ret_ft),
         };
         if let FullType::Struct(ref tag) = ret_ft {
@@ -2055,6 +2074,7 @@ impl TackyGen {
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups,
+            aligned_arg_groups,
             variadic,
             hidden_return: false,
             indirect: true,
@@ -2324,12 +2344,8 @@ impl TackyGen {
         let then_ft = self.typeof_exp(&then_exp);
         let else_ft = self.typeof_exp(&else_exp);
         let arms_are_struct = then_ft.is_struct() && else_ft.is_struct();
-        // `c ? NULL : (T *)p` has type `T *`; type the result from the whole
-        // expression rather than from whichever arm is emitted first.
-        let null_then_arm_type = self
-            .is_c_null_pointer_constant(&then_exp, &then_ft)
-            .then(|| else_ft.clone())
-            .filter(FullType::is_pointer);
+        let null_pointer_type =
+            self.conditional_null_pointer_type(&then_exp, &then_ft, &else_exp, &else_ft);
         let cond_val = self.emit_condition_value(cond)?;
         let else_label = self.fresh_label("cond_else");
         let end_label = self.fresh_label("cond_end");
@@ -2359,7 +2375,7 @@ impl TackyGen {
                 .get(&tag)
                 .map(|d| d.size)
                 .ok_or_else(|| format!("missing struct definition `{tag}`"))?;
-            let result = self.fresh_tmp_full(&FullType::Struct(tag.clone()));
+            let result = self.complex_abi_object(tag.clone());
             if let TackyVal::Var(ref rn) = result {
                 self.array_sizes.insert(rn.clone(), struct_size);
             }
@@ -2459,9 +2475,9 @@ impl TackyGen {
             self.emit(TackyInstr::Label(end_label));
             return Ok((result, then_type));
         }
-        if then_type == CType::Pointer && matches!(then_ft, FullType::Pointer(_)) {
-            let else_exp_for_type = else_exp.clone();
-            let result = self.fresh_tmp_full(null_then_arm_type.as_ref().unwrap_or(&then_ft));
+        if null_pointer_type.is_some() || (then_type == CType::Pointer && then_ft.is_pointer()) {
+            let result = self.fresh_tmp_full(null_pointer_type.as_ref().unwrap_or(&then_ft));
+            let then_val = self.convert_to(then_val, then_type, CType::Pointer);
             self.emit(TackyInstr::Copy {
                 src: then_val,
                 dst: result.clone(),
@@ -2469,20 +2485,13 @@ impl TackyGen {
             self.emit(TackyInstr::Jump(end_label.clone()));
             self.emit(TackyInstr::Label(else_label));
             let (else_val, else_type) = self.emit_exp(else_exp)?;
-            if else_type != CType::Pointer {
-                if Self::is_null_pointer_constant(&else_exp_for_type) {
-                    self.emit(TackyInstr::Copy {
-                        src: TackyVal::Constant(0),
-                        dst: result.clone(),
-                    });
-                    self.emit(TackyInstr::Label(end_label));
-                    return Ok((result, CType::Pointer));
-                }
+            if else_type != CType::Pointer && null_pointer_type.is_none() {
                 return Err(format!(
                     "conditional pointer arm has incompatible type {:?}",
                     else_type
                 ));
             }
+            let else_val = self.convert_to(else_val, else_type, CType::Pointer);
             self.emit(TackyInstr::Copy {
                 src: else_val,
                 dst: result.clone(),
@@ -2559,6 +2568,10 @@ impl TackyGen {
         let (cond_val, cond_type) = self.emit_exp(condition)?;
         if cond_type == CType::Void {
             return Err("void value not ignored as it ought to be".to_string());
+        }
+        let ft = self.val_full_type(&cond_val);
+        if ft.is_complex() {
+            return self.complex_truth(cond_val, ft);
         }
         Ok(cond_val)
     }
@@ -2938,88 +2951,23 @@ impl TackyGen {
                 return Err("internal error: expected complex vector type".to_string());
             };
             let elem_type = elem.to_ctype();
-            let elem_size = elem.byte_size_with(&self.struct_defs);
             let result = self.fresh_tmp_full(&value_ft);
             let TackyVal::Var(result_name) = result.clone() else {
                 return Err("complex unary result must be addressable".to_string());
             };
             self.zero_init_local(&result_name, value_ft.byte_size_with(&self.struct_defs));
             match op {
-                UnaryOp::Negate => {
-                    let zero = self.convert_to(TackyVal::Constant(0), CType::Int, elem_type);
-                    let real = self.emit_complex_component_value(
-                        src.clone(),
-                        value_ft.clone(),
+                UnaryOp::Negate | UnaryOp::Complement => {
+                    let (mut real, imag) =
+                        self.complex_operand(src, value_ft.clone(), elem_type)?;
+                    if matches!(op, UnaryOp::Negate) {
+                        real = self.emit_negation(real, elem_type);
+                    }
+                    let imag = self.emit_negation(
+                        imag.ok_or("internal error: expected complex value")?,
                         elem_type,
-                        elem_size,
-                        0,
-                    )?;
-                    let imag = self.emit_complex_component_value(
-                        src,
-                        value_ft.clone(),
-                        elem_type,
-                        elem_size,
-                        1,
-                    )?;
-                    let neg_real = self.fresh_tmp(elem_type);
-                    let neg_imag = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Sub,
-                        left: zero.clone(),
-                        right: real,
-                        dst: neg_real.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Sub,
-                        left: zero,
-                        right: imag,
-                        dst: neg_imag.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: neg_real,
-                        dst_name: result_name.clone(),
-                        offset: 0,
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: neg_imag,
-                        dst_name: result_name.clone(),
-                        offset: Self::checked_offset(0, elem_size, "complex unary")?,
-                    });
-                    return Ok((result, value_ft.to_ctype()));
-                }
-                UnaryOp::Complement => {
-                    let real = self.emit_complex_component_value(
-                        src.clone(),
-                        value_ft.clone(),
-                        elem_type,
-                        elem_size,
-                        0,
-                    )?;
-                    let imag = self.emit_complex_component_value(
-                        src,
-                        value_ft.clone(),
-                        elem_type,
-                        elem_size,
-                        1,
-                    )?;
-                    let zero = self.convert_to(TackyVal::Constant(0), CType::Int, elem_type);
-                    let neg_imag = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Sub,
-                        left: zero,
-                        right: imag,
-                        dst: neg_imag.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: result_name.clone(),
-                        offset: 0,
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: neg_imag,
-                        dst_name: result_name.clone(),
-                        offset: Self::checked_offset(0, elem_size, "complex unary")?,
-                    });
+                    );
+                    self.assign_complex_parts(&result, real, imag, &value_ft)?;
                     return Ok((result, value_ft.to_ctype()));
                 }
                 _ => return Err("invalid complex unary operator".to_string()),
@@ -3061,6 +3009,9 @@ impl TackyGen {
             CType::Char | CType::SChar | CType::Short | CType::Bool => CType::Int,
             _ => elem_type,
         };
+        if let Some(result) = self.simd_unary(&op, &src, &value_ft)? {
+            return Ok((result, value_ft.to_ctype()));
+        }
         let elem_size = elem.byte_size_with(&self.struct_defs);
         let result = self.fresh_tmp_full(&value_ft);
         let TackyVal::Var(result_name) = result.clone() else {
@@ -3179,6 +3130,23 @@ impl TackyGen {
             TackyBinaryOp::Sub
         };
 
+        let inner_ft = self.typeof_exp(&inner);
+        if inner_ft.is_vector() {
+            let (ptr, _) = self.emit_addr_of(inner)?;
+            let old = self.fresh_tmp_full(&inner_ft);
+            if let (false, TackyVal::Var(name)) = (is_pre, &old) {
+                let size = inner_ft.byte_size_with(&self.struct_defs);
+                self.emit_struct_copy_to(ptr.clone(), name, size);
+            }
+            let op = if matches!(binop, TackyBinaryOp::Add) {
+                BinaryOp::Add
+            } else {
+                BinaryOp::Sub
+            };
+            let (new, ty) = self.emit_wide_compound_assign(op, ptr, &inner_ft, Exp::Constant(1))?;
+            return Ok((if is_pre { new } else { old }, ty));
+        }
+
         if matches!(inner, Exp::Dot(_, _) | Exp::Arrow(_, _)) {
             let mem = match &inner {
                 Exp::Dot(base, member) | Exp::Arrow(base, member) => {
@@ -3193,12 +3161,7 @@ impl TackyGen {
                 let promoted_type = Self::bit_field_promoted_type(&mem, width);
                 let increment = self.convert_to(TackyVal::Constant(1), CType::Int, promoted_type);
                 let result = self.fresh_tmp(promoted_type);
-                self.emit(TackyInstr::Binary {
-                    op: binop,
-                    left: current.clone(),
-                    right: increment,
-                    dst: result.clone(),
-                });
+                self.emit_increment(binop, current.clone(), increment, result.clone());
                 let result_for_store =
                     self.convert_to(result.clone(), promoted_type, mem.member_type);
                 let stored = self.store_bit_field_to_ptr(ptr, &mem, result_for_store)?;
@@ -3232,12 +3195,7 @@ impl TackyGen {
             } else {
                 self.fresh_tmp(pt)
             };
-            self.emit(TackyInstr::Binary {
-                op: binop,
-                left: current.clone(),
-                right: increment,
-                dst: result.clone(),
-            });
+            self.emit_increment(binop, current.clone(), increment, result.clone());
             self.emit(TackyInstr::Store {
                 volatile: false,
                 src: result.clone(),
@@ -3273,12 +3231,7 @@ impl TackyGen {
             } else {
                 self.fresh_tmp(pt)
             };
-            self.emit(TackyInstr::Binary {
-                op: binop,
-                left: current.clone(),
-                right: increment,
-                dst: result.clone(),
-            });
+            self.emit_increment(binop, current.clone(), increment, result.clone());
             self.emit(TackyInstr::Store {
                 volatile: false,
                 src: result.clone(),
@@ -3300,12 +3253,7 @@ impl TackyGen {
                 self.convert_to(TackyVal::Constant(1), CType::Int, var_type)
             };
             let result = self.fresh_tmp_full(&var_ft);
-            self.emit(TackyInstr::Binary {
-                op: binop,
-                left: current.clone(),
-                right: increment,
-                dst: result.clone(),
-            });
+            self.emit_increment(binop, current.clone(), increment, result.clone());
             self.emit(TackyInstr::Store {
                 volatile: false,
                 src: result.clone(),
@@ -3329,12 +3277,7 @@ impl TackyGen {
             } else {
                 self.fresh_tmp(var_type)
             };
-            self.emit(TackyInstr::Binary {
-                op: binop,
-                left: var.clone(),
-                right: increment,
-                dst: dst.clone(),
-            });
+            self.emit_increment(binop, var.clone(), increment, dst.clone());
             if var_type == CType::Pointer {
                 if let TackyVal::Var(ref vn) = var {
                     if let Some(&info) = self.ptr_info.get(vn) {
@@ -3366,17 +3309,42 @@ impl TackyGen {
             self.convert_to(TackyVal::Constant(1), CType::Int, var_type)
         };
         let new_val = self.fresh_tmp(var_type);
-        self.emit(TackyInstr::Binary {
-            op: binop,
-            left: var.clone(),
-            right: increment,
-            dst: new_val.clone(),
-        });
+        self.emit_increment(binop, var.clone(), increment, new_val.clone());
         self.emit(TackyInstr::Copy {
             src: new_val,
             dst: var,
         });
         Ok((old_val, var_type))
+    }
+
+    /// Assign `current` plus or minus `increment` to `dst`.
+    fn emit_increment(
+        &mut self,
+        op: TackyBinaryOp,
+        current: TackyVal,
+        increment: TackyVal,
+        dst: TackyVal,
+    ) {
+        if self.val_full_type(&dst).to_ctype() != CType::Bool {
+            self.emit(TackyInstr::Binary {
+                op,
+                left: current,
+                right: increment,
+                dst,
+            });
+            return;
+        }
+        // The sum is an int, and storing it converts it to 0 or 1.
+        let current = self.convert_to(current, CType::Bool, CType::Int);
+        let sum = self.fresh_tmp(CType::Int);
+        self.emit(TackyInstr::Binary {
+            op,
+            left: current,
+            right: TackyVal::Constant(1),
+            dst: sum.clone(),
+        });
+        let truth = self.convert_to(sum, CType::Int, CType::Bool);
+        self.emit(TackyInstr::Copy { src: truth, dst });
     }
 
     /// Compute the address of a Dot/Arrow lvalue expression
@@ -4048,6 +4016,46 @@ impl TackyGen {
         dst_name: &str,
         struct_size: usize,
     ) {
+        if let Some(ty) = self
+            .vector_object(dst_name)
+            .filter(|ty| ty.size() as usize == struct_size)
+        {
+            let value = self.fresh_tmp(ty);
+            self.emit(TackyInstr::Load {
+                volatile: false,
+                src_ptr: src_addr,
+                dst: value.clone(),
+            });
+            self.emit(TackyInstr::CopyToOffset {
+                src: value,
+                dst_name: dst_name.to_string(),
+                offset: 0,
+            });
+            return;
+        }
+        if let Some(ty) = self.vector_members(dst_name, struct_size) {
+            for offset in (0..struct_size as i64).step_by(ty.size() as usize) {
+                let address = self.fresh_tmp(CType::Pointer);
+                self.emit(TackyInstr::Binary {
+                    op: TackyBinaryOp::Add,
+                    left: src_addr.clone(),
+                    right: TackyVal::Constant(offset),
+                    dst: address.clone(),
+                });
+                let value = self.fresh_tmp(ty);
+                self.emit(TackyInstr::Load {
+                    volatile: false,
+                    src_ptr: address,
+                    dst: value.clone(),
+                });
+                self.emit(TackyInstr::CopyToOffset {
+                    src: value,
+                    dst_name: dst_name.to_string(),
+                    offset,
+                });
+            }
+            return;
+        }
         if struct_size > 128 {
             let dst_addr = self.fresh_tmp(CType::Pointer);
             self.emit(TackyInstr::GetAddress {
@@ -4167,6 +4175,17 @@ impl TackyGen {
         Ok(tmp)
     }
 
+    /// Registers are stored and loaded whole, which can exceed the structure.
+    fn complex_abi_object(&mut self, tag: String) -> TackyVal {
+        let size = self.struct_defs.get(&tag).map_or(0, |def| def.size);
+        let object = self.fresh_tmp_full(&FullType::Struct(tag));
+        if let TackyVal::Var(name) = &object {
+            self.array_sizes
+                .insert(name.clone(), size.next_multiple_of(8));
+        }
+        object
+    }
+
     pub(super) fn complex_to_abi_struct(
         &mut self,
         complex_addr: TackyVal,
@@ -4178,7 +4197,7 @@ impl TackyGen {
         let size = complex_ft
             .checked_byte_size_with(&self.struct_defs)
             .ok_or_else(|| "complex object is too large".to_string())?;
-        let result = self.fresh_tmp_full(&FullType::Struct(tag));
+        let result = self.complex_abi_object(tag);
         let result_addr = self.fresh_tmp(CType::Pointer);
         self.emit(TackyInstr::GetAddress {
             src: result.clone(),
@@ -4221,6 +4240,27 @@ impl TackyGen {
         dst_addr: TackyVal,
         struct_size: usize,
     ) {
+        let register = [&src_addr, &dst_addr].into_iter().find_map(|address| {
+            let TackyVal::Var(name) = address else {
+                return None;
+            };
+            let ty = *self.vector_addresses.get(name)?;
+            (ty.size() as usize == struct_size).then_some(ty)
+        });
+        if let Some(ty) = register {
+            let value = self.fresh_tmp(ty);
+            self.emit(TackyInstr::Load {
+                volatile: false,
+                src_ptr: src_addr,
+                dst: value.clone(),
+            });
+            self.emit(TackyInstr::Store {
+                volatile: false,
+                src: value,
+                dst_ptr: dst_addr,
+            });
+            return;
+        }
         let mut off = 0usize;
         if struct_size > 128 {
             let bulk_size = struct_size / 8 * 8;
@@ -4573,47 +4613,287 @@ impl TackyGen {
 
     // Lower full-width vector operations through the existing memory
     // operand and clobber machinery. Both sources are read before storing.
-    fn simd_binary(
+    /// Real part of `value` as `ty`, and the imaginary part if it has one.
+    /// A real operand does not take part in complex arithmetic as `x + 0i`:
+    /// that would lose the sign of zeros and turn infinities into NaNs.
+    fn complex_operand(
         &mut self,
-        op: &TackyBinaryOp,
+        value: TackyVal,
+        ft: FullType,
         ty: CType,
-        lanes: usize,
-        values: [&TackyVal; 3],
-    ) -> bool {
-        let Some((template, [left, right])) =
-            crate::backend::simd::binary(self.target.arch, op, ty, lanes)
-        else {
-            return false;
+    ) -> TackyResult<(TackyVal, Option<TackyVal>)> {
+        let size = ty.size() as usize;
+        let real = self.emit_complex_component_value(value.clone(), ft.clone(), ty, size, 0)?;
+        let imag = if ft.is_complex() {
+            Some(self.emit_complex_component_value(value, ft, ty, size, 1)?)
+        } else {
+            None
         };
-        if values.iter().any(|v| !matches!(v, TackyVal::Var(_))) {
-            return false;
-        }
-        let operands = values
-            .into_iter()
-            .map(|v| {
-                let addr = self.fresh_tmp(CType::Pointer);
-                self.emit(TackyInstr::GetAddress {
-                    src: v.clone(),
-                    dst: addr.clone(),
-                });
-                TackyAsmOperand {
-                    name: None,
-                    kind: TackyAsmOperandKind::Mem,
-                    val: addr,
-                    tied_to: None,
-                    early_clobber: false,
+        Ok((real, imag))
+    }
+
+    fn emit_arithmetic(
+        &mut self,
+        op: TackyBinaryOp,
+        left: &TackyVal,
+        right: &TackyVal,
+        ty: CType,
+    ) -> TackyVal {
+        let dst = self.fresh_tmp(ty);
+        self.emit(TackyInstr::Binary {
+            op,
+            left: left.clone(),
+            right: right.clone(),
+            dst: dst.clone(),
+        });
+        dst
+    }
+
+    fn emit_negation(&mut self, src: TackyVal, ty: CType) -> TackyVal {
+        let dst = self.fresh_tmp(ty);
+        self.emit(TackyInstr::Unary {
+            op: TackyUnaryOp::Negate,
+            src,
+            dst: dst.clone(),
+        });
+        dst
+    }
+
+    pub(super) fn emit_complex_binary(
+        &mut self,
+        op: BinaryOp,
+        (left, left_ft): (TackyVal, FullType),
+        (right, right_ft): (TackyVal, FullType),
+        result_ft: &FullType,
+    ) -> TackyResult<(TackyVal, CType)> {
+        use TackyBinaryOp::{Add, BitwiseAnd, BitwiseOr, Div, Equal, Mul, NotEqual, Sub};
+        let FullType::Vector { elem, .. } = result_ft else {
+            return Err("internal error: expected complex vector type".to_string());
+        };
+        let ty = elem.to_ctype();
+        let (a, b) = self.complex_operand(left, left_ft, ty)?;
+        let (c, d) = self.complex_operand(right, right_ft, ty)?;
+        let zero = self.convert_to(TackyVal::Constant(0), CType::Int, ty);
+        let (real, imag) = match op {
+            BinaryOp::Add => {
+                let imag = match (&b, &d) {
+                    (Some(b), Some(d)) => self.emit_arithmetic(Add, b, d, ty),
+                    (Some(part), None) | (None, Some(part)) => part.clone(),
+                    (None, None) => zero,
+                };
+                (self.emit_arithmetic(Add, &a, &c, ty), imag)
+            }
+            BinaryOp::Sub => {
+                let imag = match (b, d) {
+                    (Some(b), Some(d)) => self.emit_arithmetic(Sub, &b, &d, ty),
+                    (Some(b), None) => b,
+                    (None, Some(d)) => self.emit_negation(d, ty),
+                    (None, None) => zero,
+                };
+                (self.emit_arithmetic(Sub, &a, &c, ty), imag)
+            }
+            BinaryOp::Mul => match (&b, &d) {
+                (Some(b), Some(d)) => return self.emit_complex_product([&a, b, &c, d], result_ft),
+                (Some(b), None) => (
+                    self.emit_arithmetic(Mul, &a, &c, ty),
+                    self.emit_arithmetic(Mul, b, &c, ty),
+                ),
+                (None, d) => (
+                    self.emit_arithmetic(Mul, &a, &c, ty),
+                    self.emit_arithmetic(Mul, &a, d.as_ref().unwrap_or(&zero), ty),
+                ),
+            },
+            BinaryOp::Div => {
+                let b = b.unwrap_or(zero);
+                match d {
+                    None => (
+                        self.emit_arithmetic(Div, &a, &c, ty),
+                        self.emit_arithmetic(Div, &b, &c, ty),
+                    ),
+                    Some(d) if ty.is_floating() => {
+                        // The library avoids overflow in the denominator and
+                        // gives the infinities that C Annex G asks for.
+                        let quotient =
+                            self.emit_complex_library_call("div", [&a, &b, &c, &d], result_ft)?;
+                        return Ok((quotient, ty));
+                    }
+                    Some(d) => {
+                        let mut sum = |op, [w, x, y, z]: [&TackyVal; 4]| {
+                            let left = self.emit_arithmetic(Mul, w, x, ty);
+                            let right = self.emit_arithmetic(Mul, y, z, ty);
+                            self.emit_arithmetic(op, &left, &right, ty)
+                        };
+                        let denominator = sum(Add, [&c, &c, &d, &d]);
+                        let real = sum(Add, [&a, &c, &b, &d]);
+                        let imag = sum(Sub, [&b, &c, &a, &d]);
+                        (
+                            self.emit_arithmetic(Div, &real, &denominator, ty),
+                            self.emit_arithmetic(Div, &imag, &denominator, ty),
+                        )
+                    }
                 }
-            })
-            .collect();
-        self.emit(TackyInstr::InlineAsm(Box::new(TackyInlineAsm {
-            precise_clobbers: true,
-            template,
-            operands,
-            num_outputs: 1,
-            clobbers: vec![left.into(), right.into(), "memory".into()],
-            basic: false,
-        })));
-        true
+            }
+            BinaryOp::Equal | BinaryOp::NotEqual => {
+                let (compare, combine) = if matches!(op, BinaryOp::Equal) {
+                    (Equal, BitwiseAnd)
+                } else {
+                    (NotEqual, BitwiseOr)
+                };
+                let (b, d) = (b.unwrap_or(zero.clone()), d.unwrap_or(zero));
+                let real = self.emit_arithmetic(compare.clone(), &a, &c, CType::Int);
+                let imag = self.emit_arithmetic(compare, &b, &d, CType::Int);
+                let both = self.emit_arithmetic(combine, &real, &imag, CType::Int);
+                return Ok((both, CType::Int));
+            }
+            _ => return Err("unsupported complex operator".to_string()),
+        };
+        Ok((self.new_complex_value(real, imag, result_ft)?, ty))
+    }
+
+    fn new_complex_value(
+        &mut self,
+        real: TackyVal,
+        imag: TackyVal,
+        ft: &FullType,
+    ) -> TackyResult<TackyVal> {
+        let result = self.fresh_tmp_full(ft);
+        self.assign_complex_parts(&result, real, imag, ft)?;
+        Ok(result)
+    }
+
+    fn assign_complex_parts(
+        &mut self,
+        object: &TackyVal,
+        real: TackyVal,
+        imag: TackyVal,
+        ft: &FullType,
+    ) -> TackyResult<()> {
+        let TackyVal::Var(name) = object else {
+            return Err("complex result must be addressable".to_string());
+        };
+        let size = ft.byte_size_with(&self.struct_defs) / 2;
+        for (part, offset) in [(real, 0), (imag, size)] {
+            self.emit(TackyInstr::CopyToOffset {
+                src: part,
+                dst_name: name.clone(),
+                offset: Self::checked_offset(0, offset, "complex result")?,
+            });
+        }
+        Ok(())
+    }
+
+    /// `(a + bi) * (c + di)`. Infinite operands can make both parts NaN, in
+    /// which case the library works out the proper result.
+    fn emit_complex_product(
+        &mut self,
+        [a, b, c, d]: [&TackyVal; 4],
+        ft: &FullType,
+    ) -> TackyResult<(TackyVal, CType)> {
+        let ty = ft.to_ctype();
+        let ac = self.emit_arithmetic(TackyBinaryOp::Mul, a, c, ty);
+        let bd = self.emit_arithmetic(TackyBinaryOp::Mul, b, d, ty);
+        let ad = self.emit_arithmetic(TackyBinaryOp::Mul, a, d, ty);
+        let bc = self.emit_arithmetic(TackyBinaryOp::Mul, b, c, ty);
+        let real = self.emit_arithmetic(TackyBinaryOp::Sub, &ac, &bd, ty);
+        let imag = self.emit_arithmetic(TackyBinaryOp::Add, &ad, &bc, ty);
+        let result = self.new_complex_value(real.clone(), imag.clone(), ft)?;
+        if ty.is_floating() {
+            let done = self.fresh_label("complex_product");
+            for part in [&real, &imag] {
+                let nan = self.emit_arithmetic(TackyBinaryOp::NotEqual, part, part, CType::Int);
+                self.emit(TackyInstr::JumpIfZero(nan, done.clone()));
+            }
+            let exact = self.emit_complex_library_call("mul", [a, b, c, d], ft)?;
+            let (real, imag) = self.complex_operand(exact, ft.clone(), ty)?;
+            self.assign_complex_parts(&result, real, imag.unwrap_or(TackyVal::Constant(0)), ft)?;
+            self.emit(TackyInstr::Label(done));
+        }
+        Ok((result, ty))
+    }
+
+    /// Call `__muldc3`, `__divdc3` or their variants for other formats.
+    fn emit_complex_library_call(
+        &mut self,
+        operation: &str,
+        parts: [&TackyVal; 4],
+        ft: &FullType,
+    ) -> TackyResult<TackyVal> {
+        let ty = ft.to_ctype();
+        let mode = match ty {
+            CType::Float => "sc3",
+            CType::Double => "dc3",
+            _ if self.target.arch == crate::target::Arch::AArch64 => "tc3",
+            _ => "xc3",
+        };
+        let name = format!("__{operation}{mode}");
+        self.func_types
+            .insert(name.clone(), (ty, vec![ty; 4], None, false));
+        self.func_full_types.insert(name.clone(), ft.clone());
+        self.func_param_full_types
+            .insert(name.clone(), vec![FullType::Scalar(ty); 4]);
+        let mut args = Vec::with_capacity(4);
+        for part in parts {
+            let value = self.fresh_tmp(ty);
+            self.emit(TackyInstr::Copy {
+                src: part.clone(),
+                dst: value.clone(),
+            });
+            let TackyVal::Var(value) = value else {
+                return Err("internal error: temporary is not a variable".to_string());
+            };
+            args.push(Exp::Var(value));
+        }
+        Ok(self.emit_function_call(name, args, false)?.0)
+    }
+
+    /// Whether either part of a complex value is nonzero.
+    pub(super) fn complex_truth(&mut self, value: TackyVal, ft: FullType) -> TackyResult<TackyVal> {
+        let zero = (TackyVal::Constant(0), FullType::Scalar(CType::Int));
+        let common = ft
+            .common_complex(&zero.1)
+            .ok_or_else(|| "internal error: expected complex type".to_string())?;
+        Ok(self
+            .emit_complex_binary(BinaryOp::NotEqual, (value, ft), zero, &common)?
+            .0)
+    }
+
+    /// Convert to a complex type. Values of other types are left alone.
+    pub(super) fn convert_to_complex(
+        &mut self,
+        value: TackyVal,
+        value_type: CType,
+        target: &FullType,
+    ) -> TackyResult<TackyVal> {
+        let value_ft = self.val_full_type(&value);
+        if !target.is_complex() || &value_ft == target {
+            return Ok(value);
+        }
+        let result = self.fresh_tmp_full(target);
+        if let TackyVal::Var(ref name) = result {
+            self.emit_complex_value_to_offset(name, target, value, value_type, value_ft, 0)?;
+        }
+        Ok(result)
+    }
+
+    /// `*ptr op= right` for a complex number or vector.
+    pub(super) fn emit_wide_compound_assign(
+        &mut self,
+        op: BinaryOp,
+        ptr: TackyVal,
+        ft: &FullType,
+        right: Exp,
+    ) -> TackyResult<(TackyVal, CType)> {
+        let size = ft.byte_size_with(&self.struct_defs);
+        let current = self.fresh_tmp_full(ft);
+        let TackyVal::Var(name) = current else {
+            return Err("vector compound assignment requires a named temporary".to_string());
+        };
+        self.emit_struct_copy_to(ptr.clone(), &name, size);
+        let (result, result_type) = self.emit_binary(op, Exp::Var(name), right)?;
+        let result = self.convert_to_complex(result, result_type, ft)?;
+        let source = self.get_struct_addr(result.clone());
+        self.emit_struct_copy_ptr_to_ptr(source, ptr, size);
+        Ok((result, ft.to_ctype()))
     }
 
     pub(super) fn emit_binary(
@@ -4639,255 +4919,7 @@ impl TackyGen {
         let r_full = self.val_full_type(&r);
 
         if let Some(complex_ft) = l_full.common_complex(&r_full) {
-            let FullType::Vector { elem, .. } = complex_ft.clone() else {
-                return Err("internal error: expected complex vector type".to_string());
-            };
-            let elem_type = elem.to_ctype();
-            let elem_size = elem.byte_size_with(&self.struct_defs);
-            let result = self.fresh_tmp_full(&complex_ft);
-            let TackyVal::Var(result_name) = result.clone() else {
-                return Err("complex result must be addressable".to_string());
-            };
-            self.zero_init_local(&result_name, complex_ft.byte_size_with(&self.struct_defs));
-
-            let left_real = self.emit_complex_component_value(
-                l.clone(),
-                l_full.clone(),
-                elem_type,
-                elem_size,
-                0,
-            )?;
-            let left_imag = self.emit_complex_component_value(
-                l.clone(),
-                l_full.clone(),
-                elem_type,
-                elem_size,
-                1,
-            )?;
-            let right_real = self.emit_complex_component_value(
-                r.clone(),
-                r_full.clone(),
-                elem_type,
-                elem_size,
-                0,
-            )?;
-            let right_imag = self.emit_complex_component_value(
-                r.clone(),
-                r_full.clone(),
-                elem_type,
-                elem_size,
-                1,
-            )?;
-
-            match op {
-                BinaryOp::Add | BinaryOp::Sub => {
-                    let tacky_op = Self::convert_binop(op)?;
-                    let real = self.fresh_tmp(elem_type);
-                    let imag = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: tacky_op.clone(),
-                        left: left_real,
-                        right: right_real,
-                        dst: real.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: tacky_op,
-                        left: left_imag,
-                        right: right_imag,
-                        dst: imag.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: result_name.clone(),
-                        offset: 0,
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: imag,
-                        dst_name: result_name.clone(),
-                        offset: Self::checked_offset(0, elem_size, "complex multiplication")?,
-                    });
-                    return Ok((result, elem_type));
-                }
-                BinaryOp::Mul => {
-                    let ar_br = self.fresh_tmp(elem_type);
-                    let ai_bi = self.fresh_tmp(elem_type);
-                    let ar_bi = self.fresh_tmp(elem_type);
-                    let ai_br = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_real.clone(),
-                        right: right_real.clone(),
-                        dst: ar_br.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_imag.clone(),
-                        right: right_imag.clone(),
-                        dst: ai_bi.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_real,
-                        right: right_imag,
-                        dst: ar_bi.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_imag,
-                        right: right_real,
-                        dst: ai_br.clone(),
-                    });
-                    let real = self.fresh_tmp(elem_type);
-                    let imag = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Sub,
-                        left: ar_br,
-                        right: ai_bi,
-                        dst: real.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Add,
-                        left: ar_bi,
-                        right: ai_br,
-                        dst: imag.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: result_name.clone(),
-                        offset: 0,
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: imag,
-                        dst_name: result_name.clone(),
-                        offset: Self::checked_offset(0, elem_size, "complex multiplication")?,
-                    });
-                    return Ok((result, elem_type));
-                }
-                BinaryOp::Div => {
-                    let br2 = self.fresh_tmp(elem_type);
-                    let bi2 = self.fresh_tmp(elem_type);
-                    let denom = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: right_real.clone(),
-                        right: right_real.clone(),
-                        dst: br2.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: right_imag.clone(),
-                        right: right_imag.clone(),
-                        dst: bi2.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Add,
-                        left: br2,
-                        right: bi2,
-                        dst: denom.clone(),
-                    });
-                    let ar_br = self.fresh_tmp(elem_type);
-                    let ai_bi = self.fresh_tmp(elem_type);
-                    let ai_br = self.fresh_tmp(elem_type);
-                    let ar_bi = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_real.clone(),
-                        right: right_real.clone(),
-                        dst: ar_br.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_imag.clone(),
-                        right: right_imag.clone(),
-                        dst: ai_bi.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_imag,
-                        right: right_real,
-                        dst: ai_br.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Mul,
-                        left: left_real,
-                        right: right_imag,
-                        dst: ar_bi.clone(),
-                    });
-                    let real_num = self.fresh_tmp(elem_type);
-                    let imag_num = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Add,
-                        left: ar_br,
-                        right: ai_bi,
-                        dst: real_num.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Sub,
-                        left: ai_br,
-                        right: ar_bi,
-                        dst: imag_num.clone(),
-                    });
-                    let real = self.fresh_tmp(elem_type);
-                    let imag = self.fresh_tmp(elem_type);
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Div,
-                        left: real_num,
-                        right: denom.clone(),
-                        dst: real.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: TackyBinaryOp::Div,
-                        left: imag_num,
-                        right: denom,
-                        dst: imag.clone(),
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: real,
-                        dst_name: result_name.clone(),
-                        offset: 0,
-                    });
-                    self.emit(TackyInstr::CopyToOffset {
-                        src: imag,
-                        dst_name: result_name.clone(),
-                        offset: Self::checked_offset(0, elem_size, "complex division")?,
-                    });
-                    return Ok((result, elem_type));
-                }
-                BinaryOp::Equal | BinaryOp::NotEqual => {
-                    let real_cmp = self.fresh_tmp(CType::Int);
-                    let imag_cmp = self.fresh_tmp(CType::Int);
-                    let is_equal = matches!(op, BinaryOp::Equal);
-                    let cmp_op = Self::convert_binop(op.clone())?;
-                    self.emit(TackyInstr::Binary {
-                        op: cmp_op.clone(),
-                        left: left_real,
-                        right: right_real,
-                        dst: real_cmp.clone(),
-                    });
-                    self.emit(TackyInstr::Binary {
-                        op: cmp_op,
-                        left: left_imag,
-                        right: right_imag,
-                        dst: imag_cmp.clone(),
-                    });
-                    let combine_op = if is_equal {
-                        TackyBinaryOp::BitwiseAnd
-                    } else {
-                        TackyBinaryOp::BitwiseOr
-                    };
-                    let dst = self.fresh_tmp(CType::Int);
-                    self.emit(TackyInstr::Binary {
-                        op: combine_op,
-                        left: real_cmp,
-                        right: imag_cmp,
-                        dst: dst.clone(),
-                    });
-                    return Ok((dst, CType::Int));
-                }
-                _ => {
-                    return Err("unsupported complex operator".to_string());
-                }
-            }
+            return self.emit_complex_binary(op, (l, l_full), (r, r_full), &complex_ft);
         }
 
         if is_comparison_op(&op) && (l_full.is_vector() || r_full.is_vector()) {
@@ -4901,6 +4933,10 @@ impl TackyGen {
             };
             let elem_type = elem.to_ctype();
             let elem_size = elem.byte_size_with(&self.struct_defs);
+            let compared = Self::convert_binop(op.clone())?;
+            if let Some(result) = self.simd_binary(&compared, &vector_ft, [&l, &r])? {
+                return Ok((result, vector_ft.to_ctype()));
+            }
             let result = self.fresh_tmp_full(&vector_ft);
             let TackyVal::Var(result_name) = result.clone() else {
                 return Err("vector comparison result must be addressable".to_string());
@@ -4922,6 +4958,10 @@ impl TackyGen {
                     elem_size,
                     lane,
                 )?;
+                // The backends compare whole registers.
+                let promoted = elem_type.promote();
+                let left_lane = self.convert_to(left_lane, elem_type, promoted);
+                let right_lane = self.convert_to(right_lane, elem_type, promoted);
                 let cmp = self.fresh_tmp(CType::Int);
                 self.emit(TackyInstr::Binary {
                     op: tacky_op.clone(),
@@ -4973,10 +5013,7 @@ impl TackyGen {
                 return Err("vector binary result must be addressable".to_string());
             };
             let tacky_op = Self::convert_binop(op)?;
-            if self.simd
-                && l_full == r_full
-                && self.simd_binary(&tacky_op, elem_type, lanes, [&result, &l, &r])
-            {
+            if let Some(result) = self.simd_binary(&tacky_op, &vector_ft, [&l, &r])? {
                 return Ok((result, vector_ft.to_ctype()));
             }
             self.zero_init_local(&result_name, vector_ft.byte_size_with(&self.struct_defs));
@@ -5176,9 +5213,9 @@ impl TackyGen {
         let false_label = self.fresh_label("and_false");
         let end_label = self.fresh_label("and_end");
         let result = self.fresh_tmp(CType::Int);
-        let (l, _) = self.emit_exp(left)?;
+        let l = self.emit_condition_value(left)?;
         self.emit(TackyInstr::JumpIfZero(l, false_label.clone()));
-        let (r, _) = self.emit_exp(right)?;
+        let r = self.emit_condition_value(right)?;
         self.emit(TackyInstr::JumpIfZero(r, false_label.clone()));
         self.emit(TackyInstr::Copy {
             src: TackyVal::Constant(1),
@@ -5198,9 +5235,9 @@ impl TackyGen {
         let true_label = self.fresh_label("or_true");
         let end_label = self.fresh_label("or_end");
         let result = self.fresh_tmp(CType::Int);
-        let (l, _) = self.emit_exp(left)?;
+        let l = self.emit_condition_value(left)?;
         self.emit(TackyInstr::JumpIfNotZero(l, true_label.clone()));
-        let (r, _) = self.emit_exp(right)?;
+        let r = self.emit_condition_value(right)?;
         self.emit(TackyInstr::JumpIfNotZero(r, true_label.clone()));
         self.emit(TackyInstr::Copy {
             src: TackyVal::Constant(0),
@@ -5289,37 +5326,8 @@ impl TackyGen {
                             })?;
                         let val_ft = self.val_full_type(&val);
                         let src_addr = if ret_ft.is_complex() {
-                            if val_ft.is_complex() {
-                                self.get_struct_addr(val)
-                            } else {
-                                let tmp = self.fresh_tmp_full(&ret_ft);
-                                let TackyVal::Var(ref tmp_name) = tmp else {
-                                    return Err(
-                                        "internal error: hidden return value must be addressable"
-                                            .to_string(),
-                                    );
-                                };
-                                self.zero_init_local(
-                                    tmp_name,
-                                    ret_ft
-                                        .checked_byte_size_with(&self.struct_defs)
-                                        .ok_or_else(|| {
-                                            "hidden return object is too large".to_string()
-                                        })?,
-                                );
-                                let FullType::Vector { elem, .. } = ret_ft.clone() else {
-                                    return Err(
-                                        "internal error: expected complex return type".to_string()
-                                    );
-                                };
-                                let real = self.convert_to(val, val_type, elem.to_ctype());
-                                self.emit(TackyInstr::CopyToOffset {
-                                    src: real,
-                                    dst_name: tmp_name.clone(),
-                                    offset: 0,
-                                });
-                                self.get_struct_addr(tmp)
-                            }
+                            let result = self.convert_to_complex(val, val_type, &ret_ft)?;
+                            self.get_struct_addr(result)
                         } else if val_type == CType::Struct {
                             if let TackyVal::Var(ref name) = val {
                                 if self.array_sizes.contains_key(name) {
@@ -5369,38 +5377,13 @@ impl TackyGen {
                             .cloned()
                             .unwrap_or(FullType::Scalar(ret_type));
                         let val_ft = self.val_full_type(&val);
-                        if ret_ft.is_complex() && Self::complex_abi_struct_name(&ret_ft).is_some() {
-                            let complex_addr = if val_ft.is_complex() {
-                                self.get_struct_addr(val.clone())
-                            } else {
-                                let tmp = self.fresh_tmp_full(&ret_ft);
-                                let TackyVal::Var(ref tmp_name) = tmp else {
-                                    return Err(
-                                        "internal error: complex return value must be addressable"
-                                            .to_string(),
-                                    );
-                                };
-                                self.zero_init_local(
-                                    tmp_name,
-                                    ret_ft
-                                        .checked_byte_size_with(&self.struct_defs)
-                                        .ok_or_else(|| {
-                                            "complex return object is too large".to_string()
-                                        })?,
-                                );
-                                let FullType::Vector { elem, .. } = ret_ft.clone() else {
-                                    return Err(
-                                        "internal error: expected complex return type".to_string()
-                                    );
-                                };
-                                let real = self.convert_to(val.clone(), val_type, elem.to_ctype());
-                                self.emit(TackyInstr::CopyToOffset {
-                                    src: real,
-                                    dst_name: tmp_name.clone(),
-                                    offset: 0,
-                                });
-                                self.get_struct_addr(tmp)
-                            };
+                        if ret_ft.is_complex() {
+                            let result = self.convert_to_complex(val.clone(), val_type, &ret_ft)?;
+                            if self.returns_in_x87_pair(&ret_ft) {
+                                self.emit(TackyInstr::Return(result));
+                                return Ok(());
+                            }
+                            let complex_addr = self.get_struct_addr(result);
                             if let Some(result) =
                                 self.complex_to_abi_struct(complex_addr, &ret_ft)?
                             {
@@ -5452,16 +5435,16 @@ impl TackyGen {
                 let known = if self.defer_intrinsics && contains_constant_query(&cond) {
                     None
                 } else {
-                    eval_static_integer_constant_exp_with_context(
+                    eval_static_condition(
                         &cond,
                         &self.struct_defs,
                         &self.full_types,
+                        &IndexMap::new(),
                     )
-                    .map(|constant| constant.value)
                 };
                 if !branch_has_label {
                     if let Some(value) = known {
-                        if value != 0 {
+                        if value {
                             self.emit_statement(*then_stmt)?;
                         } else if let Some(else_s) = else_stmt {
                             self.emit_statement(*else_s)?;
@@ -5469,7 +5452,7 @@ impl TackyGen {
                         return Ok(());
                     }
                 } else if let Some(value) = known {
-                    if value == 0 && else_stmt.is_none() {
+                    if !value && else_stmt.is_none() {
                         let end_label = self.fresh_label("if_end");
                         self.emit(TackyInstr::Jump(end_label.clone()));
                         if let Some(pruned_then) =
@@ -5718,22 +5701,9 @@ impl TackyGen {
             // Model a call so the allocator accounts for the size in x0 and
             // the pointer result in x0, even without an alloca prototype.
             let dst = self.fresh_tmp_full(&Self::void_pointer_type());
-            self.emit(TackyInstr::FunCall {
-                name: "__builtin_alloca".into(),
-                args: vec![size_val],
-                dst: dst.clone(),
-                stack_arg_indices: Default::default(),
-                memory_arg_blocks: vec![],
-                struct_arg_groups: vec![],
-                hfa_arg_groups: vec![],
-                variadic: false,
-                fixed_flat_arg_count: 1,
-                hidden_return: false,
-                indirect: false,
-            });
+            self.emit(stack_builtin("__builtin_alloca", vec![size_val], &dst));
             return Ok((dst, CType::Pointer));
         }
-        const HEADER: i64 = 16;
         let head = match &self.dynamic_alloca_head {
             Some(head) => head.clone(),
             None => {
@@ -5743,6 +5713,96 @@ impl TackyGen {
                 head
             }
         };
+        self.emit_chained_block(head, size_val)
+    }
+
+    /// Allocate a variable-length array, first reclaiming every such array
+    /// whose scope has ended. The innermost array still in scope marks how much
+    /// to keep, so leaving a scope needs no code on any of its exits, and
+    /// neither does jumping back to before a declaration.
+    fn emit_vla_storage(&mut self, size: Exp) -> TackyResult<(TackyVal, CType)> {
+        let (size_val, size_type) = self.emit_exp(size)?;
+        let size_val = self.convert_to(size_val, size_type, CType::ULong);
+        let kept = self.vlas_in_scope.last().cloned();
+        let storage = format!("__vla_storage.{}", self.next_tmp_name());
+        self.register_var(&storage, Self::void_pointer_type());
+        let (dst, mark) = if self.target.arch == Arch::AArch64 {
+            let base = match (kept, &self.vla_stack_base) {
+                (Some(kept), _) => kept,
+                (None, Some(base)) => base.clone(),
+                (None, None) => {
+                    let base = format!("__vla_base.{}", self.next_tmp_name());
+                    self.register_var(&base, Self::void_pointer_type());
+                    self.vla_stack_base = Some(base.clone());
+                    base
+                }
+            };
+            let dst = self.fresh_tmp_full(&Self::void_pointer_type());
+            let args = vec![size_val, TackyVal::Var(base)];
+            self.emit(stack_builtin("__builtin_alloca", args, &dst));
+            (dst.clone(), dst)
+        } else {
+            let head = match &self.dynamic_vla_head {
+                Some(head) => head.clone(),
+                None => {
+                    let head = format!("__vla_chain.{}", self.next_tmp_name());
+                    self.register_var(&head, Self::void_pointer_type());
+                    self.dynamic_vla_head = Some(head.clone());
+                    head
+                }
+            };
+            let kept = kept.map_or(TackyVal::Constant(0), TackyVal::Var);
+            self.release_dynamic_allocas(&head, kept)?;
+            let (dst, _) = self.emit_chained_block(head.clone(), size_val)?;
+            (dst, TackyVal::Var(head))
+        };
+        self.emit(TackyInstr::Copy {
+            src: mark,
+            dst: TackyVal::Var(storage.clone()),
+        });
+        self.vlas_in_scope.push(storage);
+        Ok((dst, CType::Pointer))
+    }
+
+    /// Capture the entry stack pointer if arrays are reclaimed down to it.
+    /// Memory from `alloca` has to survive until the function returns, so a
+    /// function that also calls it keeps all of its arrays until then.
+    pub(super) fn finish_vla_stack(&mut self) {
+        let Some(base) = self.vla_stack_base.clone() else {
+            return;
+        };
+        let is_alloca = |instr: &TackyInstr| {
+            matches!(instr, TackyInstr::FunCall { name, args, .. }
+                if name == "__builtin_alloca" && args.len() == 1)
+        };
+        if self.instructions.iter().any(is_alloca) {
+            for instr in &mut self.instructions {
+                if let TackyInstr::FunCall {
+                    name,
+                    args,
+                    fixed_flat_arg_count,
+                    ..
+                } = instr
+                {
+                    if name == "__builtin_alloca" {
+                        args.truncate(1);
+                        *fixed_flat_arg_count = 1;
+                    }
+                }
+            }
+            return;
+        }
+        let entry = stack_builtin("__builtin_stack_save", vec![], &TackyVal::Var(base));
+        self.instructions.insert(0, entry);
+    }
+
+    /// Allocate a heap block for `size` bytes and push it onto a chain.
+    fn emit_chained_block(
+        &mut self,
+        head: String,
+        size_val: TackyVal,
+    ) -> TackyResult<(TackyVal, CType)> {
+        const HEADER: i64 = 16;
         let total = self.fresh_tmp(CType::ULong);
         self.emit(TackyInstr::Binary {
             op: TackyBinaryOp::Add,
@@ -5776,15 +5836,23 @@ impl TackyGen {
         Ok((dst, CType::Pointer))
     }
 
-    /// Free the dynamic-alloca chain headed by `head` (emitted before returns).
-    pub(super) fn release_dynamic_allocas(&mut self, head: &str) -> TackyResult<()> {
+    /// Free the blocks chained from `head` up to but not including `kept`.
+    pub(super) fn release_dynamic_allocas(
+        &mut self,
+        head: &str,
+        kept: TackyVal,
+    ) -> TackyResult<()> {
         let loop_label = self.fresh_label("alloca_free_loop");
         let done_label = self.fresh_label("alloca_free_done");
         self.emit(TackyInstr::Label(loop_label.clone()));
-        self.emit(TackyInstr::JumpIfZero(
-            TackyVal::Var(head.to_string()),
-            done_label.clone(),
-        ));
+        let more = self.fresh_tmp(CType::Int);
+        self.emit(TackyInstr::Binary {
+            op: TackyBinaryOp::NotEqual,
+            left: TackyVal::Var(head.to_string()),
+            right: kept,
+            dst: more.clone(),
+        });
+        self.emit(TackyInstr::JumpIfZero(more, done_label.clone()));
         let next = self.fresh_tmp_full(&Self::void_pointer_type());
         self.emit(TackyInstr::Load {
             volatile: false,
@@ -5802,5 +5870,24 @@ impl TackyGen {
         self.emit(TackyInstr::Jump(loop_label));
         self.emit(TackyInstr::Label(done_label));
         Ok(())
+    }
+}
+
+/// A call the backend expands in place. Modelling it as a call lets register
+/// allocation account for its argument and result registers.
+fn stack_builtin(name: &str, args: Vec<TackyVal>, dst: &TackyVal) -> TackyInstr {
+    TackyInstr::FunCall {
+        name: name.into(),
+        fixed_flat_arg_count: args.len(),
+        args,
+        dst: dst.clone(),
+        stack_arg_indices: Default::default(),
+        memory_arg_blocks: vec![],
+        struct_arg_groups: vec![],
+        hfa_arg_groups: vec![],
+        aligned_arg_groups: vec![],
+        variadic: false,
+        hidden_return: false,
+        indirect: false,
     }
 }

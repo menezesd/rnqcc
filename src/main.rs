@@ -38,7 +38,7 @@ fn dependency_targets_from_args(args: &[OsString]) -> Vec<String> {
     targets
 }
 
-const DRIVER_STACK_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const DRIVER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 fn main() {
     if let Err(err) = cli::enter_nesting_level() {

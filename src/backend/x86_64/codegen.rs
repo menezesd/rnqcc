@@ -143,6 +143,54 @@ fn float_const_label(static_floats: &[(String, f32)]) -> String {
     format!("__float_const_{}", static_floats.len())
 }
 
+/// 2^63: cvttsd2si cannot represent larger results.
+const UNSIGNED_CONVERSION_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+
+/// Convert to an unsigned 64-bit integer. Values from 2^63 up are converted
+/// after subtracting 2^63, which is exact, and the top bit is put back.
+fn push_floating_to_u64(
+    out: &mut Vec<AsmInstr>,
+    ty: AsmType,
+    src: AsmOperand,
+    limit: String,
+    dst: AsmOperand,
+    (function_name, label_counter): (&str, &mut usize),
+) {
+    let convert = |src: AsmOperand, dst: AsmOperand| match ty {
+        AsmType::Float => AsmInstr::Cvttss2si(AsmType::Quadword, src, dst),
+        _ => AsmInstr::Cvttsd2si(AsmType::Quadword, src, dst),
+    };
+    let base = *label_counter;
+    *label_counter += 1;
+    let small = format!("floating_to_u64_small.{function_name}.{base}");
+    let end = format!("floating_to_u64_end.{function_name}.{base}");
+    let value = AsmOperand::Xmm(XmmReg::XMM14);
+    let limit = AsmOperand::Data(limit);
+    let result = AsmOperand::Reg(Reg::R10);
+    out.push(AsmInstr::Mov(ty, src, value.clone()));
+    out.push(AsmInstr::Cmp(ty, limit.clone(), value.clone()));
+    // A NaN compares as below, too.
+    out.push(AsmInstr::JmpCC(CondCode::B, small.clone()));
+    out.push(AsmInstr::Binary(ty, AsmBinaryOp::Sub, limit, value.clone()));
+    out.push(convert(value.clone(), result.clone()));
+    out.push(AsmInstr::Mov(
+        AsmType::Quadword,
+        AsmOperand::Imm(i64::MIN),
+        AsmOperand::Reg(Reg::R11),
+    ));
+    out.push(AsmInstr::Binary(
+        AsmType::Quadword,
+        AsmBinaryOp::Xor,
+        AsmOperand::Reg(Reg::R11),
+        result.clone(),
+    ));
+    out.push(AsmInstr::Jmp(end.clone()));
+    out.push(AsmInstr::Label(small));
+    out.push(convert(value, result.clone()));
+    out.push(AsmInstr::Label(end));
+    out.push(AsmInstr::Mov(AsmType::Quadword, result, dst));
+}
+
 fn intern_double_const(static_doubles: &mut Vec<(String, f64)>, value: f64) -> String {
     let bits = value.to_bits();
     if let Some((label, _)) = static_doubles
@@ -595,6 +643,13 @@ fn emit_i128_zero_cmp(out: &mut Vec<AsmInstr>, value: &TackyVal) -> Result<(), S
     Ok(())
 }
 
+fn is_i128_constant(value: &TackyVal) -> bool {
+    matches!(
+        value,
+        TackyVal::Int128Constant(_) | TackyVal::UInt128Constant(_)
+    )
+}
+
 fn i128_constant_is_zero(value: &TackyVal) -> bool {
     matches!(
         value,
@@ -664,7 +719,8 @@ fn scalar_signed_power_of_two_divisor(value: i64, width: u32) -> Option<(u32, bo
 }
 
 // Computes floor-toward-zero division by 2^amount via a rounding bias:
-// dst_op = (dst_op + ((dst_op >> (width-1)) & mask)) >> amount.
+// dst_op = (dst_op + ((dst_op >> (width-1)) >>> (width-amount))) >> amount.
+// The bias comes from a shift because a wide mask would need a register too.
 // dst_op must already hold the dividend; the biased quotient replaces it.
 fn push_signed_pow2_biased_quotient(
     out: &mut Vec<AsmInstr>,
@@ -682,8 +738,8 @@ fn push_signed_pow2_biased_quotient(
     ));
     out.push(AsmInstr::Binary(
         t,
-        AsmBinaryOp::And,
-        AsmOperand::Imm(((1u64 << amount) - 1) as i64),
+        AsmBinaryOp::Shr,
+        AsmOperand::Imm(i64::from(width - amount)),
         AsmOperand::Reg(Reg::R10),
     ));
     out.push(AsmInstr::Binary(
@@ -1032,6 +1088,20 @@ impl StackArgLayout {
     }
 }
 
+/// The variable `val` names, if it is a `_Complex long double` that a function
+/// returns. Other 32-byte objects are returned in memory. SysV returns
+/// one with its real part in `%st(0)` and its imaginary part in `%st(1)`.
+fn x87_pair<'a>(
+    val: &'a TackyVal,
+    types: &IndexMap<String, CType>,
+    array_sizes: &IndexMap<String, usize>,
+) -> Option<&'a String> {
+    let TackyVal::Var(name) = val else {
+        return None;
+    };
+    (types.get(name) == Some(&CType::UInt128) && array_sizes.get(name) == Some(&32)).then_some(name)
+}
+
 // The x86 emitter uses movsd for an eight-byte raw XMM move and
 // movups for a sixteen-byte one. No floating-point conversion is involved.
 fn vector_move(size: usize) -> AsmType {
@@ -1057,6 +1127,7 @@ struct InstructionContext<'a> {
     static_floats: &'a mut Vec<(String, f32)>,
     label_counter: &'a mut usize,
     vectors: &'a IndexMap<String, usize>,
+    array_sizes: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
@@ -1154,6 +1225,76 @@ fn pseudo_mem_offset(offset: i64, extra: i64) -> Result<i32, String> {
         .ok_or_else(|| "x86-64 pseudo-memory offset overflow".to_string())
 }
 
+/// Whole vector registers are copied bit for bit, unlike the `long double`
+/// values they share a machine type with.
+fn convert_vector_move(
+    instr: &TackyInstr,
+    types: &IndexMap<String, CType>,
+    out: &mut Vec<AsmInstr>,
+) -> Result<bool, String> {
+    let vector = |val: &TackyVal| match val {
+        TackyVal::Var(name) => types
+            .get(name)
+            .copied()
+            .filter(|ty| matches!(ty, CType::Vector128 | CType::Vector256))
+            .map(AsmType::from),
+        _ => None,
+    };
+    let address = |ptr: &TackyVal| {
+        AsmInstr::Mov(
+            AsmType::Quadword,
+            convert_val(ptr),
+            AsmOperand::Reg(Reg::R11),
+        )
+    };
+    match instr {
+        TackyInstr::Copy { src, dst } => {
+            let Some(ty) = vector(dst) else {
+                return Ok(false);
+            };
+            out.push(AsmInstr::Mov(ty, convert_val(src), convert_val(dst)));
+        }
+        TackyInstr::Load { src_ptr, dst, .. } => {
+            let Some(ty) = vector(dst) else {
+                return Ok(false);
+            };
+            out.push(address(src_ptr));
+            out.push(AsmInstr::LoadIndirect(ty, Reg::R11, convert_val(dst)));
+        }
+        TackyInstr::Store { src, dst_ptr, .. } => {
+            let Some(ty) = vector(src) else {
+                return Ok(false);
+            };
+            out.push(address(dst_ptr));
+            out.push(AsmInstr::StoreIndirect(ty, convert_val(src), Reg::R11));
+        }
+        TackyInstr::CopyToOffset {
+            src,
+            dst_name,
+            offset,
+        } => {
+            let Some(ty) = vector(src) else {
+                return Ok(false);
+            };
+            let place = AsmOperand::PseudoMem(dst_name.clone(), pseudo_mem_offset(*offset, 0)?);
+            out.push(AsmInstr::Mov(ty, convert_val(src), place));
+        }
+        TackyInstr::CopyFromOffset {
+            src_name,
+            offset,
+            dst,
+        } => {
+            let Some(ty) = vector(dst) else {
+                return Ok(false);
+            };
+            let place = AsmOperand::PseudoMem(src_name.clone(), pseudo_mem_offset(*offset, 0)?);
+            out.push(AsmInstr::Mov(ty, place, convert_val(dst)));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> Result<(), String> {
     let function_name = ctx.function_name;
     let types = ctx.types;
@@ -1164,7 +1305,24 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
     let var_struct_tags = ctx.var_struct_tags;
     let struct_defs = ctx.struct_defs;
     let local_function_names = ctx.local_function_names;
+    if convert_vector_move(instr, types, out)? {
+        return Ok(());
+    }
     match instr {
+        TackyInstr::Vector(vector) => {
+            crate::backend::common::VectorInstr::lower(
+                vector,
+                &mut |val| {
+                    Ok(match val {
+                        TackyVal::DoubleConstant(_) => convert_double_val(val, static_doubles),
+                        _ => convert_val(val),
+                    })
+                },
+                &mut |val| Ok(val_type(val, types)),
+                XmmReg::XMM15,
+                out,
+            )?;
+        }
         TackyInstr::SourceLine(pos) => out.push(AsmInstr::SourceLine(*pos)),
         TackyInstr::Nop => { /* skip */ }
         TackyInstr::Unreachable => {
@@ -1313,6 +1471,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
             let struct_size = get_struct_def(dst_name, var_struct_tags, struct_defs)
                 .or_else(|| get_struct_def(src_name, var_struct_tags, struct_defs))
                 .map(|d| d.size)
+                .or_else(|| ctx.array_sizes.get(dst_name).copied())
                 .ok_or_else(|| {
                     format!(
                         "x86-64 backend missing aggregate size for struct copy {} -> {}",
@@ -1415,7 +1574,14 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                     return Ok(());
                 }
             }
-            if t == AsmType::LongDouble {
+            if let Some(name) = x87_pair(val, types, ctx.array_sizes) {
+                for offset in [16, 0] {
+                    out.push(AsmInstr::X87Load(
+                        AsmType::LongDouble,
+                        AsmOperand::PseudoMem(name.clone(), offset),
+                    ));
+                }
+            } else if t == AsmType::LongDouble {
                 x87_load_val(out, val, types, static_doubles);
             } else if matches!(t, AsmType::Float | AsmType::Double) {
                 if is_positive_float_zero_return(t, val) {
@@ -1589,19 +1755,21 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
         } => {
             let t = val_type(src, types);
             let dst_op = convert_val(dst);
-            if matches!(t, AsmType::Float | AsmType::Double) {
+            if t == AsmType::LongDouble {
+                x87_load_val(out, &TackyVal::DoubleConstant(0.0), types, static_doubles);
+                x87_load_val(out, src, types, static_doubles);
+                out.push(AsmInstr::X87Compare);
+            } else if matches!(t, AsmType::Float | AsmType::Double) {
                 out.push(AsmInstr::Binary(
                     AsmType::Double,
                     AsmBinaryOp::Xor,
                     AsmOperand::Xmm(XmmReg::XMM14),
                     AsmOperand::Xmm(XmmReg::XMM14),
                 ));
-                let src_op = convert_double_val(src, static_doubles);
-                out.push(AsmInstr::Cmp(
-                    AsmType::Double,
-                    src_op,
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
+                let src_op = convert_floating_val(t, src, static_doubles, static_floats);
+                out.push(AsmInstr::Cmp(t, src_op, AsmOperand::Xmm(XmmReg::XMM14)));
+            } else if t == AsmType::Octword || is_i128_constant(src) {
+                emit_i128_zero_cmp(out, src)?;
             } else {
                 out.push(AsmInstr::Cmp(t, AsmOperand::Imm(0), convert_val(src)));
             }
@@ -1611,7 +1779,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 dst_op.clone(),
             ));
             out.push(AsmInstr::SetCC(CondCode::E, dst_op.clone()));
-            if matches!(t, AsmType::Float | AsmType::Double) {
+            if matches!(t, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
                 out.push(AsmInstr::SetCC(CondCode::NP, AsmOperand::Reg(Reg::R10)));
                 out.push(AsmInstr::Binary(
                     AsmType::Byte,
@@ -2798,6 +2966,17 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                     AsmOperand::Reg(Reg::R10),
                     convert_val(dst),
                 ));
+            } else if dst_t == AsmType::Quadword {
+                let limit = intern_double_const(static_doubles, UNSIGNED_CONVERSION_LIMIT);
+                let source = convert_double_val(src, static_doubles);
+                push_floating_to_u64(
+                    out,
+                    AsmType::Double,
+                    source,
+                    limit,
+                    convert_val(dst),
+                    (ctx.function_name, &mut *ctx.label_counter),
+                );
             } else {
                 out.push(AsmInstr::Cvttsd2si(
                     AsmType::Quadword,
@@ -2832,6 +3011,17 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                     AsmOperand::Reg(Reg::R10),
                     convert_val(dst),
                 ));
+            } else if dst_t == AsmType::Quadword {
+                let limit = intern_float_const(static_floats, UNSIGNED_CONVERSION_LIMIT as f32);
+                let source = convert_float_return_val(src, static_floats);
+                push_floating_to_u64(
+                    out,
+                    AsmType::Float,
+                    source,
+                    limit,
+                    convert_val(dst),
+                    (ctx.function_name, &mut *ctx.label_counter),
+                );
             } else {
                 out.push(AsmInstr::Cvttss2si(
                     AsmType::Quadword,
@@ -2868,23 +3058,34 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
         }
         TackyInstr::JumpIfZero(val, label) => {
             let t = val_type(val, types);
-            if matches!(t, AsmType::Float | AsmType::Double) {
-                out.push(AsmInstr::Binary(
-                    AsmType::Double,
-                    AsmBinaryOp::Xor,
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
+            if t == AsmType::Octword || is_i128_constant(val) {
+                emit_i128_zero_cmp(out, val)?;
+                out.push(AsmInstr::JmpCC(CondCode::E, label.clone()));
+                return Ok(());
+            }
+            if matches!(t, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
                 let skip_label = format!(
                     "float_jz_unordered.{}.{}",
                     ctx.function_name, *ctx.label_counter
                 );
                 *ctx.label_counter += 1;
-                out.push(AsmInstr::Cmp(
-                    t,
-                    convert_double_val(val, static_doubles),
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
+                if t == AsmType::LongDouble {
+                    x87_load_val(out, &TackyVal::DoubleConstant(0.0), types, static_doubles);
+                    x87_load_val(out, val, types, static_doubles);
+                    out.push(AsmInstr::X87Compare);
+                } else {
+                    out.push(AsmInstr::Binary(
+                        AsmType::Double,
+                        AsmBinaryOp::Xor,
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                    ));
+                    out.push(AsmInstr::Cmp(
+                        t,
+                        convert_double_val(val, static_doubles),
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                    ));
+                }
                 out.push(AsmInstr::JmpCC(CondCode::P, skip_label.clone()));
                 out.push(AsmInstr::JmpCC(CondCode::E, label.clone()));
                 out.push(AsmInstr::Label(skip_label));
@@ -2895,18 +3096,29 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
         }
         TackyInstr::JumpIfNotZero(val, label) => {
             let t = val_type(val, types);
-            if matches!(t, AsmType::Float | AsmType::Double) {
-                out.push(AsmInstr::Binary(
-                    AsmType::Double,
-                    AsmBinaryOp::Xor,
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
-                out.push(AsmInstr::Cmp(
-                    t,
-                    convert_double_val(val, static_doubles),
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
+            if t == AsmType::Octword || is_i128_constant(val) {
+                emit_i128_zero_cmp(out, val)?;
+                out.push(AsmInstr::JmpCC(CondCode::NE, label.clone()));
+                return Ok(());
+            }
+            if matches!(t, AsmType::Float | AsmType::Double | AsmType::LongDouble) {
+                if t == AsmType::LongDouble {
+                    x87_load_val(out, &TackyVal::DoubleConstant(0.0), types, static_doubles);
+                    x87_load_val(out, val, types, static_doubles);
+                    out.push(AsmInstr::X87Compare);
+                } else {
+                    out.push(AsmInstr::Binary(
+                        AsmType::Double,
+                        AsmBinaryOp::Xor,
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                    ));
+                    out.push(AsmInstr::Cmp(
+                        t,
+                        convert_double_val(val, static_doubles),
+                        AsmOperand::Xmm(XmmReg::XMM14),
+                    ));
+                }
                 out.push(AsmInstr::JmpCC(CondCode::P, label.clone()));
                 out.push(AsmInstr::JmpCC(CondCode::NE, label.clone()));
             } else {
@@ -2954,6 +3166,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
             memory_arg_blocks,
             struct_arg_groups,
             hfa_arg_groups: _,
+            aligned_arg_groups,
             variadic,
             fixed_flat_arg_count: _,
             hidden_return,
@@ -2961,6 +3174,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
         } => {
             let mut ctx = FuncallContext {
                 vectors: ctx.vectors,
+                array_sizes: ctx.array_sizes,
                 types,
                 out,
                 static_doubles,
@@ -2977,6 +3191,7 @@ fn convert_instruction(instr: &TackyInstr, ctx: &mut InstructionContext<'_>) -> 
                 stack_arg_indices,
                 memory_arg_blocks,
                 struct_arg_groups,
+                aligned_arg_groups,
                 indirect: *indirect,
             };
             convert_funcall(&call, &mut ctx)?;
@@ -2990,6 +3205,7 @@ struct FuncallContext<'a> {
     out: &'a mut Vec<AsmInstr>,
     static_doubles: &'a mut Vec<(String, f64)>,
     vectors: &'a IndexMap<String, usize>,
+    array_sizes: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
@@ -3004,6 +3220,7 @@ struct FuncallArgs<'a> {
     stack_arg_indices: &'a std::collections::HashSet<usize>,
     memory_arg_blocks: &'a [(usize, usize, usize)],
     struct_arg_groups: &'a [(usize, usize, Vec<bool>)],
+    aligned_arg_groups: &'a [usize],
     indirect: bool,
 }
 
@@ -3085,6 +3302,8 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
 
         enum StackArg<'a> {
             Scalar(&'a TackyVal),
+            /// First eightbyte of a structure aligned to 16 bytes.
+            AlignedScalar(&'a TackyVal),
             WideScalar(&'a TackyVal),
             LongDouble(&'a TackyVal),
             MemoryBlock {
@@ -3098,6 +3317,7 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
             fn layout(&self) -> Result<StackArgLayout, String> {
                 match self {
                     StackArg::Scalar(_) => Ok(StackArgLayout::for_scalar(AsmType::Quadword)),
+                    StackArg::AlignedScalar(_) => Ok(StackArgLayout { align: 16, size: 8 }),
                     StackArg::WideScalar(_) => Ok(StackArgLayout::for_scalar(AsmType::Octword)),
                     StackArg::LongDouble(_) => Ok(StackArgLayout::for_scalar(AsmType::LongDouble)),
                     StackArg::MemoryBlock { size, align, .. } => {
@@ -3128,6 +3348,7 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 stack_args_list.push(match val_type(arg, types) {
                     AsmType::LongDouble => StackArg::LongDouble(arg),
                     AsmType::Octword => StackArg::WideScalar(arg),
+                    _ if call.aligned_arg_groups.contains(&arg_idx) => StackArg::AlignedScalar(arg),
                     _ => StackArg::Scalar(arg),
                 });
                 continue;
@@ -3200,7 +3421,7 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                     .try_into()
                     .map_err(|_| "x86-64 stack argument offset overflow".to_string())?;
                 match item {
-                    StackArg::Scalar(arg) => {
+                    StackArg::Scalar(arg) | StackArg::AlignedScalar(arg) => {
                         let t = val_type(arg, types);
                         if t == AsmType::Double {
                             let src = convert_double_val(arg, static_doubles);
@@ -3221,16 +3442,25 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                             .ok_or_else(|| "x86-64 stack argument offset overflow".to_string())?;
                     }
                     StackArg::WideScalar(arg) => {
-                        let (low, high) = i128_part_operands(arg)?;
-                        emit_i128_parts_to_operands(
-                            out,
-                            low,
-                            high,
-                            AsmOperand::StackArg(stack_offset),
-                            AsmOperand::StackArg(stack_offset.checked_add(8).ok_or_else(|| {
-                                "x86-64 stack argument offset overflow".to_string()
-                            })?),
-                        );
+                        if matches!(arg, TackyVal::Var(name) if types.get(name) == Some(&CType::Vector128))
+                        {
+                            out.push(AsmInstr::Mov(
+                                AsmType::LongDouble,
+                                convert_val(arg),
+                                AsmOperand::StackArg(stack_offset),
+                            ));
+                        } else {
+                            let (low, high) = i128_part_operands(arg)?;
+                            emit_i128_parts_to_operands(
+                                out,
+                                low,
+                                high,
+                                AsmOperand::StackArg(stack_offset),
+                                AsmOperand::StackArg(stack_offset.checked_add(8).ok_or_else(
+                                    || "x86-64 stack argument offset overflow".to_string(),
+                                )?),
+                            );
+                        }
                         stack_offset = stack_offset
                             .checked_add(
                                 i32::try_from(layout.size).map_err(|_| {
@@ -3373,7 +3603,14 @@ fn convert_funcall(call: &FuncallArgs<'_>, ctx: &mut FuncallContext<'_>) -> Resu
                 }
             }
         }
-        if ret_t == AsmType::LongDouble {
+        if let Some(name) = x87_pair(dst, types, ctx.array_sizes) {
+            for offset in [0, 16] {
+                out.push(AsmInstr::X87Store(AsmOperand::PseudoMem(
+                    name.clone(),
+                    offset,
+                )));
+            }
+        } else if ret_t == AsmType::LongDouble {
             out.push(AsmInstr::X87Store(convert_val(dst)));
         } else if matches!(ret_t, AsmType::Float | AsmType::Double) {
             out.push(AsmInstr::Mov(
@@ -4266,8 +4503,10 @@ const XMM_ARG_REGISTERS: [XmmReg; 8] = [
 
 struct X86FunctionContext<'a> {
     general_regs_only: bool,
+    alignments: &'a IndexMap<String, usize>,
     types: &'a IndexMap<String, CType>,
     vectors: &'a IndexMap<String, usize>,
+    array_sizes: &'a IndexMap<String, usize>,
     var_struct_tags: &'a HashMap<String, String>,
     struct_defs: &'a IndexMap<String, StructDef>,
     local_function_names: &'a std::collections::HashSet<String>,
@@ -4406,7 +4645,11 @@ fn convert_function(
                 register_param_instructions.push(AsmInstr::Mov(
                     vector_move(size),
                     AsmOperand::Xmm(XMM_ARG_REGISTERS[xmm_reg_idx]),
-                    AsmOperand::PseudoMem(param.clone(), 0),
+                    if ctx.array_sizes.contains_key(param) {
+                        AsmOperand::PseudoMem(param.clone(), 0)
+                    } else {
+                        AsmOperand::Pseudo(param.clone())
+                    },
                 ));
                 xmm_reg_idx += 1;
                 continue;
@@ -4414,10 +4657,21 @@ fn convert_function(
         }
         if force_stack.contains(&i) || func.stack_params.contains(param) {
             let t: AsmType = ctx.types.get(param).copied().unwrap_or(CType::Long).into();
-            let layout = StackArgLayout::for_scalar(t);
+            let mut layout = StackArgLayout::for_scalar(t);
+            if ctx.alignments.get(param).is_some_and(|align| *align >= 16)
+                && func.struct_param_groups.iter().any(|group| group.0 == i)
+            {
+                layout.align = 16;
+            }
             stack_arg_offset = layout.place_at(stack_arg_offset)?;
             let offset = stack_arg_offset_i32(stack_arg_offset)?;
-            if t == AsmType::LongDouble {
+            if ctx.types.get(param) == Some(&CType::Vector128) {
+                stack_param_instructions.push(AsmInstr::Mov(
+                    AsmType::LongDouble,
+                    AsmOperand::Stack(i64::from(offset)),
+                    AsmOperand::Pseudo(param.clone()),
+                ));
+            } else if t == AsmType::LongDouble {
                 stack_param_instructions.push(AsmInstr::X87Load(
                     AsmType::LongDouble,
                     AsmOperand::Stack(i64::from(offset)),
@@ -4592,6 +4846,7 @@ fn convert_function(
     for instr in &func.body {
         let mut instruction_ctx = InstructionContext {
             vectors: ctx.vectors,
+            array_sizes: ctx.array_sizes,
             function_name: &func.name,
             return_type: func.return_type,
             types: ctx.types,
@@ -4606,6 +4861,7 @@ fn convert_function(
         convert_instruction(instr, &mut instruction_ctx)?;
     }
     Ok(AsmFunction {
+        alignment: ctx.alignments.get(&func.name).copied().unwrap_or(1),
         name: func.name.clone(),
         global: func.global,
         instructions,
@@ -4849,6 +5105,12 @@ fn replace_pseudos(
             AsmInstr::SetCC(_, op) => {
                 replace_operand(op, &mut pseudo_map, &mut stack_offset, ctx)?;
             }
+            AsmInstr::Vector(vector) => {
+                for (_, arg) in &mut vector.args {
+                    replace_operand(arg, &mut pseudo_map, &mut stack_offset, ctx)?;
+                }
+                replace_operand(&mut vector.dst.1, &mut pseudo_map, &mut stack_offset, ctx)?;
+            }
             AsmInstr::Push(op) => {
                 replace_operand(op, &mut pseudo_map, &mut stack_offset, ctx)?;
             }
@@ -4922,6 +5184,13 @@ fn replace_pseudos(
 // ============================================================
 // Phase 3: Fix up invalid instructions
 // ============================================================
+
+fn in_vector_register(ty: AsmType) -> bool {
+    matches!(
+        ty,
+        AsmType::Float | AsmType::Double | AsmType::LongDouble | AsmType::Vector256
+    )
+}
 
 fn is_memory(op: &AsmOperand) -> bool {
     matches!(
@@ -5051,8 +5320,8 @@ fn materialize_extern_operand(
 /// register, so the clobber happens after the last use.
 const EXTERN_READ_ADDR: Reg = Reg::R10;
 
-/// Holds the GOT address of an extern operand the instruction writes, and of a
-/// second read in the same instruction.
+/// Holds the GOT address of an extern operand the instruction writes, of the
+/// right operand of a comparison, and of a second read in one instruction.
 ///
 /// A written address must outlive the fixup that computes the stored value, so
 /// it cannot be R10: `movq value, %r10` would clobber the address before
@@ -5063,6 +5332,30 @@ const EXTERN_WRITE_ADDR: Reg = Reg::R11;
 
 fn materialize_externs(instr: &mut AsmInstr) -> Result<Vec<AsmInstr>, String> {
     let mut pre = Vec::new();
+    // A load can form the address in its own destination. Multi-instruction
+    // sequences keep values in R10 and R11 while loading other operands.
+    // Byte and halfword moves leave the upper bits alone, so they cannot.
+    match instr {
+        AsmInstr::Mov(AsmType::Longword | AsmType::Quadword, src, AsmOperand::Reg(reg))
+        | AsmInstr::Movsx(_, _, src, AsmOperand::Reg(reg))
+        | AsmInstr::MovZeroExtend(_, _, src, AsmOperand::Reg(reg))
+            if matches!(src, AsmOperand::ExternData(_)) =>
+        {
+            materialize_extern_operand(src, *reg, &mut pre)?;
+            return Ok(pre);
+        }
+        // The destination of a register update is live, so an address in the
+        // same register would replace it.
+        AsmInstr::Binary(_, _, src, AsmOperand::Reg(Reg::R10))
+        | AsmInstr::Cmp(_, src, AsmOperand::Reg(Reg::R10))
+        | AsmInstr::Test(_, src, AsmOperand::Reg(Reg::R10))
+            if matches!(src, AsmOperand::ExternData(_)) =>
+        {
+            materialize_extern_operand(src, Reg::R11, &mut pre)?;
+            return Ok(pre);
+        }
+        _ => {}
+    }
     // Assign the scratch by operand role, not by the order operands happen to
     // be visited: whether an address survives depends on which side of the
     // instruction it sits on, not on how many externs precede it.
@@ -5105,10 +5398,11 @@ fn materialize_externs(instr: &mut AsmInstr) -> Result<Vec<AsmInstr>, String> {
             materialize_read(src, &mut pre)?;
             materialize_write(dst, &mut pre)?;
         }
-        // Both operands are read; neither is written.
+        // Neither operand is written, but the fixup may load `src` into R10
+        // while `dst` stays in memory, so the address of `dst` must be apart.
         AsmInstr::Cmp(_, src, dst) | AsmInstr::Test(_, src, dst) => {
             materialize_read(src, &mut pre)?;
-            materialize_read(dst, &mut pre)?;
+            materialize_write(dst, &mut pre)?;
         }
         AsmInstr::Movsx(_, _, src, dst) | AsmInstr::MovZeroExtend(_, _, src, dst) => {
             materialize_read(src, &mut pre)?;
@@ -5228,7 +5522,7 @@ fn fixup_instructions(
                     (Some(src_offset), Some(dst_offset)) => {
                         materialize_stack_address(&mut new_instructions, src_offset, Reg::R10);
                         materialize_stack_address(&mut new_instructions, dst_offset, Reg::R11);
-                        if matches!(t, AsmType::Float | AsmType::Double) {
+                        if in_vector_register(t) {
                             new_instructions.push(AsmInstr::LoadIndirect(
                                 t,
                                 Reg::R10,
@@ -5255,7 +5549,7 @@ fn fixup_instructions(
                     (Some(src_offset), None) => {
                         materialize_stack_address(&mut new_instructions, src_offset, Reg::R10);
                         if is_memory(dst) {
-                            if matches!(t, AsmType::Float | AsmType::Double) {
+                            if in_vector_register(t) {
                                 new_instructions.push(AsmInstr::LoadIndirect(
                                     t,
                                     Reg::R10,
@@ -5285,7 +5579,7 @@ fn fixup_instructions(
                     (None, Some(dst_offset)) => {
                         materialize_stack_address(&mut new_instructions, dst_offset, Reg::R11);
                         if is_memory(src) {
-                            if matches!(t, AsmType::Float | AsmType::Double) {
+                            if in_vector_register(t) {
                                 new_instructions.push(AsmInstr::Mov(
                                     t,
                                     src.clone(),
@@ -5320,8 +5614,8 @@ fn fixup_instructions(
                 }
             }
             // mov mem, mem
-            AsmInstr::Mov(t @ (AsmType::Float | AsmType::Double), ref src, ref dst)
-                if is_memory(src) && is_memory(dst) =>
+            AsmInstr::Mov(t, ref src, ref dst)
+                if in_vector_register(t) && is_memory(src) && is_memory(dst) =>
             {
                 new_instructions.push(AsmInstr::Mov(
                     t,
@@ -5330,20 +5624,6 @@ fn fixup_instructions(
                 ));
                 new_instructions.push(AsmInstr::Mov(
                     t,
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                    dst.clone(),
-                ));
-            }
-            AsmInstr::Mov(AsmType::LongDouble, ref src, ref dst)
-                if is_memory(src) && is_memory(dst) =>
-            {
-                new_instructions.push(AsmInstr::Mov(
-                    AsmType::LongDouble,
-                    src.clone(),
-                    AsmOperand::Xmm(XmmReg::XMM14),
-                ));
-                new_instructions.push(AsmInstr::Mov(
-                    AsmType::LongDouble,
                     AsmOperand::Xmm(XmmReg::XMM14),
                     dst.clone(),
                 ));
@@ -5738,9 +6018,12 @@ fn fixup_instructions(
                     dst.clone(),
                 ));
             }
+            AsmInstr::Vector(vector) => {
+                vector.legalize(&[XmmReg::XMM14, XmmReg::XMM15], &mut new_instructions);
+            }
             // LoadIndirect with memory dst
             AsmInstr::LoadIndirect(t, ref reg, ref dst) if is_memory(dst) => {
-                if matches!(t, AsmType::Float | AsmType::Double) {
+                if in_vector_register(t) {
                     new_instructions.push(AsmInstr::LoadIndirect(
                         t,
                         *reg,
@@ -5762,7 +6045,7 @@ fn fixup_instructions(
             }
             // StoreIndirect with memory src
             AsmInstr::StoreIndirect(t, ref src, ref reg) if is_memory(src) => {
-                if matches!(t, AsmType::Float | AsmType::Double) {
+                if in_vector_register(t) {
                     new_instructions.push(AsmInstr::Mov(
                         t,
                         src.clone(),
@@ -5997,6 +6280,15 @@ pub fn gen(
     gen_with_options(program, target, no_coalescing, false)
 }
 
+/// Tidy up allocated code. The result is only good for emission.
+pub fn optimize(program: &mut AsmProgram) {
+    for item in &mut program.top_level {
+        if let AsmTopLevel::Function(func) = item {
+            super::peephole::run(func);
+        }
+    }
+}
+
 pub fn gen_with_options(
     program: &TackyProgram,
     target: &Target,
@@ -6028,8 +6320,17 @@ pub fn gen_with_options(
     let mut debug_frames = HashMap::new();
     let mut static_doubles = Vec::with_capacity(program.top_level.len());
     let mut static_floats = Vec::with_capacity(program.top_level.len());
+    // Copy propagation may pass a register variable in place of an object.
+    let mut vectors = program.short_vectors.clone();
+    for (name, ty) in types {
+        if *ty == CType::Vector128 {
+            vectors.insert(name.clone(), 16);
+        }
+    }
     let function_ctx = X86FunctionContext {
-        vectors: &program.short_vectors,
+        vectors: &vectors,
+        array_sizes: &program.array_sizes,
+        alignments: &program.symbol_alignments,
         general_regs_only,
         types,
         var_struct_tags: &program.var_struct_tags,
@@ -6051,7 +6352,7 @@ pub fn gen_with_options(
                 // Compute return value registers for EXIT node liveness
                 let ret_regs = compute_ret_regs(
                     tf,
-                    &program.short_vectors,
+                    &vectors,
                     types,
                     &program.var_struct_tags,
                     &program.struct_defs,
@@ -6227,6 +6528,7 @@ mod tests {
     #[test]
     fn x86_64_preallocation_fuses_setcc_boolean_branch() {
         let mut function = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![
@@ -6394,6 +6696,7 @@ mod tests {
     #[test]
     fn x86_64_fixup_removes_non_widening_self_moves() {
         let mut func = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![
@@ -6433,6 +6736,7 @@ mod tests {
     #[test]
     fn x86_64_fixup_keeps_longword_register_self_moves_for_zero_extension() {
         let mut func = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![AsmInstr::Mov(
@@ -6457,6 +6761,7 @@ mod tests {
     #[test]
     fn x86_64_fixup_removes_longword_memory_self_moves() {
         let mut func = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: vec![AsmInstr::Mov(
@@ -6481,6 +6786,7 @@ mod tests {
     #[test]
     fn x86_64_fixup_rejects_stack_frame_size_overflow() {
         let mut func = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: Vec::new(),

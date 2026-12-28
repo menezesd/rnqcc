@@ -88,6 +88,7 @@ fn reg_name(reg: &Reg, t: AsmType) -> io::Result<&'static str> {
         (Reg::ArmSaved(_), _) => invalid_input("AArch64 register in x86-64 assembly"),
         (_, AsmType::Octword) => invalid_input("x86-64 emitter needs 128-bit integer lowering"),
         (_, AsmType::LongDouble) => invalid_input("x86-64 long double uses the x87 stack"),
+        (_, AsmType::Vector256) => invalid_input("vector in a general-purpose register"),
         (r, AsmType::Float | AsmType::Double) => {
             invalid_input(format!("Cannot use integer register {:?} for float", r))
         }
@@ -126,7 +127,11 @@ fn inline_asm_operand_text(
     match arg {
         InlineAsmArg::Reg(reg, ty) => sized_reg(*reg, *ty),
         InlineAsmArg::X86Rbx { ty, .. } => sized_reg(Reg::BX, *ty),
-        InlineAsmArg::Xmm(reg, _) => Ok(xmm_name(reg).to_string()),
+        InlineAsmArg::Xmm(reg, ty) => Ok(match (modifier, ty) {
+            (Some('t'), _) | (None, AsmType::Vector256) => ymm_name(reg),
+            _ => xmm_name(reg).to_string(),
+        }),
+        InlineAsmArg::Text(text) => Ok(text.clone()),
         InlineAsmArg::Mem(reg) => Ok(format!("({})", reg_name(reg, AsmType::Quadword)?)),
         InlineAsmArg::StackPointer => sized_reg(Reg::SP, AsmType::Quadword),
         InlineAsmArg::Symbol(name, offset) => {
@@ -242,6 +247,20 @@ fn xmm_name(reg: &XmmReg) -> &'static str {
         XmmReg::XMM13 => "%xmm13",
         XmmReg::XMM14 => "%xmm14",
         XmmReg::XMM15 => "%xmm15",
+        _ => "%invalid",
+    }
+}
+
+fn ymm_name(reg: &XmmReg) -> String {
+    xmm_name(reg).replacen('x', "y", 1)
+}
+
+/// The mnemonic and register name for moving a whole vector register.
+fn vector_move(ty: AsmType, register: &AsmOperand) -> Option<(&'static str, String)> {
+    match (ty, register) {
+        (AsmType::LongDouble, AsmOperand::Xmm(reg)) => Some(("movups", xmm_name(reg).into())),
+        (AsmType::Vector256, AsmOperand::Xmm(reg)) => Some(("vmovups", ymm_name(reg))),
+        _ => None,
     }
 }
 
@@ -300,6 +319,7 @@ fn show_operand_byte(op: &AsmOperand, target: &Target) -> io::Result<String> {
         AsmOperand::Indirect(reg, offset) => {
             Ok(format!("{}({})", offset, reg_name(reg, AsmType::Quadword)?))
         }
+        AsmOperand::Indexed(..) => show_operand(op, AsmType::Byte, target),
         AsmOperand::TlsData(name, offset, _) => show_tls_operand(name, *offset, target),
         other => invalid_input(format!("Cannot get byte-sized version of {:?}", other)),
     }
@@ -323,22 +343,19 @@ fn show_tls_operand(name: &str, offset: i32, target: &Target) -> io::Result<Stri
     }
 }
 
-fn tls_offset_addr(offset: i32) -> String {
-    if offset == 0 {
-        "(%rax)".to_string()
-    } else {
-        format!("{}(%rax)", offset)
-    }
-}
-
+/// Leaves the address of a thread-local object in `%rax`. The access function
+/// changes only `%rax`, `%rdi` and the flags. `%rdi` may hold an argument, so
+/// it is kept, by way of `%r10`.
 fn emit_macho_tls_address_to_rax(
     w: &mut dyn Write,
     name: &str,
     offset: i32,
     target: &Target,
 ) -> io::Result<()> {
+    writeln!(w, "\tmovq %rdi, %r10")?;
     writeln!(w, "\tmovq {}@TLVP(%rip), %rdi", target.show_symbol(name))?;
     writeln!(w, "\tcallq *(%rdi)")?;
+    writeln!(w, "\tmovq %r10, %rdi")?;
     if offset != 0 {
         writeln!(w, "\taddq ${}, %rax", offset)?;
     }
@@ -353,14 +370,21 @@ fn emit_macho_tls_load(
     dst: &AsmOperand,
     target: &Target,
 ) -> io::Result<()> {
+    let keep_rax = !matches!(dst, AsmOperand::Reg(Reg::AX));
+    if keep_rax {
+        writeln!(w, "\tmovq %rax, %r11")?;
+    }
     emit_macho_tls_address_to_rax(w, name, offset, target)?;
     writeln!(
         w,
-        "\tmov{} {}, {}",
+        "\tmov{} (%rax), {}",
         suffix(ty),
-        tls_offset_addr(0),
         show_operand(dst, ty, target)?
-    )
+    )?;
+    if keep_rax {
+        writeln!(w, "\tmovq %r11, %rax")?;
+    }
+    Ok(())
 }
 
 fn emit_macho_tls_store(
@@ -371,55 +395,32 @@ fn emit_macho_tls_store(
     offset: i32,
     target: &Target,
 ) -> io::Result<()> {
-    match ty {
-        AsmType::Float | AsmType::Double => {
-            if matches!(src, AsmOperand::Xmm(_)) {
-                writeln!(w, "\tsubq $16, %rsp")?;
-                writeln!(
-                    w,
-                    "\tmov{} {}, (%rsp)",
-                    suffix(ty),
-                    show_operand(src, ty, target)?
-                )?;
-                emit_macho_tls_address_to_rax(w, name, offset, target)?;
-                writeln!(w, "\tmov{} (%rsp), %xmm15", suffix(ty))?;
-                writeln!(w, "\tmov{} %xmm15, {}", suffix(ty), tls_offset_addr(0))?;
-                writeln!(w, "\taddq $16, %rsp")
-            } else {
-                emit_macho_tls_address_to_rax(w, name, offset, target)?;
-                writeln!(
-                    w,
-                    "\tmov{} {}, %xmm15",
-                    suffix(ty),
-                    show_operand(src, ty, target)?
-                )?;
-                writeln!(w, "\tmov{} %xmm15, {}", suffix(ty), tls_offset_addr(0))
-            }
-        }
-        _ => {
-            let staged_reg = reg_name(&Reg::R11, ty)?;
-            let staged = match src {
-                AsmOperand::Imm(_) => false,
-                _ => {
-                    writeln!(
-                        w,
-                        "\tmov{} {}, {}",
-                        suffix(ty),
-                        show_operand(src, ty, target)?,
-                        staged_reg
-                    )?;
-                    true
-                }
-            };
-            emit_macho_tls_address_to_rax(w, name, offset, target)?;
-            let src = if staged {
-                staged_reg.to_string()
-            } else {
-                show_operand(src, ty, target)?
-            };
-            writeln!(w, "\tmov{} {}, {}", suffix(ty), src, tls_offset_addr(0))
-        }
+    let floating = matches!(ty, AsmType::Float | AsmType::Double);
+    if matches!(src, AsmOperand::Imm(_)) || matches!(src, AsmOperand::Xmm(_)) {
+        writeln!(w, "\tmovq %rax, %r11")?;
+        emit_macho_tls_address_to_rax(w, name, offset, target)?;
+        let src = show_operand(src, ty, target)?;
+        writeln!(w, "\tmov{} {}, (%rax)", suffix(ty), src)?;
+        return writeln!(w, "\tmovq %r11, %rax");
     }
+    if floating {
+        writeln!(w, "\tmovq %rax, %r11")?;
+        let src = show_operand(src, ty, target)?;
+        writeln!(w, "\tmov{} {}, %xmm15", suffix(ty), src)?;
+        emit_macho_tls_address_to_rax(w, name, offset, target)?;
+        writeln!(w, "\tmov{} %xmm15, (%rax)", suffix(ty))?;
+        return writeln!(w, "\tmovq %r11, %rax");
+    }
+    let staged = reg_name(&Reg::R11, ty)?;
+    let src = show_operand(src, ty, target)?;
+    writeln!(w, "\tmov{} {}, {}", suffix(ty), src, staged)?;
+    // Two pushes keep the stack aligned for the access function.
+    writeln!(w, "\tpushq %rax")?;
+    writeln!(w, "\tpushq %rax")?;
+    emit_macho_tls_address_to_rax(w, name, offset, target)?;
+    writeln!(w, "\tmov{} {}, (%rax)", suffix(ty), staged)?;
+    writeln!(w, "\tpopq %rax")?;
+    writeln!(w, "\tpopq %rax")
 }
 
 fn emit_tls_address(
@@ -457,16 +458,14 @@ fn emit_tls_address(
             }
         }
         TargetOs::MacOs => {
-            emit_macho_tls_address_to_rax(w, name, offset, target)?;
             if matches!(dst, AsmOperand::Reg(Reg::AX)) {
-                Ok(())
-            } else {
-                writeln!(
-                    w,
-                    "\tmovq %rax, {}",
-                    show_operand(dst, AsmType::Quadword, target)?
-                )
+                return emit_macho_tls_address_to_rax(w, name, offset, target);
             }
+            writeln!(w, "\tmovq %rax, %r11")?;
+            emit_macho_tls_address_to_rax(w, name, offset, target)?;
+            let dst = show_operand(dst, AsmType::Quadword, target)?;
+            writeln!(w, "\tmovq %rax, {}", dst)?;
+            writeln!(w, "\tmovq %r11, %rax")
         }
     }
 }
@@ -619,6 +618,7 @@ fn suffix(t: AsmType) -> &'static str {
         AsmType::Float => "ss",
         AsmType::Double => "sd",
         AsmType::LongDouble => "t",
+        AsmType::Vector256 => "",
     }
 }
 
@@ -668,6 +668,12 @@ fn emit_instruction(
                     show_operand(src, *t, platform)?,
                     show_operand(dst, *t, platform)?
                 )
+            } else if *t == AsmType::Vector256 {
+                let name = |op: &AsmOperand| match op {
+                    AsmOperand::Xmm(reg) => Ok(ymm_name(reg)),
+                    _ => show_operand(op, *t, platform),
+                };
+                writeln!(w, "\tvmovups {}, {}", name(src)?, name(dst)?)
             } else if *t == AsmType::LongDouble {
                 writeln!(
                     w,
@@ -1224,7 +1230,9 @@ fn emit_instruction(
         AsmInstr::LoadIndirect(t, reg, dst) => {
             // mov (reg), dst
             let reg64 = reg_name(reg, AsmType::Quadword)?;
-            if *t == AsmType::Double {
+            if let Some((mnemonic, operand)) = vector_move(*t, dst) {
+                writeln!(w, "\t{mnemonic} ({reg64}), {operand}")
+            } else if *t == AsmType::Double {
                 writeln!(
                     w,
                     "\tmovsd ({}), {}",
@@ -1244,7 +1252,9 @@ fn emit_instruction(
         AsmInstr::StoreIndirect(t, src, reg) => {
             // mov src, (reg)
             let reg64 = reg_name(reg, AsmType::Quadword)?;
-            if *t == AsmType::Double {
+            if let Some((mnemonic, operand)) = vector_move(*t, src) {
+                writeln!(w, "\t{mnemonic} {operand}, ({reg64})")
+            } else if *t == AsmType::Double {
                 writeln!(
                     w,
                     "\tmovsd {}, ({})",
@@ -1310,7 +1320,7 @@ fn emit_instruction(
         AsmInstr::AArch64StoreOutgoingArg(..) => {
             invalid_input("AArch64 outgoing argument instruction reached x86_64 emitter")
         }
-        AsmInstr::AArch64SaveLink(..) | AsmInstr::AArch64RestoreLink(..) => {
+        AsmInstr::AArch64SaveLink { .. } | AsmInstr::AArch64RestoreLink(..) => {
             invalid_input("AArch64 link-register instruction reached x86_64 emitter")
         }
         AsmInstr::Cvtsi2sd(src_t, src, dst) => {
@@ -1400,6 +1410,14 @@ fn emit_instruction(
         }
         AsmInstr::AtomicFence => writeln!(w, "\tmfence"),
         AsmInstr::InlineAsm(asm) => emit_inline_asm(w, asm, None),
+        AsmInstr::Vector(vector) if vector.is_identity() => Ok(()),
+        AsmInstr::Vector(vector) => {
+            let mut memory = |ty: AsmType, op: &AsmOperand| show_operand(op, ty, platform).ok();
+            let asm = vector
+                .to_inline_asm(&mut memory)
+                .map_err(io::Error::other)?;
+            emit_inline_asm(w, &asm, None)
+        }
         AsmInstr::Jmp(label) => writeln!(w, "\tjmp {}", platform.local_label(label)),
         AsmInstr::NonlocalJmp(label) => {
             writeln!(w, "\tmovq %rbp, %rsp")?;
@@ -1518,6 +1536,18 @@ fn emit_instruction(
                 }
             }
         }
+        AsmInstr::TailCall(name, indirect, local) => {
+            writeln!(w, "\tmovq %rbp, %rsp")?;
+            writeln!(w, "\tpopq %rbp")?;
+            let label = platform.show_symbol(name);
+            if *indirect {
+                writeln!(w, "\tjmp *%r10")
+            } else if platform.os == TargetOs::Linux && !*local {
+                writeln!(w, "\tjmp {label}@PLT")
+            } else {
+                writeln!(w, "\tjmp {label}")
+            }
+        }
         AsmInstr::Ret => {
             writeln!(w, "\tmovq %rbp, %rsp")?;
             writeln!(w, "\tpopq %rbp")?;
@@ -1632,7 +1662,7 @@ fn zeroing_can_use_xor(instrs: &[AsmInstr], i: usize) -> bool {
             return true;
         }
         match instr {
-            AsmInstr::Ret | AsmInstr::Call(..) => return true,
+            AsmInstr::Ret | AsmInstr::Call(..) | AsmInstr::TailCall(..) => return true,
             AsmInstr::Jmp(_)
             | AsmInstr::NonlocalJmp(_)
             | AsmInstr::JmpIndirect(_)
@@ -1767,6 +1797,9 @@ fn emit_function(
     } else {
         writeln!(w, "\t.text")?;
     }
+    if func.alignment > 1 {
+        writeln!(w, "\t.p2align {}", alignment_log2(func.alignment)?)?;
+    }
     if func.global {
         writeln!(w, "\t.globl {}", label)?;
     }
@@ -1806,18 +1839,32 @@ fn emit_function(
             idx += 1;
             continue;
         }
-        // An asm "m" operand denotes a memory access, just like a normal
-        // load. Fold its address into the instruction so the access stays
-        // RIP-relative even when a pointer value needs an absolute relocation.
-        if kernel_code_model && idx > 0 {
-            if let (
-                AsmInstr::Lea(src @ AsmOperand::Data(_), AsmOperand::Reg(reg)),
-                AsmInstr::InlineAsm(asm),
-            ) = (&instrs[idx - 1], instr)
-            {
-                if matches!(asm.args.as_slice(), [crate::backend::common::InlineAsmArg::Mem(r)] if r == reg)
-                {
-                    let address = show_operand(src, AsmType::Quadword, platform)?;
+        // Use the original address for a single memory operand. In particular,
+        // a jump to an assembler label inside the template bypasses the move
+        // into the scratch register. Kernel symbols must stay RIP-relative.
+        if let AsmInstr::InlineAsm(asm) = instr {
+            if let [crate::backend::common::InlineAsmArg::Mem(r)] = asm.args.as_slice() {
+                let address = match idx.checked_sub(1).map(|i| &instrs[i]) {
+                    Some(AsmInstr::Lea(src, AsmOperand::Reg(reg)))
+                        if r == reg
+                            && (matches!(src, AsmOperand::Stack(_))
+                                || (kernel_code_model && matches!(src, AsmOperand::Data(_)))) =>
+                    {
+                        Some(show_operand(src, AsmType::Quadword, platform)?)
+                    }
+                    Some(AsmInstr::Mov(
+                        AsmType::Quadword,
+                        src @ AsmOperand::Reg(reg),
+                        AsmOperand::Reg(dst),
+                    )) if r == dst
+                        && asm.saved_clobbers.is_empty()
+                        && !asm.writes.contains(src) =>
+                    {
+                        Some(format!("({})", reg_name(reg, AsmType::Quadword)?))
+                    }
+                    _ => None,
+                };
+                if let Some(address) = address {
                     emit_inline_asm(w, asm, Some(&address))?;
                     idx += 1;
                     continue;
@@ -2246,6 +2293,7 @@ mod tests {
 
     fn emit_func_body(instrs: Vec<AsmInstr>) -> String {
         let func = AsmFunction {
+            alignment: 1,
             name: "f".to_string(),
             global: false,
             instructions: instrs,

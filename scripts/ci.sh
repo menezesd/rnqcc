@@ -8,6 +8,7 @@ cargo fmt -- --check
 cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/preprocess_oracle.py
 python3 scripts/wide_integer_oracle.py
 python3 scripts/hex_float_oracle.py

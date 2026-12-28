@@ -314,6 +314,7 @@ impl Function<'_, '_> {
                 ));
                 self.write(n, dst)?;
             }
+            Vector(_) => return Err("vector instructions need the native backend".to_string()),
             Unreachable => {
                 self.line("unreachable");
                 self.terminated = true;

@@ -12,6 +12,7 @@ pub(super) struct Elf {
     pub object: Object<'static>,
     target: Target,
     weak: HashSet<String>,
+    tls: HashSet<String>,
     visibility: HashMap<String, ElfVisibility>,
     placed: HashMap<String, String>,
     sections: HashMap<String, SectionId>,
@@ -34,6 +35,7 @@ fn elf_flags(
     let ty = match kind {
         SymbolKind::Text => abi::STT_FUNC,
         SymbolKind::Data => abi::STT_OBJECT,
+        SymbolKind::Tls => abi::STT_TLS,
         _ => abi::STT_NOTYPE,
     };
     SymbolFlags::Elf {
@@ -83,6 +85,7 @@ impl Elf {
             object,
             target,
             weak,
+            tls: p.thread_local_vars.clone(),
             visibility,
             placed,
             sections: HashMap::new(),
@@ -92,9 +95,37 @@ impl Elf {
     }
 
     fn section(&mut self, name: &str, default: StandardSection) -> SectionId {
+        // The parser emits pointer objects for constructor/destructor
+        // functions. Their ELF section type makes the linker retain them
+        // under --gc-sections and places them in the startup arrays.
+        let array = if name.starts_with("__rnqcc_ctor_") {
+            Some((".init_array", abi::SHT_INIT_ARRAY))
+        } else if name.starts_with("__rnqcc_dtor_") {
+            Some((".fini_array", abi::SHT_FINI_ARRAY))
+        } else {
+            None
+        };
+        if let Some((section, ty)) = array {
+            return *self.sections.entry(section.into()).or_insert_with(|| {
+                let id = self.object.add_section(
+                    vec![],
+                    section.as_bytes().to_vec(),
+                    SectionKind::Elf(ty),
+                );
+                self.object.section_mut(id).flags = object::SectionFlags::Elf {
+                    sh_flags: (abi::SHF_ALLOC | abi::SHF_WRITE).into(),
+                };
+                id
+            });
+        }
         if let Some(placement) = self.placed.get(name) {
             *self.sections.entry(placement.clone()).or_insert_with(|| {
-                let kind = if default == StandardSection::UninitializedData {
+                let kind = if matches!(
+                    default,
+                    StandardSection::Tls | StandardSection::UninitializedTls
+                ) {
+                    default.kind()
+                } else if default == StandardSection::UninitializedData {
                     SectionKind::UninitializedData
                 } else if default == StandardSection::Text {
                     SectionKind::Text
@@ -203,13 +234,18 @@ impl Elf {
             .iter()
             .try_fold(0usize, |n, x| n.checked_add(x.byte_size()))
             .ok_or("static object too large")?;
+        let tls = self.tls.contains(name);
         let bss = !readonly
             && self
                 .placed
                 .get(name)
                 .is_none_or(|n| n == ".bss" || n.starts_with(".bss."))
             && init.iter().all(|x| matches!(x, StaticInit::ZeroInit(_)));
-        let default = if bss {
+        let default = if tls && bss {
+            StandardSection::UninitializedTls
+        } else if tls {
+            StandardSection::Tls
+        } else if bss {
             StandardSection::UninitializedData
         } else if readonly {
             StandardSection::ReadOnlyData
@@ -277,13 +313,23 @@ impl Elf {
             }
             start
         };
-        self.define(name, global, SymbolKind::Data, sec, start, size as u64);
+        let kind = if tls {
+            SymbolKind::Tls
+        } else {
+            SymbolKind::Data
+        };
+        self.define(name, global, kind, sec, start, size as u64);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         let mut external = HashMap::new();
         for (sec, start, r) in self.pending {
+            let kind = if self.tls.contains(&r.target) {
+                SymbolKind::Tls
+            } else {
+                SymbolKind::Unknown
+            };
             let name = self.target.show_symbol(&r.target);
             let symbol = self.object.symbol_id(name.as_bytes()).unwrap_or_else(|| {
                 *external.entry(name.clone()).or_insert_with(|| {
@@ -291,14 +337,14 @@ impl Elf {
                         name: name.as_bytes().to_vec(),
                         value: 0,
                         size: 0,
-                        kind: SymbolKind::Unknown,
+                        kind,
                         scope: SymbolScope::Unknown,
                         weak: self.weak.contains(&name),
                         section: SymbolSection::Undefined,
                         flags: elf_flags(
                             self.visibility.get(&name),
                             self.weak.contains(&name),
-                            SymbolKind::Unknown,
+                            kind,
                         ),
                     })
                 })

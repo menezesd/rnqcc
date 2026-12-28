@@ -3,8 +3,12 @@
 // ============================================================
 // These types are shared between x86_64 and AArch64 backends.
 
-use crate::types::{AsmProgram, AsmTopLevel, StaticInit, SymbolAttribute, TackyInstr, TackyVal};
-use std::collections::HashSet;
+use crate::types::{
+    AsmProgram, AsmTopLevel, CType, StaticInit, SymbolAttribute, TackyBinaryOp, TackyFunction,
+    TackyInstr, TackyVal,
+};
+use indexmap::IndexMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 pub(crate) fn static_init_total_size(init_values: &[StaticInit]) -> io::Result<usize> {
@@ -79,7 +83,6 @@ pub enum AsmType {
 
 impl From<crate::types::CType> for AsmType {
     fn from(t: crate::types::CType) -> Self {
-        use crate::types::CType;
         match t {
             CType::Char | CType::SChar | CType::UnsignedPlainChar | CType::UChar | CType::Bool => {
                 AsmType::Byte
@@ -1226,6 +1229,148 @@ pub fn lower_inline_asm(
     }
     let _ = target.is_x86;
     Ok(())
+}
+
+// Linux binary128 helpers return a signed comparison against zero.
+pub(super) fn long_double_helper(op: &TackyBinaryOp) -> Option<&'static str> {
+    match op {
+        TackyBinaryOp::Add => Some("__addtf3"),
+        TackyBinaryOp::Sub => Some("__subtf3"),
+        TackyBinaryOp::Mul => Some("__multf3"),
+        TackyBinaryOp::Div => Some("__divtf3"),
+        _ => None,
+    }
+}
+
+pub(super) struct LongDoubleComparison {
+    pub helper: &'static str,
+    pub condition: CondCode,
+}
+
+pub(super) fn long_double_comparison_helper(op: &TackyBinaryOp) -> Option<LongDoubleComparison> {
+    match op {
+        TackyBinaryOp::Equal => Some(LongDoubleComparison {
+            helper: "__eqtf2",
+            condition: CondCode::E,
+        }),
+        TackyBinaryOp::NotEqual => Some(LongDoubleComparison {
+            helper: "__netf2",
+            condition: CondCode::NE,
+        }),
+        TackyBinaryOp::LessThan => Some(LongDoubleComparison {
+            helper: "__lttf2",
+            condition: CondCode::L,
+        }),
+        TackyBinaryOp::LessEqual => Some(LongDoubleComparison {
+            helper: "__letf2",
+            condition: CondCode::LE,
+        }),
+        TackyBinaryOp::GreaterThan => Some(LongDoubleComparison {
+            helper: "__gttf2",
+            condition: CondCode::G,
+        }),
+        TackyBinaryOp::GreaterEqual => Some(LongDoubleComparison {
+            helper: "__getf2",
+            condition: CondCode::GE,
+        }),
+        _ => None,
+    }
+}
+
+/// Live intervals (first and last instruction index) of compiler temporaries
+/// that are defined and fully consumed inside one basic block, so their stack
+/// slots can be shared with other temporaries whose intervals do not overlap.
+pub(super) fn shareable_temp_intervals(
+    function: &TackyFunction,
+    types: &IndexMap<String, CType>,
+    array_sizes: &IndexMap<String, usize>,
+    var_struct_tags: &HashMap<String, String>,
+    global_vars: &HashSet<String>,
+) -> HashMap<String, (usize, usize)> {
+    use crate::optimize::instr_utils::{for_each_instr_defined_var, for_each_instr_source_var};
+
+    #[derive(Clone, Copy)]
+    struct Span {
+        first: usize,
+        last: usize,
+        block: usize,
+        valid: bool,
+    }
+
+    let aliased = AliasedVars::new(&function.body, global_vars);
+    let mut spans: HashMap<String, Span> = HashMap::new();
+    let mut block = 0usize;
+    for (index, instr) in function.body.iter().enumerate() {
+        match instr {
+            TackyInstr::Label(_) | TackyInstr::BuiltinSetjmp { .. } => block += 1,
+            _ => {}
+        }
+        let mut events: Vec<(String, bool)> = Vec::new();
+        for_each_instr_source_var(instr, |name| events.push((name.to_string(), false)));
+        for_each_instr_defined_var(instr, |name| events.push((name.to_string(), true)));
+        for (name, is_def) in events {
+            if !name.starts_with("__rnqcc_tmp.") {
+                continue;
+            }
+            spans
+                .entry(name)
+                .and_modify(|span| {
+                    span.last = index;
+                    if span.block != block {
+                        span.valid = false;
+                    }
+                })
+                .or_insert(Span {
+                    first: index,
+                    last: index,
+                    block,
+                    // The value must be produced before it is read.
+                    valid: is_def,
+                });
+        }
+        if matches!(
+            instr,
+            TackyInstr::Jump(_)
+                | TackyInstr::NonlocalJump(_)
+                | TackyInstr::JumpIfZero(..)
+                | TackyInstr::JumpIfNotZero(..)
+                | TackyInstr::JumpIndirect(_)
+                | TackyInstr::Return(_)
+                | TackyInstr::BuiltinLongjmp { .. }
+                | TackyInstr::BuiltinSetjmp { .. }
+                | TackyInstr::Unreachable
+        ) {
+            block += 1;
+        }
+    }
+    spans
+        .into_iter()
+        .filter(|(name, span)| {
+            span.valid
+                && !aliased.contains(name)
+                && !global_vars.contains(name)
+                && !array_sizes.contains_key(name)
+                && !var_struct_tags.contains_key(name)
+                && matches!(
+                    types.get(name).copied().unwrap_or(CType::Int),
+                    CType::Char
+                        | CType::SChar
+                        | CType::UnsignedPlainChar
+                        | CType::UChar
+                        | CType::Bool
+                        | CType::Short
+                        | CType::UShort
+                        | CType::Int
+                        | CType::UInt
+                        | CType::Long
+                        | CType::ULong
+                        | CType::Pointer
+                        | CType::Float
+                        | CType::Double
+                )
+        })
+        .map(|(name, span)| (name, (span.first, span.last)))
+        .collect()
 }
 
 #[cfg(test)]

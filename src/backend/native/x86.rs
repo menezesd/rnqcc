@@ -2,6 +2,8 @@
 //! and address size separately, including for calls and stack operations.
 use super::*;
 
+mod float;
+
 struct Encoder {
     arch: Arch,
     code: Code,
@@ -65,6 +67,16 @@ impl Encoder {
             self.code.bytes.extend(n.to_le_bytes());
         } else {
             self.code.word(n as u32);
+        }
+    }
+    // SysV AMD64 variadic calls carry the number of vector arguments in AL.
+    fn variadic_count(&mut self, n: u8) {
+        if self.arch == Arch::X86_64 {
+            if n == 0 {
+                self.op(4, &[0x31, 0xc0]);
+            } else {
+                self.code.bytes.extend([0xb0, n]);
+            }
         }
     }
     fn condition(&mut self, cc: u8) {
@@ -143,7 +155,7 @@ impl Encoder {
 
 pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
     let mut e = Encoder {
-        arch: f.arch,
+        arch: f.abi.arch,
         code: Code::default(),
     };
     let word = pointer_size() as i32;
@@ -179,7 +191,27 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 branches.push((e.code.bytes.len(), label));
                 e.code.word(0);
             }
+            Op::FloatConstant(r, value, ty) => e.float_constant(r, value, ty),
+            Op::Convert(from, to) => e.convert(from, to)?,
+            Op::Unary(op, ty) if ty.is_floating() => e.float_unary(op, ty)?,
+            Op::Binary(op, ty) if ty.is_floating() => e.float_binary(op, ty)?,
+            Op::Read(r, base, d, ct) | Op::Write(r, base, d, ct)
+                if ct.is_floating() || ct == CType::Vector128 =>
+            {
+                e.float_memory(matches!(op, Op::Read(..)), r, e.reg(base), d, ct);
+            }
             Op::Constant(r, n) => e.constant(e.reg(r), n),
+            Op::Address(r, name, addend) if f.is_tls(name) => {
+                let r = e.reg(r);
+                e.code.bytes.push(0x64); // movq %fs:0, reg
+                e.prefix(8, r, 4, true);
+                e.code.bytes.extend([0x8b, 0x04 | ((r & 7) << 3), 0x25]);
+                e.code.word(0);
+                e.prefix(8, 0, r, false);
+                e.code.bytes.extend([0x81, 0xc0 | (r & 7)]);
+                e.code.fix(abi::R_X86_64_TPOFF32, name, addend);
+                e.code.word(0);
+            }
             Op::Address(r, name, addend) => {
                 let r = e.reg(r);
                 if word == 8 {
@@ -239,9 +271,9 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 }
             }
             Op::Binary(op, ty) => e.binary(op, ty),
-            Op::Call(name, variadic) => {
-                if word == 8 && variadic {
-                    e.op(4, &[0x31, 0xc0]);
+            Op::Call(name, fp) => {
+                if let Some(n) = fp {
+                    e.variadic_count(n);
                 }
                 e.op(4, &[0xe8]);
                 e.code.fix(
@@ -255,10 +287,8 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 );
                 e.code.word(0);
             }
-            Op::CallThrough(off) => {
-                if word == 8 {
-                    e.op(4, &[0x31, 0xc0]);
-                }
+            Op::CallThrough(off, fp) => {
+                e.variadic_count(fp);
                 e.memory(4, &[0xff], 2, 4, off);
             }
             Op::Return => {

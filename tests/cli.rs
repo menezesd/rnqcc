@@ -41455,6 +41455,10 @@ fn native_elf_driver_preprocesses_each_optimization_mode_without_debug_info() {
         #else
         int baseline(void) { return 0; }
         #endif
+        extern double peer(float, double);
+        double compute(float x, unsigned n) {
+            return x ? peer(-x, (double)n / x) : 0.5;
+        }
         "#,
     )
     .unwrap();
@@ -41492,6 +41496,47 @@ fn native_elf_driver_preprocesses_each_optimization_mode_without_debug_info() {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn native_elf_driver_links_tls_variadic_calls_and_startup_arrays_with_host_libc() {
+    let obj = TempPath::new("native-tls", "o");
+    let exe = TempPath::new("native-tls", "bin");
+    for opt in ["-O0", "-O2"] {
+        let output = Command::new(rnqcc())
+            .args([
+                "--native-elf",
+                "-c",
+                "--internal-cpp",
+                opt,
+                "tests/fixtures/cross_abi/native-tls.c",
+                "-o",
+            ])
+            .arg(obj.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{opt}: {}", stderr(output));
+        let output = Command::new("cc")
+            .args([
+                "-pthread",
+                "-no-pie",
+                "-Wl,--gc-sections",
+                "tests/fixtures/cross_abi/native-tls-main.c",
+            ])
+            .arg(obj.path())
+            .arg("-o")
+            .arg(exe.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{opt}: {}", stderr(output));
+        let output = Command::new(exe.path()).output().unwrap();
+        assert!(output.status.success(), "{opt}: {output:?}");
+        assert_eq!(stdout(output), "4.00 2.50\n", "{opt}");
+    }
+}
+
 #[test]
 fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
     let src = TempPath::new("native-leaf", "c");
@@ -41515,7 +41560,7 @@ fn experimental_elf_writes_relocatable_objects_and_rejects_unsupported_input() {
         std::fs::remove_file(obj.path()).unwrap();
     }
     for code in [
-        "double f(double *p){return *p;}",
+        "struct pair { int x, y; }; int f(struct pair p){return p.x;}",
         "#define N 1\nint f(void){return N;}",
     ] {
         std::fs::write(src.path(), code).unwrap();

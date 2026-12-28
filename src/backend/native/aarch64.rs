@@ -1,6 +1,7 @@
-//! AAPCS64 integer and pointer code. Keep x29 at the saved frame record
+//! AAPCS64 scalar code. Keep x29 at the saved frame record
 //! and reserve x9/x10 for expressions and x15 for large displacements.
 use super::*;
+use crate::backend::common::{long_double_comparison_helper, long_double_helper};
 const SP: u32 = 31;
 const A: u32 = 9;
 const B: u32 = 10;
@@ -56,16 +57,150 @@ fn memory(c: &mut Code, load: bool, r: u32, mut rn: u32, d: i32, ty: CType) {
         rn = TMP;
         0
     };
-    let kind = if !load {
-        0
-    } else if ty.is_signed() && size < 4 {
-        3
+    let op = if ty.is_floating() || ty == CType::Vector128 {
+        match ty {
+            CType::Float => 0xbd000000,
+            CType::Double => 0xfd000000,
+            CType::LongDouble | CType::Vector128 => 0x3d800000,
+            _ => unreachable!(),
+        }
     } else {
-        1
+        let signed_load = load && ty.is_signed() && size < 4;
+        0x39000000 | (size.trailing_zeros() << 30) | (u32::from(signed_load) << 23)
     };
-    c.word(
-        0x39000000 | (size.trailing_zeros() << 30) | (kind << 22) | (scaled << 10) | (rn << 5) | r,
-    );
+    c.word(op | (u32::from(load) << 22) | (scaled << 10) | (rn << 5) | r);
+}
+
+fn call(c: &mut Code, symbol: &str) {
+    c.fix(abi::R_AARCH64_CALL26, symbol, 0);
+    c.word(0x94000000);
+}
+
+fn float_constant(c: &mut Code, r: Register, value: f64, ty: CType) {
+    let rd = u32::from(r.fp_index());
+    let bits = match ty {
+        CType::Float => (value as f32).to_bits() as u128,
+        CType::Double => value.to_bits() as u128,
+        CType::LongDouble => LongDouble::from(value).quad_bits(),
+        _ => unreachable!(),
+    };
+    constant(c, TMP, bits as i64);
+    let fmov = if ty == CType::Float {
+        0x1e270000
+    } else {
+        0x9e670000
+    };
+    c.word(fmov | (TMP << 5) | rd);
+    if ty == CType::LongDouble {
+        constant(c, TMP, (bits >> 64) as i64);
+        c.word(0x9eaf0000 | (TMP << 5) | rd); // fmov vD.d[1], x15
+    }
+}
+
+fn precision(ty: CType) -> u32 {
+    u32::from(ty == CType::Double) << 22
+}
+
+fn convert(c: &mut Code, from: CType, to: CType) -> Result<(), String> {
+    // Binary128 conversions are explicit runtime calls in AArch64 TACKY.
+    if matches!(from, CType::LongDouble) || matches!(to, CType::LongDouble) {
+        return Err(format!("unlowered conversion {from:?} to {to:?}"));
+    }
+    c.word(match (from, to) {
+        (CType::Float, CType::Double) => 0x1e22c000, // fcvt d0, s0
+        (CType::Double, CType::Float) => 0x1e624000, // fcvt s0, d0
+        (_, CType::Float | CType::Double) => {
+            // scvtf / ucvtf
+            0x1e220000
+                | width(from)
+                | precision(to)
+                | (u32::from(!from.is_signed()) << 16)
+                | (A << 5)
+        }
+        (CType::Float | CType::Double, _) => {
+            // fcvtzs / fcvtzu truncate towards zero.
+            0x1e380000 | width(to) | precision(from) | (u32::from(!to.is_signed()) << 16) | A
+        }
+        _ => return Err(format!("invalid floating conversion {from:?} to {to:?}")),
+    });
+    Ok(())
+}
+
+fn float_unary(c: &mut Code, op: &TackyUnaryOp, ty: CType) -> Result<(), String> {
+    match op {
+        TackyUnaryOp::Negate if ty == CType::LongDouble => {
+            // Change only the high lane's sign bit, including for signed zero.
+            c.word(0x9eae000f); // fmov x15, v0.d[1]
+            c.word(0xd24101ef); // eor x15, x15, #1<<63
+            c.word(0x9eaf01e0); // fmov v0.d[1], x15
+        }
+        TackyUnaryOp::Negate => c.word(0x1e214000 | precision(ty)),
+        TackyUnaryOp::LogicalNot => {
+            if ty == CType::LongDouble {
+                c.word(0x4f00e401); // movi v1.16b, #0
+                call(c, "__eqtf2");
+                c.word(0x7100001f); // cmp w0, #0
+            } else {
+                c.word(0x1e202008 | precision(ty)); // fcmp s0/d0, #0
+            }
+            set(c, 0);
+        }
+        _ => return Err(format!("invalid floating unary operation {op:?}")),
+    }
+    Ok(())
+}
+
+fn float_binary(c: &mut Code, op: &TackyBinaryOp, ty: CType) -> Result<(), String> {
+    use TackyBinaryOp::*;
+    if ty == CType::LongDouble {
+        if let Some(helper) = long_double_helper(op) {
+            call(c, helper);
+        } else if let Some(cmp) = long_double_comparison_helper(op) {
+            call(c, cmp.helper);
+            c.word(0x7100001f); // cmp w0, #0
+            set(
+                c,
+                match cmp.condition {
+                    CondCode::E => 0,
+                    CondCode::NE => 1,
+                    CondCode::L => 11,
+                    CondCode::LE => 13,
+                    CondCode::G => 12,
+                    CondCode::GE => 10,
+                    _ => unreachable!(),
+                },
+            );
+        } else {
+            return Err(format!("invalid binary128 operation {op:?}"));
+        }
+        return Ok(());
+    }
+    let bits = precision(ty);
+    let opcode = match op {
+        Add => 0x1e212800,
+        Sub => 0x1e213800,
+        Mul => 0x1e210800,
+        Div => 0x1e211800,
+        _ => {
+            c.word(0x1e212000 | bits); // fcmp s0, s1 or fcmp d0, d1
+                                       // Unordered sets C and V. Only != may be true in that case.
+            set(
+                c,
+                match op {
+                    Equal => 0,
+                    NotEqual => 1,
+                    LessThan => 4,  // MI
+                    LessEqual => 9, // LS
+                    GreaterThan => 12,
+                    GreaterEqual => 10,
+                    _ => return Err(format!("invalid floating operation {op:?}")),
+                },
+            );
+            return Ok(());
+        }
+    };
+    c.word(opcode | bits);
+    Ok(())
 }
 
 fn set(c: &mut Code, cond: u32) {
@@ -176,6 +311,18 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 c.word(0);
             }
             Op::Constant(r, value) => constant(&mut c, reg(r), value),
+            Op::FloatConstant(r, value, ty) => float_constant(&mut c, r, value, ty),
+            Op::Convert(from, to) => convert(&mut c, from, to)?,
+            Op::Unary(op, ty) if ty.is_floating() => float_unary(&mut c, op, ty)?,
+            Op::Binary(op, ty) if ty.is_floating() => float_binary(&mut c, op, ty)?,
+            Op::Address(r, symbol, offset) if f.is_tls(symbol) => {
+                let rd = reg(r);
+                c.word(0xd53bd040 | rd); // mrs xD, tpidr_el0
+                c.fix(abi::R_AARCH64_TLSLE_ADD_TPREL_HI12, symbol, offset);
+                c.word(0x91400000 | (rd << 5) | rd);
+                c.fix(abi::R_AARCH64_TLSLE_ADD_TPREL_LO12_NC, symbol, offset);
+                c.word(0x91000000 | (rd << 5) | rd);
+            }
             Op::Address(r, symbol, offset) => {
                 c.fix(abi::R_AARCH64_ADR_PREL_PG_HI21, symbol, offset);
                 c.word(0x90000000 | reg(r));
@@ -187,7 +334,11 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 memory(
                     &mut c,
                     matches!(op, Op::Read(..)),
-                    reg(r),
+                    if ty.is_floating() || ty == CType::Vector128 {
+                        u32::from(r.fp_index())
+                    } else {
+                        reg(r)
+                    },
                     reg(base),
                     off,
                     ty,
@@ -211,11 +362,8 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 }
             },
             Op::Binary(op, ty) => binary(&mut c, op, ty),
-            Op::Call(symbol, _) => {
-                c.fix(abi::R_AARCH64_CALL26, symbol, 0);
-                c.word(0x94000000);
-            }
-            Op::CallThrough(off) => {
+            Op::Call(symbol, _) => call(&mut c, symbol),
+            Op::CallThrough(off, _) => {
                 memory(&mut c, true, A, SP, off, CType::Pointer);
                 c.word(0xd63f0000 | (A << 5));
             }

@@ -3808,7 +3808,7 @@ impl TackyGen {
                     self.register_var(&name, FullType::Scalar(ty));
                     self.static_constants.push(TackyStaticConstant {
                         name: name.clone(),
-                        alignment: ty.size() as usize,
+                        alignment: ty.alignment(),
                         init: StaticInit::LongDoubleInit(val),
                     });
                     return Ok((TackyVal::Var(name), ty));

@@ -1,6 +1,7 @@
 //! Direct little-endian ELF writer. This path needs no assembler, LLVM
 //! library or system toolchain. Unsupported instructions are explicit errors.
 mod aarch64;
+mod args;
 mod debug;
 mod elf;
 mod lower;
@@ -101,7 +102,14 @@ pub fn compile(source: &str, file: &str, arch: &str, debug_info: bool) -> Result
         let mut program = tacky::generate_with_options(resolved.program, target, false)?;
         program.symbol_alignments.extend(facts.function_alignments);
         let regparm = if target.arch == Arch::Code16 { 3 } else { 0 };
-        emit(&program, target, file, &files, regparm, true)
+        emit(
+            &program,
+            target,
+            file,
+            &files,
+            regparm,
+            target.arch == Arch::Riscv64,
+        )
     })
 }
 
@@ -111,10 +119,14 @@ pub(crate) fn emit(
     file: &str,
     files: &IndexSet<String>,
     regparm: u8,
-    soft_float: bool,
+    general_regs_only: bool,
 ) -> Result<Vec<u8>, String> {
-    if target.os != TargetOs::Linux || !program.thread_local_vars.is_empty() {
-        return Err("direct ELF requires Linux without thread-local references".into());
+    if target.os != TargetOs::Linux {
+        return Err("direct ELF requires Linux".into());
+    }
+    if !program.thread_local_vars.is_empty() && !matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+    {
+        return Err("native ELF local-exec TLS requires AArch64 or x86-64".into());
     }
     if !program.short_vectors.is_empty() {
         return Err("native ELF does not yet support short vectors".into());
@@ -127,14 +139,19 @@ pub(crate) fn emit(
             _ => None,
         })
         .collect();
-    let mut elf = elf::Elf::new(target, file, program, soft_float);
+    let abi = args::Abi {
+        arch: target.arch,
+        regparm,
+        general_regs_only,
+    };
+    let mut elf = elf::Elf::new(target, file, program, general_regs_only);
     let mut frames = HashMap::new();
     let mut unwind = Vec::new();
     let mut rows = HashMap::new();
     for item in &program.top_level {
         match item {
             TackyTopLevel::Function(ir) => {
-                let f = lower::lower(ir, program, &functions, target, regparm)
+                let f = lower::lower(ir, program, &functions, abi)
                     .map_err(|e| format!("in function {}: {e}", ir.name))?;
                 let code = match target.arch {
                     Arch::Riscv64 => riscv::encode(&f, &ir.name)?,

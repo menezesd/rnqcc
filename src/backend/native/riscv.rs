@@ -1,5 +1,6 @@
-//! RV64IM. The psABI carries all 32-bit integers sign-extended to XLEN,
+//! RV64IM and RV64IMFD. The psABI carries 32-bit integers sign-extended to XLEN,
 //! including unsigned int. Use word arithmetic and explicit widening casts.
+mod float;
 use super::*;
 const RA: u32 = 1;
 const SP: u32 = 2;
@@ -56,7 +57,8 @@ fn memory(c: &mut Code, read: bool, r: u32, mut base: u32, mut offset: i32, ct: 
         base = TMP;
         offset = 0;
     }
-    let kind = ct.size().trailing_zeros() << 12;
+    // LOAD-FP and STORE-FP have the same width and immediate fields.
+    let kind = (ct.size().trailing_zeros() << 12) | (u32::from(ct.is_floating()) << 2);
     if read {
         let unsigned = if ct.size() < 4 && !ct.is_signed() {
             0x4000
@@ -102,14 +104,29 @@ fn binary(c: &mut Code, op: &TackyBinaryOp, ty: CType) {
     }
 }
 
+fn call(c: &mut Code, symbol: &str) {
+    c.fix(abi::R_RISCV_CALL_PLT, symbol, 0);
+    c.word((RA << 7) | 0x17);
+    c.word(imm(0x67, RA, RA, 0));
+}
+
 pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
     let mut c = Code::default();
+    let soft = f.abi.general_regs_only;
+    // Variadic functions spill unused a-registers immediately below the
+    // caller's SP. Place the frame record below that contiguous area.
+    let spill = if f.va_start.is_some() {
+        f.abi.arguments(true).va_size() as i32
+    } else {
+        0
+    };
+    let record = f.frame - spill;
     add(&mut c, SP, SP, -f.frame);
     c.cfi(Cfi::CfaOffset(f.frame));
-    memory(&mut c, false, RA, SP, f.frame - 8, CType::Pointer);
-    c.cfi(Cfi::Offset(DwarfReg(1), -8));
-    memory(&mut c, false, FP, SP, f.frame - 16, CType::Pointer);
-    c.cfi(Cfi::Offset(DwarfReg(8), -16));
+    memory(&mut c, false, RA, SP, record - 8, CType::Pointer);
+    c.cfi(Cfi::Offset(DwarfReg(1), -spill - 8));
+    memory(&mut c, false, FP, SP, record - 16, CType::Pointer);
+    c.cfi(Cfi::Offset(DwarfReg(8), -spill - 16));
     add(&mut c, FP, SP, f.frame);
     c.cfi(Cfi::Cfa(DwarfReg(8), 0));
     let mut labels = HashMap::new();
@@ -128,6 +145,8 @@ pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
                 jumps.push((c.bytes.len(), label));
                 c.word(0);
             }
+            Op::FloatConstant(r, value, ty) => float::literal(&mut c, r, value, ty, soft),
+            Op::Convert(from, to) => float::convert(&mut c, from, to, soft),
             Op::Constant(r, value) => constant(&mut c, reg(r), value),
             Op::Address(r, symbol, addend) => {
                 let rd = reg(r);
@@ -140,14 +159,33 @@ pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
             }
             Op::StackAddress(r, off) => add(&mut c, reg(r), SP, off),
             Op::Read(r, base, off, ty) | Op::Write(r, base, off, ty) => {
-                memory(
-                    &mut c,
-                    matches!(op, Op::Read(..)),
-                    reg(r),
-                    reg(base),
-                    off,
-                    ty,
-                );
+                let read = matches!(op, Op::Read(..));
+                let base = reg(base);
+                if ty.is_floating() {
+                    let n = float::reg(r, ty);
+                    if ty == CType::LongDouble {
+                        memory(&mut c, read, n, base, off, CType::Long);
+                        memory(
+                            &mut c,
+                            read,
+                            n + 1,
+                            base,
+                            off.checked_add(8).ok_or("RV64 displacement overflow")?,
+                            CType::Long,
+                        );
+                    } else {
+                        let access = if !soft {
+                            ty
+                        } else if ty == CType::Float {
+                            CType::Int
+                        } else {
+                            CType::Long
+                        };
+                        memory(&mut c, read, n, base, off, access);
+                    }
+                } else {
+                    memory(&mut c, read, reg(r), base, off, ty);
+                }
             }
             Op::Extend(ty, signed) => {
                 let shift = 64 - ty.size() * 8;
@@ -156,6 +194,7 @@ pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
                     c.word(imm(0x5013, A, A, shift | if signed { 0x400 } else { 0 }));
                 }
             }
+            Op::Unary(op, ty) if ty.is_floating() => float::unary(&mut c, op, ty, soft)?,
             Op::Unary(op, ty) => c.word(match op {
                 TackyUnaryOp::IsConstant | TackyUnaryOp::BitCount(..) => {
                     return Err(format!("unlowered unary intrinsic {op:?}"))
@@ -173,21 +212,18 @@ pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
                 TackyUnaryOp::Complement => imm(0x4013, A, A, -1),
                 TackyUnaryOp::LogicalNot => imm(0x3013, A, A, 1),
             }),
+            Op::Binary(op, ty) if ty.is_floating() => float::binary(&mut c, op, ty, soft)?,
             Op::Binary(op, ty) => binary(&mut c, op, ty),
-            Op::Call(symbol, _) => {
-                c.fix(abi::R_RISCV_CALL_PLT, symbol, 0);
-                c.word((RA << 7) | 0x17);
-                c.word(imm(0x67, RA, RA, 0));
-            }
-            Op::CallThrough(off) => {
+            Op::Call(symbol, _) => call(&mut c, symbol),
+            Op::CallThrough(off, _) => {
                 memory(&mut c, true, A, SP, off, CType::Pointer);
                 c.word(imm(0x67, RA, A, 0));
             }
             Op::Return => {
                 c.cfi(Cfi::RememberState);
-                memory(&mut c, true, RA, SP, f.frame - 8, CType::Pointer);
+                memory(&mut c, true, RA, SP, record - 8, CType::Pointer);
                 c.cfi(Cfi::Restore(DwarfReg(1)));
-                memory(&mut c, true, FP, SP, f.frame - 16, CType::Pointer);
+                memory(&mut c, true, FP, SP, record - 16, CType::Pointer);
                 c.cfi(Cfi::Restore(DwarfReg(8)));
                 c.cfi(Cfi::Cfa(DwarfReg(2), f.frame));
                 add(&mut c, SP, SP, f.frame);

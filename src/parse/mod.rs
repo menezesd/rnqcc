@@ -1325,25 +1325,21 @@ impl Parser {
             Exp::Unary(op, inner) => {
                 let value = self.eval_integer_constant_value_with_layout(inner)?;
                 match op {
-                    UnaryOp::Negate => Some(IntegerConstantValue {
-                        value: if value.is_unsigned {
-                            value.value.wrapping_neg()
-                        } else {
-                            value.value.checked_neg()?
-                        },
-                        is_unsigned: value.is_unsigned,
-                    }),
-                    UnaryOp::Complement => {
+                    UnaryOp::Negate | UnaryOp::Complement => {
                         let result_type = self
                             .typeof_expression(exp)
                             .ok()
                             .map(|ft| ft.to_ctype())
                             .unwrap_or(CType::Long);
+                        let bits = if matches!(op, UnaryOp::Complement) {
+                            !value.value
+                        } else if value.is_unsigned {
+                            value.value.wrapping_neg()
+                        } else {
+                            value.value.checked_neg()?
+                        };
                         Some(Self::cast_integer_constant(
-                            IntegerConstantValue {
-                                value: !value.value,
-                                is_unsigned: value.is_unsigned,
-                            },
+                            IntegerConstantValue::signed(bits),
                             result_type,
                         ))
                     }

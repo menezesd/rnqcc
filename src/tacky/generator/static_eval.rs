@@ -710,10 +710,8 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
             }
         }
         Exp::Unary(op, inner) => {
-            if matches!(
-                eval_static_integer_expr_ctype(inner, full_types),
-                Some(CType::Int128 | CType::UInt128)
-            ) {
+            let operand_type = eval_static_integer_expr_ctype(inner, full_types);
+            if matches!(operand_type, Some(CType::Int128 | CType::UInt128)) {
                 let value = eval_static_wide_integer_constant_exp_with_context_and_values(
                     exp,
                     struct_defs,
@@ -739,16 +737,22 @@ pub(super) fn eval_static_integer_constant_exp_with_context_and_values(
                         constant.is_unsigned,
                     ))
                 }
-                UnaryOp::Negate => Some(static_integer_constant(
-                    constant.value.wrapping_neg(),
-                    false,
-                    constant.is_unsigned,
-                )),
-                UnaryOp::Complement if !constant.is_double => Some(static_integer_constant(
-                    !constant.value,
-                    false,
-                    constant.is_unsigned,
-                )),
+                UnaryOp::Negate | UnaryOp::Complement if !constant.is_double => {
+                    let bits = if matches!(op, UnaryOp::Complement) {
+                        !constant.value
+                    } else {
+                        constant.value.wrapping_neg()
+                    };
+                    // Finish the operation in the promoted integer type before
+                    // an enclosing cast can widen it. Both ~0U and -1U are
+                    // UINT_MAX, while -(unsigned char)1 is a signed int.
+                    if let Some(ty) = operand_type.map(CType::promote) {
+                        let value = convert_init_value(StaticScalarValue::integer(bits), ty);
+                        Some(static_integer_constant(value, false, !ty.is_signed()))
+                    } else {
+                        Some(static_integer_constant(bits, false, constant.is_unsigned))
+                    }
+                }
                 UnaryOp::LogicalNot => Some(static_integer_constant(
                     (!static_integer_constant_is_true(constant)) as i64,
                     false,

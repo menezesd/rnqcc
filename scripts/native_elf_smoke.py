@@ -115,6 +115,7 @@ int fp_compare(int a, int b, int n) {
     return mask;
 }
 int fp_arithmetic(int a, int b, int n) {
+    if (1.0 + (double)~0u != 4294967296.0 || (double)-1u != 4294967295.0) return -1;
     unsigned u = ~0u - (unsigned)n * 512u;
     float p = (float)a - (float)b / 4.0f;
     double q = -(double)p + (double)(float)n / 8.0;

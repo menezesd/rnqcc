@@ -40165,6 +40165,31 @@ fn x86_64_loads_wide_constants_into_x87_through_a_register() {
 }
 
 #[test]
+fn unary_integer_constants_keep_promoted_width_before_floating_conversion() {
+    let source = r#"
+        _Static_assert((unsigned long long)-1U == 4294967295ULL, "negate");
+        _Static_assert((unsigned long long)~0U == 4294967295ULL, "complement");
+        static volatile double from_uint = ~0U;
+        static volatile float rounded = -1U;
+        static volatile double from_byte = -(unsigned char)3;
+        int main(void) {
+            if (from_uint != 4294967295.0 || rounded != 4294967296.0f) return 1;
+            if (from_byte != -3.0) return 2;
+            if (1.0 + (double)~0U != 4294967296.0) return 3;
+            if ((double)-1U != 4294967295.0) return 4;
+            if ((double)~(unsigned short)3 != -4.0) return 5;
+            return 0;
+        }
+    "#;
+    for opt in ["-O0", "-O2"] {
+        assert_eq!(
+            compile_and_run("unary-integer-width", source, &[opt]),
+            Some(0)
+        );
+    }
+}
+
+#[test]
 fn unsigned_constants_convert_to_long_double_as_unsigned() {
     let source = r#"
         static long double from_int(void) { unsigned u = ~0u; return u; }

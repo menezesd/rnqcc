@@ -37,6 +37,7 @@ pub(super) enum Op<'a> {
     FloatConstant(Register, f64, CType),
     Convert(CType, CType),
     Address(Register, &'a str, i64),
+    GotAddress(Register, &'a str, i32),
     StackAddress(Register, i32),
     Read(Register, Register, i32, CType),
     Write(Register, Register, i32, CType),
@@ -57,6 +58,7 @@ pub(super) struct Function<'a> {
     pub slots: IndexMap<String, i32>,
     pub ops: Vec<Op<'a>>,
     functions: &'a IndexSet<String>,
+    locals: &'a IndexSet<&'a str>,
     indirect: i32,
     pub va_start: Option<i32>,
 }
@@ -79,6 +81,7 @@ pub(super) fn lower<'a>(
     f: &'a TackyFunction,
     program: &'a TackyProgram,
     functions: &'a IndexSet<String>,
+    locals: &'a IndexSet<&'a str>,
     abi: Abi,
 ) -> Result<Function<'a>, String> {
     if f.return_type != CType::Struct || abi.arch != Arch::AArch64 || f.return_hfa.is_none() {
@@ -96,6 +99,7 @@ pub(super) fn lower<'a>(
         slots: IndexMap::new(),
         ops: Vec::new(),
         functions,
+        locals,
         indirect: 0,
         va_start: None,
     };
@@ -231,6 +235,8 @@ pub(super) fn lower<'a>(
     // x86 pushes the return address and a frame pointer. RV64 saves RA
     // and s0 within the frame. AArch64 makes a separate frame record.
     let (extra, remove) = match arch {
+        // Reserve -4(%ebp) for the caller's GOT register.
+        Arch::I386 if abi.pic => (12, 8),
         Arch::Code16 | Arch::I386 => (8, 8),
         Arch::Riscv64 => (16, 0),
         _ => (0, 0),
@@ -302,6 +308,10 @@ impl<'a> Function<'a> {
         if let Some(base) = self.slots.get(n) {
             self.ops
                 .push(Op::StackAddress(r, displacement(*base, offset)?));
+        } else if self.abi.pic && !self.locals.contains(n) {
+            // GOT slots hold the symbol base. Apply field offsets after loading it.
+            self.ops
+                .push(Op::GotAddress(r, n, displacement(0, offset)?));
         } else {
             self.ops.push(Op::Address(r, n, offset));
         }

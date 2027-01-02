@@ -932,8 +932,8 @@ fn back_end(
     }
     if compatibility.native_elf {
         let output = object.ok_or("--native-elf requires -c")?;
-        if compatibility.pic || compatibility.kernel_code_model {
-            return Err("--native-elf requires the static small code model".into());
+        if compatibility.kernel_code_model {
+            return Err("--native-elf requires the small code model".into());
         }
         let bytes = backend::native::emit(
             &tacky_program,
@@ -942,6 +942,7 @@ fn back_end(
             &debug_files,
             compatibility.regparm,
             compatibility.general_regs_only,
+            compatibility.pic,
         )?;
         return std::fs::write(output, bytes)
             .map_err(|err| format!("could not write {output}: {err}"));

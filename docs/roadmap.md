@@ -10,7 +10,7 @@ binary. Each milestone should have a reproducible end-to-end test.
 | Direct kernel Kbuild | Linux 6.6.1 ARM64 and [x86-64](codegen-checks.md#linux-661-x86-64) booted under QEMU with `CC=rnqcc`, including x86 real-mode setup. | Validate additional configurations with objtool enabled. |
 | musl libc | Static and shared musl 1.2.5 booted with BusyBox 1.36.1. The 370 libc-test runs matched the Clang control, including dynamic loading and TLS. | Expand math coverage and check newer musl releases against the same inputs. |
 | x86 32-bit and 16-bit | Direct ELF passed mixed Clang calls, pointer and data probes in both x86 modes. | Check the inline assembly used by the Linux setup objects. |
-| Native ELF writer | Scalar floating point and mixed variadic calls passed on five targets. Both optimization levels matched Clang on all 183 static ARM64 libc-test programs. | Add short vector arguments and position-independent addressing. |
+| Native ELF writer | Scalar floating point and mixed variadic calls passed on five targets. Both optimization levels matched Clang on all 183 static ARM64 libc-test programs. | Add short vector arguments and dynamic TLS addressing. |
 | RISC-V 64 | RV64IM with LP64 and RV64IMFD with LP64D passed mixed calls, floating point, recursion and stack argument tests in Unicorn. | Exercise these cases under Linux. |
 | SIMD and register allocation | The AArch64 array loops use NEON. Balancing the unsigned sum reduced pressure benchmark CPU time by 28%. | Reduce the frame and stack traffic for values live across calls. |
 | DWARF | Direct ELF supports DWARF 4 function lines, parameters and local stack locations. | Add statement positions, prologue-aware locations and debugger tests. |
@@ -117,8 +117,11 @@ The native writer produces little-endian Linux objects directly. Use
 optimization. The standalone `--experimental-elf` entry point takes plain C
 without preprocessing directives. Both paths support a subset of C and the
 static small code model. The writer supports local-exec TLS on AArch64
-and x86-64, plus ELF constructor and destructor arrays. Short vectors, PIC
-and some aggregate layouts remain unsupported.
+and x86-64, plus ELF constructor and destructor arrays. For shared libraries, use
+`--native-elf -c -fPIC` on i386, x86-64, AArch64 or RISC-V64. References
+to imported and interposable symbols use the GOT and calls can bind through
+the PLT. The native writer rejects PIC with local-exec TLS or 16-bit x86.
+Short vectors and some aggregate layouts remain unsupported.
 
 | Target | Native floating-point implementation |
 | --- | --- |

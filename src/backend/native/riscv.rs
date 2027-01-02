@@ -104,6 +104,20 @@ fn binary(c: &mut Code, op: &TackyBinaryOp, ty: CType) {
     }
 }
 
+// Both AUIPC + ADDI and AUIPC + LD pair LO12 with the AUIPC site.
+fn pcrel(c: &mut Code, name: &str, symbol: &str, rd: u32, direct_addend: Option<i64>) {
+    let (kind, addend, op) = match direct_addend {
+        Some(n) => (abi::R_RISCV_PCREL_HI20, n, 0x13),
+        None => (abi::R_RISCV_GOT_HI20, 0, 0x3003),
+    };
+    let anchor = format!(".Lrnq_hi_{name}_{}", c.pc());
+    c.anchors.push((anchor.clone(), c.pc()));
+    c.fix(kind, symbol, addend);
+    c.word((rd << 7) | 0x17);
+    c.fix(abi::R_RISCV_PCREL_LO12_I, &anchor, 0);
+    c.word(imm(op, rd, rd, 0));
+}
+
 fn call(c: &mut Code, symbol: &str) {
     c.fix(abi::R_RISCV_CALL_PLT, symbol, 0);
     c.word((RA << 7) | 0x17);
@@ -149,13 +163,14 @@ pub(super) fn encode(f: &Function<'_>, name: &str) -> Result<Code, String> {
             Op::Convert(from, to) => float::convert(&mut c, from, to, soft),
             Op::Constant(r, value) => constant(&mut c, reg(r), value),
             Op::Address(r, symbol, addend) => {
+                pcrel(&mut c, name, symbol, reg(r), Some(addend));
+            }
+            Op::GotAddress(r, symbol, offset) => {
                 let rd = reg(r);
-                let anchor = format!(".Lrnq_hi_{name}_{}", c.pc());
-                c.anchors.push((anchor.clone(), c.pc()));
-                c.fix(abi::R_RISCV_PCREL_HI20, symbol, addend);
-                c.word((rd << 7) | 0x17);
-                c.fix(abi::R_RISCV_PCREL_LO12_I, &anchor, 0);
-                c.word(imm(0x13, rd, rd, 0));
+                pcrel(&mut c, name, symbol, rd, None);
+                if offset != 0 {
+                    add(&mut c, rd, rd, offset);
+                }
             }
             Op::StackAddress(r, off) => add(&mut c, reg(r), SP, off),
             Op::Read(r, base, off, ty) | Op::Write(r, base, off, ty) => {

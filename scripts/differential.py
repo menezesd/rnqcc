@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare seeded C programs with host compilers and all Linux backends.
 
-All arithmetic is unsigned 32-bit, arrays are initialized and in bounds, and
+Loop arithmetic is unsigned 32-bit, arrays are initialized and in bounds, and
 each loop is bounded independently of its body. A failure keeps the batch,
 source, object, linked image and the exact function and inputs to replay.
 """
@@ -17,6 +17,7 @@ from elftools.elf.elffile import ELFFile
 import unicorn as uc
 
 from native_elf_smoke import MODES, execute
+from unary_constants import random_unary
 
 ROOT = Path(__file__).resolve().parents[1]
 LAYOUT = """SECTIONS {
@@ -74,7 +75,12 @@ def generate(seed, case):
     rng = random.Random((seed << 32) + case)
     a, b, c, d, e, f, g = (expression(rng, 3) for _ in range(7))
     salt = rng.getrandbits(32)
-    return f"""U test_{case}(U x, U y, U z) {{
+    # Observe the high bits before reducing to the common 32-bit runtime ABI.
+    # Keep the existing loop generator and replay sequence independent.
+    unary, expected = random_unary(random.Random(f"unary:{seed}:{case}"))
+    return f"""_Static_assert((long long)({unary}) == {expected}LL, "unary case {case}");
+static volatile U high_{case} = (U)((unsigned long long)({unary}) >> 32);
+U test_{case}(U x, U y, U z) {{
     U a = x, b = y, c = z, i = 0u;
     U m[4] = {{x, y, z, {salt}u}};
     U *p = &m[x & 3u], *q = &m[y & 3u];
@@ -99,7 +105,8 @@ def generate(seed, case):
         default: c += a + i; break;
         }}
     }}
-    return ({g}) ^ (a + 3u*b + 7u*c) ^ (m[0] + m[1]*19u + m[2]*23u + m[3]*29u) ^ join;
+    return high_{case} ^ ({unary} > 0 ? x : y) ^ ({g})
+        ^ (a + 3u*b + 7u*c) ^ (m[0] + m[1]*19u + m[2]*23u + m[3]*29u) ^ join;
 }}
 """
 

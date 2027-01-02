@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Abi {
     pub arch: Arch,
     pub regparm: u8,
+    pub pic: bool,
     pub general_regs_only: bool,
 }
 

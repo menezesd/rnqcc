@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from unary_constants import unary_constants
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -52,6 +54,9 @@ def main() -> None:
         expressions.append(f"({wide} > ((unsigned __int128){rng.getrandbits(64)}UL << 64))")
         signed = f"-(((__int128){high & ((1 << 63) - 1)}UL << 64) | {low}UL)"
         expressions.append(rng.choice([f"(double)({signed})", f"(float)({signed})"]))
+
+    for expr, _ in unary_constants(args.cases):
+        expressions.extend([expr, f"(float)({expr})", f"(({expr}) > 0 ? ({expr}) : -0.5)"])
 
     runtime_values = [(rng.getrandbits(64), rng.getrandbits(64)) for _ in range(min(args.cases, 64))]
     float_values = [

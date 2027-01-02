@@ -173,6 +173,16 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
         e.op(word, &[0x81, 0xec]);
         e.code.word(f.frame as u32);
     }
+    let got_base = word == 4 && f.abi.pic;
+    if got_base {
+        // i386 PLT stubs expect EBX to point at the GOT. The popped PC
+        // precedes the GOTPC relocation field by three bytes.
+        e.memory(4, &[0x89], 3, 5, -4);
+        e.code.cfi(Cfi::Offset(DwarfReg(3), -12));
+        e.code.bytes.extend([0xe8, 0, 0, 0, 0, 0x5b, 0x81, 0xc3]);
+        e.code.fix(abi::R_386_GOTPC, "_GLOBAL_OFFSET_TABLE_", 3);
+        e.code.word(0);
+    }
     let mut labels = HashMap::new();
     let mut branches = Vec::new();
     for op in &f.ops {
@@ -212,6 +222,21 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 e.code.fix(abi::R_X86_64_TPOFF32, name, addend);
                 e.code.word(0);
             }
+            Op::GotAddress(r, name, offset) => {
+                let r = e.reg(r);
+                if word == 8 {
+                    e.prefix(8, r, 5, true);
+                    e.code.bytes.extend([0x8b, 0x05 | ((r & 7) << 3)]);
+                    e.code.fix(abi::R_X86_64_GOTPCREL, name, -4);
+                } else {
+                    e.code.bytes.extend([0x8b, 0x83 | (r << 3)]);
+                    e.code.fix(abi::R_386_GOT32, name, 0);
+                }
+                e.code.word(0);
+                if offset != 0 {
+                    e.memory(word, &[0x8d], r, r, offset);
+                }
+            }
             Op::Address(r, name, addend) => {
                 let r = e.reg(r);
                 if word == 8 {
@@ -222,6 +247,9 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                         name,
                         addend.checked_sub(4).ok_or("address out of range")?,
                     );
+                } else if got_base {
+                    e.code.bytes.extend([0x8d, 0x83 | (r << 3)]);
+                    e.code.fix(abi::R_386_GOTOFF, name, addend);
                 } else {
                     e.op(4, &[0xb8 + r]);
                     e.code.fix(abi::R_386_32, name, addend);
@@ -279,6 +307,8 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 e.code.fix(
                     if word == 8 {
                         abi::R_X86_64_PLT32
+                    } else if got_base {
+                        abi::R_386_PLT32
                     } else {
                         abi::R_386_PC32
                     },
@@ -293,6 +323,10 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
             }
             Op::Return => {
                 e.code.cfi(Cfi::RememberState);
+                if got_base {
+                    e.memory(4, &[0x8b], 3, 5, -4);
+                    e.code.cfi(Cfi::Restore(DwarfReg(3)));
+                }
                 e.op(4, &[0xc9]);
                 e.code.cfi(Cfi::Cfa(sp, word));
                 e.code.cfi(Cfi::Restore(bp));

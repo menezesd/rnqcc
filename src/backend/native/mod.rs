@@ -109,6 +109,7 @@ pub fn compile(source: &str, file: &str, arch: &str, debug_info: bool) -> Result
             &files,
             regparm,
             target.arch == Arch::Riscv64,
+            false,
         )
     })
 }
@@ -120,9 +121,16 @@ pub(crate) fn emit(
     files: &IndexSet<String>,
     regparm: u8,
     general_regs_only: bool,
+    pic: bool,
 ) -> Result<Vec<u8>, String> {
     if target.os != TargetOs::Linux {
         return Err("direct ELF requires Linux".into());
+    }
+    if pic && target.arch == Arch::Code16 {
+        return Err("native ELF PIC is unsupported in 16-bit mode".into());
+    }
+    if pic && !program.thread_local_vars.is_empty() {
+        return Err("native ELF PIC does not support local-exec TLS".into());
     }
     if !program.thread_local_vars.is_empty() && !matches!(target.arch, Arch::AArch64 | Arch::X86_64)
     {
@@ -143,15 +151,21 @@ pub(crate) fn emit(
         arch: target.arch,
         regparm,
         general_regs_only,
+        pic,
     };
     let mut elf = elf::Elf::new(target, file, program, general_regs_only);
+    let locals = if pic {
+        elf.local_definitions(program)
+    } else {
+        IndexSet::new()
+    };
     let mut frames = HashMap::new();
     let mut unwind = Vec::new();
     let mut rows = HashMap::new();
     for item in &program.top_level {
         match item {
             TackyTopLevel::Function(ir) => {
-                let f = lower::lower(ir, program, &functions, abi)
+                let f = lower::lower(ir, program, &functions, &locals, abi)
                     .map_err(|e| format!("in function {}: {e}", ir.name))?;
                 let code = match target.arch {
                     Arch::Riscv64 => riscv::encode(&f, &ir.name)?,

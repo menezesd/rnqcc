@@ -56,6 +56,12 @@ arithmetic, conversions, and conditional expressions against the host compiler.
 It also checks runtime conversions between floating point and 128-bit integers
 and accepts `--rnqcc`, `--cc`, and `--cases`.
 
+The wide-integer and static floating-point oracles share boundary values and
+seeded cases for unary `+`, `-` and `~`. These check that unsigned bytes and
+shorts promote to `int` and that unsigned 32-bit results wrap before widening.
+`scripts/differential.py` also checks the high 32 bits of a widened unary
+constant and uses its sign in a conditional on each Linux target.
+
 On failure, the harness reports the seed, case number, source path, failed
 command, and captured output. Re-run the same seed and case count to reproduce
 the generated input.

@@ -277,6 +277,54 @@ def execute(cpu, arch, start, args, *, stack=STACK, stop=STOP):
     return ctypes.c_int(cpu.reg_read(result)).value
 
 
+def check_pic(compiler, flags, arch, directory):
+    """Load a shared object away from zero and bind its GOT and PLT eagerly."""
+    src = directory / "pic.c"
+    obj, library = src.with_suffix(".o"), src.with_suffix(".so")
+    src.write_text("""
+extern int peer(int);
+extern int imported;
+struct pair { int x, y; } exported = { 1, 2 };
+static volatile int local = 4;
+__attribute__((visibility("hidden"))) int hidden = 5;
+int replacement(int x) { return 3 * x; }
+int (*address(void))(int) { return peer; }
+int compute(int x) {
+    local += x;
+    exported.y += imported;
+    return peer(exported.y) + local + hidden;
+}
+""")
+    subprocess.run([compiler, *flags, "-fPIC", "-g", src, "-o", obj], check=True)
+    subprocess.run(["ld.lld", "-shared", "-z", "text", obj, "-o", library], check=True)
+    base, data = 0x100000, 0x180000
+    kind, mode, _ = MODES[arch]
+    cpu = uc.Uc(kind, mode)
+    cpu.mem_map(base, 0x100000)
+    with library.open("rb") as stream:
+        elf = ELFFile(stream)
+        for segment in elf.iter_segments():
+            if segment["p_type"] == "PT_LOAD":
+                cpu.mem_write(base + segment["p_vaddr"], segment.data())
+        symbols = elf.get_section_by_name(".dynsym")
+        entries = {s.name: base + s["st_value"] for s in symbols.iter_symbols()}
+        # Override the library's exported pair with {0, 7} and import 11.
+        cpu.mem_write(data + 4, (7).to_bytes(4, "little") + (11).to_bytes(4, "little"))
+        bindings = {"exported": data, "imported": data + 8, "peer": entries["replacement"]}
+        for section in elf.iter_sections():
+            if section["sh_type"] not in ("SHT_REL", "SHT_RELA"):
+                continue
+            for reloc in section.iter_relocations():
+                name = symbols.get_symbol(reloc["r_info_sym"]).name
+                cpu.mem_write(base + reloc["r_offset"],
+                              bindings[name].to_bytes(elf.elfclass // 8, "little"))
+    for name, args, expected in [("address", (), bindings["peer"]), ("compute", (2,), 65),
+                                 ("compute", (1,), 99)]:
+        actual = execute(cpu, arch, entries[name], args, stack=0x1ff000, stop=0x1f0000)
+        if actual != expected:
+            raise AssertionError(f"{arch} PIC {name}{args}: {actual} != {expected}")
+
+
 def check_locations(elf, starts, source, text, mode):
     """Check the first source line for each function emitted by rnqcc."""
     dwarf = elf.get_dwarf_info()
@@ -416,6 +464,8 @@ def main():
                     flags.append("-mabi=lp64" if soft else "-mabi=lp64d")
                 if arch == "i386-16":
                     flags.append("-mregparm=3")
+                if arch != "i386-16":
+                    check_pic(options.rnqcc.resolve(), flags, arch, runtime)
             subprocess.run([options.rnqcc.resolve(), *flags, "-g", src, "-o", obj], check=True)
             subprocess.run(['llvm-dwarfdump', '--verify', obj], check=True, stdout=subprocess.DEVNULL)
             subprocess.run([options.clang, *cross, '-O2', '-ffreestanding', '-fno-pic',

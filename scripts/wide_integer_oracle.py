@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from unary_constants import unary_constants
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -47,6 +49,9 @@ def main() -> None:
         "typedef __int128 I; typedef unsigned __int128 U;",
         "static U array[] = { 0, ((U)1 << 100) | 5, ~(U)0 };",
     ]
+    for expr, expected in unary_constants(args.cases):
+        lines.append(f'_Static_assert((long long)({expr}) == {expected}LL, "{expr}");')
+        expressions.extend([expr, f"(I)({expr}) < 0", f"((U)({expr}) >> 32)"])
     lines.extend(f"static U value_{index} = (U)({expr});" for index, expr in enumerate(expressions))
     lines.append("int main(void) {")
     lines.append('for (int i = 0; i < 3; ++i) printf("%016lx%016lx\\n", (unsigned long)(array[i] >> 64), (unsigned long)array[i]);')

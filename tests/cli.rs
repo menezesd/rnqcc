@@ -41470,6 +41470,43 @@ fn riscv_c_driver_keeps_float_abi_macros_and_object_flags_in_sync() {
 }
 
 #[test]
+fn native_elf_pic_honors_flag_order_and_rejects_unsupported_models() {
+    let src = TempPath::new("native-pic", "c");
+    let obj = TempPath::new("native-pic", "o");
+    let compile = |target: &str, flags: &[&str]| {
+        Command::new(rnqcc())
+            .args(["--native-elf", "-c", "--internal-cpp", "--target", target])
+            .args(flags)
+            .arg(src.path())
+            .arg("-o")
+            .arg(obj.path())
+            .output()
+            .unwrap()
+    };
+    std::fs::write(src.path(), "extern int x; int *get(void) { return &x; }").unwrap();
+    for (arch, class, machine) in NATIVE_ELF_TARGETS {
+        let output = compile(&format!("{arch}-linux"), &["-fno-pic", "-fPIC"]);
+        if arch == "i386-16" {
+            assert!(!output.status.success());
+            assert!(stderr(output).contains("16-bit"));
+        } else {
+            assert!(output.status.success(), "{arch}: {}", stderr(output));
+            check_native_object(&obj, class, machine, false);
+        }
+    }
+    std::fs::write(
+        src.path(),
+        "_Thread_local int x; int get(void) { return x; }",
+    )
+    .unwrap();
+    let output = compile("x86_64-linux", &["-fpie"]);
+    assert!(!output.status.success());
+    assert!(stderr(output).contains("local-exec TLS"));
+    let output = compile("x86_64-linux", &["-fPIC", "-fno-pie"]);
+    assert!(output.status.success(), "{}", stderr(output));
+}
+
+#[test]
 fn native_elf_driver_preprocesses_each_optimization_mode_without_debug_info() {
     let src = TempPath::new("native-driver", "c");
     std::fs::write(

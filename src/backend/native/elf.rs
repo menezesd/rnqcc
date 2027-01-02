@@ -94,6 +94,28 @@ impl Elf {
         }
     }
 
+    // Only definitions bound within this DSO can use direct addresses.
+    // An undefined weak reference may resolve to zero even with hidden visibility.
+    pub fn local_definitions<'a>(&self, p: &'a TackyProgram) -> IndexSet<&'a str> {
+        p.top_level
+            .iter()
+            .filter_map(|item| {
+                let (name, global) = match item {
+                    TackyTopLevel::Function(f) => (&f.name, f.global),
+                    TackyTopLevel::StaticVar(v) => (&v.name, v.global),
+                    TackyTopLevel::StaticConstant(c) => (&c.name, false),
+                    TackyTopLevel::Alias { name, .. } => (name, true),
+                };
+                let local = !global
+                    || !matches!(
+                        self.visibility.get(&self.target.show_symbol(name)),
+                        None | Some(ElfVisibility::Default)
+                    );
+                local.then_some(name.as_str())
+            })
+            .collect()
+    }
+
     fn section(&mut self, name: &str, default: StandardSection) -> SectionId {
         // The parser emits pointer objects for constructor/destructor
         // functions. Their ELF section type makes the linker retain them

@@ -323,6 +323,16 @@ pub(super) fn encode(f: &Function<'_>) -> Result<Code, String> {
                 c.fix(abi::R_AARCH64_TLSLE_ADD_TPREL_LO12_NC, symbol, offset);
                 c.word(0x91000000 | (rd << 5) | rd);
             }
+            Op::GotAddress(r, symbol, offset) => {
+                let rd = reg(r);
+                c.fix(abi::R_AARCH64_ADR_GOT_PAGE, symbol, 0);
+                c.word(0x90000000 | rd);
+                c.fix(abi::R_AARCH64_LD64_GOT_LO12_NC, symbol, 0);
+                c.word(0xf9400000 | (rd << 5) | rd);
+                if offset != 0 {
+                    add(&mut c, rd, rd, offset);
+                }
+            }
             Op::Address(r, symbol, offset) => {
                 c.fix(abi::R_AARCH64_ADR_PREL_PG_HI21, symbol, offset);
                 c.word(0x90000000 | reg(r));
